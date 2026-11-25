@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from schu_colab import ledger
 from schu_colab.doctor import COLAB_INSTALL_FIX
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, find_program, last_line, run_command
@@ -107,18 +108,21 @@ def _colab() -> str:
     return path
 
 
-def _check_name(name: str) -> None:
+def check_name(name: str) -> None:
+    """Raise :class:`SchuColabError` unless ``name`` is a valid session name."""
     if not _NAME.fullmatch(name):
         raise SchuColabError(f"bad session name {name!r}: use letters, digits, '.', '_' and '-'",
                              "schu-colab list")
 
 
 def list_sessions() -> list[SessionInfo]:
-    """Every session ``colab sessions`` lists (this only reads)."""
+    """Every session ``colab sessions`` lists (this only reads Colab; the ledger gets a ``seen`` line per session)."""
     result = run_command([_colab(), "sessions"], SESSIONS_SECONDS)
     if not result.ok:
         raise SchuColabError(f"`colab sessions` failed: {last_line(result.output)}", "schu-colab doctor")
-    return parse_sessions(result.output)
+    found = parse_sessions(result.output)
+    ledger.record_seen({session.name: session.endpoint for session in found})
+    return found
 
 
 def _find(name: str) -> SessionInfo | None:
@@ -127,7 +131,7 @@ def _find(name: str) -> SessionInfo | None:
 
 def session_status(name: str) -> SessionInfo:
     """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it."""
-    _check_name(name)
+    check_name(name)
     session = _find(name)
     if session is None:
         raise SchuColabError(f"no session named {name!r}", "schu-colab list")
@@ -159,7 +163,7 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
     when its hardware matches). Progress lines go to ``say``. Returns the session as JSON with
     ``created``, ``wall_seconds`` and ``notes``.
     """
-    _check_name(name)
+    check_name(name)
     hardware = hardware.upper()
     if hardware not in HARDWARE_CHOICES:
         raise SchuColabError(f"unknown hardware {hardware!r}; use one of {', '.join(HARDWARE_CHOICES)}",
@@ -188,6 +192,7 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
         result = run_command(args, NEW_SECONDS)
         session = _find(name)
         if session is not None:
+            ledger.record_new(name, session.hardware, session.shape, session.endpoint)
             say(f"session {name} created ({session.hardware}, {session.shape}); billing has started")
             return _new_result(session, created=True, wall=clock() - start, notes=notes)
         reason = _failure_reason(result, hardware)
@@ -225,6 +230,7 @@ def stop_session(name: str) -> dict[str, Any]:
     if _find(name) is not None:
         raise SchuColabError(f"session {name!r} is still listed after `colab stop`: {last_line(result.output)}",
                              f"schu-colab stop {name}")
+    ledger.record_stop(name)
     return {"command": "stop", "ok": True, "stopped": session.as_dict()}
 
 
@@ -240,6 +246,12 @@ def format_session(session: dict[str, Any]) -> str:
     parts = [session["hardware"] or "?", session["shape"] or "?", _cost(session)]
     if "uptime" in session:
         parts.append(f"up {session['uptime']}")
+    if session.get("hours") is not None:
+        units = session["units"]
+        approx = "~" if session["cost_source"] == "approximate" else ""
+        parts.append(f"{session['hours']:.2f} h so far" + (f", {approx}{units:.2f} units" if units is not None else ""))
+    elif "hours" in session:
+        parts.append("unknown start")
     return f"{'⚠ ' if session['gpu'] else '  '}{session['name']:<16} " + " | ".join(parts)
 
 
@@ -261,12 +273,24 @@ def _run_new(args: argparse.Namespace) -> dict[str, Any]:
     return new_session(args.name, args.gpu, high_mem=args.high_mem, reuse=args.reuse)
 
 
+def with_hours(listed: list[SessionInfo]) -> list[dict[str, Any]]:
+    """The sessions as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by schu-colab)."""
+    from schu_colab.costs import hours_so_far  # cost imports this module
+
+    so_far = hours_so_far(listed)
+    documents = []
+    for session in listed:
+        hours, units = so_far.get(session.name, (None, None))
+        documents.append({**session.as_dict(), "hours": hours, "units": units})
+    return documents
+
+
 def _run_list(args: argparse.Namespace) -> dict[str, Any]:
-    return {"command": "list", "ok": True, "sessions": [session.as_dict() for session in list_sessions()]}
+    return {"command": "list", "ok": True, "sessions": with_hours(list_sessions())}
 
 
 def _run_status(args: argparse.Namespace) -> dict[str, Any]:
-    return {"command": "status", "ok": True, "session": session_status(args.name).as_dict()}
+    return {"command": "status", "ok": True, "session": with_hours([session_status(args.name)])[0]}
 
 
 def _run_stop(args: argparse.Namespace) -> dict[str, Any]:

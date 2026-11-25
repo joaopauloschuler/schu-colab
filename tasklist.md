@@ -18,6 +18,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 6 — services.** `serve` and wait for the port; forward a port over the master.
 - [x] **Step 7 — setup recipes.** YAML recipes: pip, apt, git, ungated Hugging Face downloads in
   parallel; idempotent and timed. Presets: ComfyUI and GPU WebGL.
-- [ ] **Step 8 — cost ledger.**
+- [x] **Step 8 — cost ledger.** A local append-only ledger (`new`/`stop`/`seen`/`job` events),
+  `schu-colab cost [NAME] [--since DATE]` with the `colab usage` balance, hours and units so far in
+  `list`, and `schu_colab.cost()`.
 - [ ] **Step 9 — agent guide and end-to-end run.** A one-page `AGENTS.md`, a `guide` command,
   and an end-to-end run on an L4.

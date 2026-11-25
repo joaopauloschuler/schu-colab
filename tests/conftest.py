@@ -51,7 +51,7 @@ def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Refuse the guarded programs at every way to start a process; point the SSH key and sockets at ``tmp_path``."""
+    """Refuse the guarded programs at every way to start a process; point the SSH key, sockets and cost ledger at ``tmp_path``."""
     real_popen = subprocess.Popen
 
     def guarded_popen(args: Any, *rest: Any, **kwargs: Any) -> subprocess.Popen:
@@ -66,6 +66,7 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
             monkeypatch.setattr(os, name, _guard_path_first(real))
     monkeypatch.setattr("schu_colab.doctor.KEY", tmp_path / "ssh-key" / "colab_ed25519")
     monkeypatch.setattr("schu_colab.ssh.SOCKET_DIR", tmp_path / "ssh-sockets")
+    monkeypatch.setattr("schu_colab.ledger.LEDGER", tmp_path / "ledger" / "ledger.jsonl")
 
 
 def _guard_path_first(real: Any) -> Any:

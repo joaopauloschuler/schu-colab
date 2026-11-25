@@ -393,3 +393,67 @@ second. A setup interrupted here goes on on the VM; the same command again follo
 11 mistake cases, YAML/JSON loading, keys and labels, presets, merging, the script run 4 times by a local bash with fake
 `apt-get`/`pip`/`hf`, a real local `git` repo and `file://` API answers, a gated and a missing repo, a clone into a
 non-empty folder, `remove_script`, timing-line parsing, `setup` and the CLI with faked jobs).
+
+## Step 8 — cost ledger
+
+**Built.** `src/schu_colab/ledger.py`: the local ledger `~/.local/share/schu-colab/ledger.jsonl`
+(`$XDG_DATA_HOME` if set), one JSON line per event. `src/schu_colab/costs.py`: `schu-colab cost [NAME]
+[--since DATE]` and `schu_colab.cost(name=None, since=None) -> CostReport`. `list` and `status` now show
+hours and units so far. Nothing stops a session; the ledger only records and reports.
+
+**Files.** `src/schu_colab/{ledger,costs}.py` (new), `src/schu_colab/{sessions,ssh,jobs,cli,__init__}.py`,
+`tests/test_cost.py` (new, 18 tests), `tests/{conftest,test_cli,test_ssh}.py`, `README.md`, `tasklist.md`,
+`HANDOFF.md`.
+
+**Interfaces.**
+- Events (all with `name`, `time` ISO 8601 UTC): `new` (`hardware`, `shape`, `endpoint`; written by
+  `new_session` only when it created the session, not on `--reuse`), `stop` (by `stop_session` after Colab no
+  longer lists it), `seen` (`endpoint` when known; by `list_sessions` for every listed session, so `list`,
+  `status`, `new`, `stop` and the SSH pre-check, and by `Session.run` after any call that did not fail with 255;
+  at most one per session per 60 s, `SEEN_EVERY`), `job` (`id`, `seconds`, `started`; by `jobs.status`/`jobs.jobs`
+  for every `done` job not already in the ledger, so `job status/list/wait/kill` and `setup` record it).
+- `ledger`: `LEDGER`, `append(event, path=None)`, `read`, `recent(path, size)` (the last 1 MB, `RECENT_BYTES`),
+  `record_new/stop/seen/jobs`, `runs(events) -> list[Run]`, `Run(name, hardware, shape, endpoint, start, stop,
+  last_seen, jobs)` with `same_vm(endpoint)`, `stamp`, `parse_time`, `utc_now`.
+- `costs`: `CostReport(sessions, total_hours, total_units, approximate, usage, since, notes)` with `as_dict()`;
+  `SessionCost(name, hardware, shape, state, start, end, hours, units_per_hour, units, approximate, jobs)`;
+  `JobCost(id, seconds)`; `Usage(balance, rate_per_hour, active)`; `build_report(events, listed, now, name, since,
+  usage, notes)` (pure), `cost`, `hours_so_far`, `match_listed`, `parse_usage`, `account_usage`, `rate`,
+  `format_report`; states `STOPPED`, `RUNNING`, `ENDED_BY_COLAB`, `UNKNOWN_START`.
+- `sessions.check_name` (was `_check_name`) and `sessions.with_hours(listed)`; `list`/`status` JSON sessions gain
+  `hours` and `units` (None for a session schu-colab did not create).
+- Top-level exports: `cost`, `CostReport`, `SessionCost`, `JobCost`, `Usage`. The module is `costs` because
+  `schu_colab.cost` is the function.
+
+**Decisions.**
+- **colab 0.8.0 has `colab usage`** ("Show account compute-unit usage rate and balance"): it prints `Current
+  balance: 1768.30 compute units`, `Usage rate: 0.00/hr`, `Active assignments: 0`. `cost` shows all three (one
+  call, about 2 s); a failure becomes a note, not an error. The rate is the account total, not per session, so
+  the per-session rate stays the Step 2 table (`COST_PER_HOUR`). `list` does not call `colab usage` (one more
+  network call each time). No other subcommand (`status`, `log`) gives rates. No web pages were read.
+- Writes: `os.open(O_WRONLY|O_APPEND|O_CREAT)`, `flock(LOCK_EX)`, one `os.write` of the whole line. An
+  unwritable ledger prints a warning on stderr and the command goes on (its work is already done).
+- Runs: a `new` opens a run of that name; its `stop` closes it; `seen`/`job` events attach to the open run. A
+  `seen` on another endpoint (same name, another VM) does not count. A listed session is "running" only when its
+  name's latest run is open and the endpoint matches; otherwise it is "unknown start" (no hours, not in the
+  total). An open run that Colab no longer lists is "ended by Colab (time unknown)", counted to its last
+  `seen`/`job` (or 0 h when never seen). A new `new` of the same name leaves the old open run in that state.
+- `--since` clips each run's start to DATE and drops runs that ended before it; jobs are those seen after it.
+  Unknown-start sessions are always shown. A DATE without a zone is local time.
+- The seen throttle and the job dedupe read only the ledger's last 1 MB (a few weeks of use), so `list` and
+  `run` stay cheap; a job seen again after that would get a second line.
+
+**Gaps.** A session stopped with plain `colab stop` counts as "ended by Colab (time unknown)". Hours to a last
+`seen` undercount by up to a minute plus the time nobody looked. No measured rates beyond L4 and CPU Standard
+yet; `colab usage`'s rate with one session running could measure them (not done: no real session in this step).
+The ledger is never trimmed.
+
+**Real check (read-only).** `colab usage` printed the 3 lines above. `schu-colab cost` (3.8 s, no sessions)
+printed "no sessions in the ledger", total 0.00 h, and the balance 1768.30 units; `list` printed "no sessions".
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (192 passed in 13.5 s; 18 in `tests/test_cost.py`: appends,
+2 processes appending 300 lines of 0.5 KB each at once (0.6 s, all 600 lines whole and in order per writer;
+left unmarked as the only proof), the seen throttle, job dedupe, stopped/running/ended-by-Colab/unknown-start
+hours, another VM under the same name, a name reused after stop, `--since` and NAME, `colab usage` parsing, the
+ledger lines from `new`/`list`/`stop`, the `cost` command text and JSON, the API without usage, and jobs; plus a
+`seen` check in `tests/test_ssh.py`).

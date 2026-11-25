@@ -31,7 +31,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
-from schu_colab import doctor, sessions
+from schu_colab import doctor, ledger, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, StreamResult, find_program, last_line, run_command, stream_command
 
@@ -264,6 +264,8 @@ class Session:
             self.say(f"ssh to {self.name} dropped ({last_line(result.stderr)}); reconnecting once")
             self.connect()
             result = self._call(line, timeout or RUN_SECONDS, echo)
+        if result.returncode != SSH_FAILED:
+            ledger.record_seen({self.name: ""})
         return Result(result.returncode, result.stdout, result.stderr, round(time.monotonic() - start, 3))
 
     # -- files (rsync over the master; see :mod:`schu_colab.files`) ------------------------------

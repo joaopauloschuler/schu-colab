@@ -25,7 +25,7 @@ schu-colab --json doctor   # the same report as one JSON document
 
 ```bash
 schu-colab new NAME --gpu L4|G4|T4|A100|H100|CPU [--high-mem] [--reuse]
-schu-colab list            # name, hardware, shape, units/h (~ approximate); ⚠ marks GPU sessions
+schu-colab list            # name, hardware, shape, units/h (~ approximate), hours and units so far; ⚠ marks GPU sessions
 schu-colab status NAME
 schu-colab stop NAME       # stops exactly NAME, then checks `colab sessions` no longer lists it
 ```
@@ -35,6 +35,27 @@ schu-colab stop NAME       # stops exactly NAME, then checks `colab sessions` no
 capacity (HTTP 503). `--high-mem` is ignored for L4, which has one shape. The same functions are in
 Python: `schu_colab.new_session`, `list_sessions`, `session_status`, `stop_session` (sessions
 come back as `SessionInfo`).
+
+## Cost
+
+```bash
+schu-colab cost [NAME] [--since DATE]   # hours and compute units per session, the total, and the balance
+```
+
+schu-colab keeps a ledger, `~/.local/share/schu-colab/ledger.jsonl` (`$XDG_DATA_HOME` if set), one
+JSON line per event: `new` (name, hardware, shape, endpoint, time), `stop`, `seen` (Colab listed the
+session or a command ran on it; at most once a minute per session) and `job` (a job seen ending: id,
+seconds). Lines are appended under a file lock, so parallel commands are safe.
+
+`cost` gives each session's hours (from `new` to `stop`, or to now while `colab sessions` lists it)
+times its units/h (the `list` table; `~` marks an approximate rate), the jobs seen ending on it, the
+total, and the account balance and current rate from `colab usage`. A listed session schu-colab did
+not create is shown as "unknown start", without hours. A session schu-colab created but never stopped,
+which Colab no longer lists, is "ended by Colab (time unknown)" and counts up to the last time
+schu-colab saw it alive. `--since` (ISO date or time, local time without a zone) counts only from
+then. `list` shows the hours and units so far of the sessions schu-colab created. The ledger only
+records; nothing stops a session but `stop NAME`. In Python: `schu_colab.cost(name=None, since=None)
+-> CostReport`.
 
 ## Commands over SSH
 

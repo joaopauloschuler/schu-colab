@@ -29,6 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from schu_colab import ledger
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line
 from schu_colab.ssh import DEFAULT_CWD, NO_CWD
@@ -346,13 +347,20 @@ def start(session: Session, command: str | Sequence[str], cwd: str | None = None
 
 def status(session: Session, job_id: str) -> JobStatus:
     """The status of job ``job_id`` (state ``gone`` when its folder does not exist)."""
-    found = parse_status(run_script(session, status_script([check_id(job_id)], JOBS_DIR), f"job status {job_id}"))
+    found = _recorded(session, parse_status(run_script(session, status_script([check_id(job_id)], JOBS_DIR),
+                                                        f"job status {job_id}")))
     return found[0] if found else JobStatus(job_id, "gone")
 
 
 def jobs(session: Session) -> list[JobStatus]:
     """Every job on the session, oldest first."""
-    return parse_status(run_script(session, status_script((), JOBS_DIR), "listing jobs"))
+    return _recorded(session, parse_status(run_script(session, status_script((), JOBS_DIR), "listing jobs")))
+
+
+def _recorded(session: Session, found: list[JobStatus]) -> list[JobStatus]:
+    """``found``, after writing the ended jobs among them to the cost ledger."""
+    ledger.record_jobs(session.name, [(job.id, job.seconds, job.started) for job in found if job.state == "done"])
+    return found
 
 
 def logs(session: Session, job_id: str, offset: int = 0, limit: int = LOG_CHUNK) -> LogChunk:

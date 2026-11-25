@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from schu_colab import Result, Session, cli, doctor, process, sessions, ssh
+from schu_colab import Result, Session, cli, doctor, ledger, process, sessions, ssh
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, StreamResult
 
@@ -219,6 +219,7 @@ def test_run_json_and_remote_exit_code(vm: FakeVm, capsys: pytest.CaptureFixture
     assert {key: document[key] for key in ("command", "ok", "exit", "stdout", "stderr")} == \
         {"command": "run", "ok": False, "exit": 7, "stdout": "out\n", "stderr": "err\n"}
     assert isinstance(document["seconds"], float)
+    assert [(event["event"], event["name"]) for event in ledger.read()] == [("seen", "sc3")]  # alive, for the ledger
 
 
 def test_run_words_cwd_and_timeout(vm: FakeVm, monkeypatch: pytest.MonkeyPatch) -> None:
