@@ -1,0 +1,290 @@
+"""Colab sessions: ``new``, ``list``, ``status`` and ``stop``, on top of ``colab new/sessions/stop``.
+
+Only :func:`new_session` creates a session, and only :func:`stop_session` stops one, each by an
+explicit name. ``list`` and ``status`` only read ``colab sessions``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from schu_colab.doctor import COLAB_INSTALL_FIX
+from schu_colab.errors import SchuColabError
+from schu_colab.process import CommandResult, find_program, last_line, run_command
+
+#: The ``--gpu`` choices; CPU means ``colab new`` without ``--gpu``.
+HARDWARE_CHOICES = ("L4", "G4", "T4", "A100", "H100", "CPU")
+#: Accelerators with one machine shape: ``colab new --help`` says ``--high-mem`` is ignored for them.
+SINGLE_SHAPE = frozenset({"L4"})
+#: ``colab new`` took from 8 s to 3 min in schu-video-generator; this cuts a hung call.
+NEW_SECONDS = 600.0
+SESSIONS_SECONDS = 90.0
+STOP_SECONDS = 120.0
+#: The tries of ``colab new`` and the pause before each retry (schu-video-generator saw four HTTP
+#: 503s in a row for an L4).
+NEW_ATTEMPTS = 4
+RETRY_PAUSES = (30.0, 60.0, 120.0)
+#: What ``colab new`` prints when Google has no machine of that kind free.
+_NO_CAPACITY = re.compile(r"\b503\b|service unavailable|capacity", re.IGNORECASE)
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_SESSION_LINE = re.compile(r"\s*\[(?P<name>[^\]]+)\]\s+(?P<endpoint>[^\s|]+)\s*(?P<rest>.*)$")
+_FIELD = re.compile(r"\|\s*(?P<key>[^:|]+?)\s*:\s*(?P<value>[^|]*?)\s*(?=\||$)")
+
+#: Approximate Colab compute units per hour, keyed by (hardware, shape).
+#: Measured: L4 1.94 (schu-video-generator's L4 runs, docs/HOWTO-restyle-with-ltx-on-colab.md there);
+#: CPU Standard 0.08 (measured on the owner's account). The others are "approximate": rates reported
+#: publicly for Colab Pro, not measured by this project.
+COST_PER_HOUR: dict[tuple[str, str], tuple[float, str]] = {
+    ("L4", "Standard"): (1.94, "measured"),
+    ("CPU", "Standard"): (0.08, "measured"),
+    ("CPU", "High-RAM"): (0.12, "approximate"),
+    ("T4", "Standard"): (1.8, "approximate"),
+    ("T4", "High-RAM"): (1.9, "approximate"),
+    ("A100", "Standard"): (11.8, "approximate"),
+    ("A100", "High-RAM"): (12.0, "approximate"),
+    ("H100", "Standard"): (18.0, "approximate"),
+    ("H100", "High-RAM"): (18.3, "approximate"),
+}
+
+Say = Callable[[str], None]
+
+
+@dataclass(frozen=True)
+class Session:
+    """One line of ``colab sessions``: ``fields`` holds every ``Key: Value`` pair after the endpoint."""
+
+    name: str
+    endpoint: str
+    fields: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def hardware(self) -> str:
+        return self.fields.get("Hardware", "")
+
+    @property
+    def shape(self) -> str:
+        return self.fields.get("Shape", "")
+
+    @property
+    def gpu(self) -> bool:
+        """True for a GPU session (``Variant: GPU``, or a GPU name as the hardware)."""
+        return self.fields.get("Variant", "").upper() == "GPU" or self.hardware.upper() in HARDWARE_CHOICES[:-1]
+
+    def as_dict(self) -> dict[str, Any]:
+        """The session as JSON: uptime only when Colab reports one; cost from :data:`COST_PER_HOUR`."""
+        cost = COST_PER_HOUR.get((self.hardware.upper(), self.shape))
+        document: dict[str, Any] = {
+            "name": self.name, "endpoint": self.endpoint, "hardware": self.hardware, "shape": self.shape,
+            "variant": self.fields.get("Variant", ""), "gpu": self.gpu,
+            "units_per_hour": cost[0] if cost else None, "cost_source": cost[1] if cost else None,
+        }
+        if "Uptime" in self.fields:
+            document["uptime"] = self.fields["Uptime"]
+        return document
+
+
+def parse_sessions(text: str) -> list[Session]:
+    """The sessions in ``colab sessions`` output; lines like ``[ltx] gpu-l4-... | Hardware: L4 | ...``."""
+    sessions = []
+    for line in text.splitlines():
+        match = _SESSION_LINE.match(line)
+        if match and match["name"] != "colab":
+            fields = {item["key"]: item["value"] for item in _FIELD.finditer(match["rest"])}
+            sessions.append(Session(match["name"], match["endpoint"], fields))
+    return sessions
+
+
+def _colab() -> str:
+    path = find_program("colab")
+    if path is None:
+        raise SchuColabError("the colab CLI is not on PATH", COLAB_INSTALL_FIX)
+    return path
+
+
+def _check_name(name: str) -> None:
+    if not _NAME.fullmatch(name):
+        raise SchuColabError(f"bad session name {name!r}: use letters, digits, '.', '_' and '-'",
+                             "schu-colab list")
+
+
+def list_sessions() -> list[Session]:
+    """Every session ``colab sessions`` lists (this only reads)."""
+    result = run_command([_colab(), "sessions"], SESSIONS_SECONDS)
+    if not result.ok:
+        raise SchuColabError(f"`colab sessions` failed: {last_line(result.output)}", "schu-colab doctor")
+    return parse_sessions(result.output)
+
+
+def _find(name: str) -> Session | None:
+    return next((session for session in list_sessions() if session.name == name), None)
+
+
+def session_status(name: str) -> Session:
+    """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it."""
+    _check_name(name)
+    session = _find(name)
+    if session is None:
+        raise SchuColabError(f"no session named {name!r}", "schu-colab list")
+    return session
+
+
+def new_args(colab: str, name: str, hardware: str, high_mem: bool) -> list[str]:
+    """The ``colab new`` command line: CPU leaves ``--gpu`` out; ``--high-mem`` passes through."""
+    args = [colab, "new", "-s", name]
+    if hardware != "CPU":
+        args += ["--gpu", hardware]
+    return args + (["--high-mem"] if high_mem else [])
+
+
+def _hardware_matches(hardware: str, session: Session) -> bool:
+    return not session.gpu if hardware == "CPU" else session.hardware.upper() == hardware
+
+
+def _say_on_stderr(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = False,
+                say: Say = _say_on_stderr, sleep: Callable[[float], None] = time.sleep,
+                clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+    """Create the session ``name`` (``colab new``), retried on no capacity / HTTP 503.
+
+    Refuses a name Colab already lists, unless ``reuse`` (then the existing session is returned
+    when its hardware matches). Progress lines go to ``say``. Returns the session as JSON with
+    ``created``, ``wall_seconds`` and ``notes``.
+    """
+    _check_name(name)
+    hardware = hardware.upper()
+    if hardware not in HARDWARE_CHOICES:
+        raise SchuColabError(f"unknown hardware {hardware!r}; use one of {', '.join(HARDWARE_CHOICES)}",
+                             "schu-colab new --help")
+    notes = []
+    if high_mem and hardware in SINGLE_SHAPE:
+        notes.append(f"--high-mem is ignored for {hardware} (Colab offers it in one shape only)")
+    for note in notes:
+        say(f"note: {note}")
+    start = clock()
+    existing = _find(name)
+    if existing is not None:
+        if not reuse:
+            raise SchuColabError(f"a session named {name!r} already exists ({existing.hardware}, {existing.shape})",
+                                 f"schu-colab new {name} --gpu {hardware} --reuse   (or pick another name)")
+        if not _hardware_matches(hardware, existing):
+            raise SchuColabError(f"session {name!r} exists with hardware {existing.hardware}, not {hardware}",
+                                 f"schu-colab stop {name}   (or pick another name)")
+        return _new_result(existing, created=False, wall=clock() - start, notes=notes)
+    colab = _colab()
+    args = new_args(colab, name, hardware, high_mem)
+    reason = ""
+    for attempt in range(1, NEW_ATTEMPTS + 1):
+        say(f"creating session {name} ({hardware}{', high-RAM' if high_mem else ''}), "
+            f"try {attempt}/{NEW_ATTEMPTS} (8 s to 3 min)")
+        result = run_command(args, NEW_SECONDS)
+        session = _find(name)
+        if session is not None:
+            say(f"session {name} created ({session.hardware}, {session.shape}); billing has started")
+            return _new_result(session, created=True, wall=clock() - start, notes=notes)
+        reason = _failure_reason(result, hardware)
+        if not _NO_CAPACITY.search(result.output):
+            break
+        if attempt < NEW_ATTEMPTS:
+            pause = RETRY_PAUSES[min(attempt, len(RETRY_PAUSES)) - 1]
+            say(f"  not created: {reason}; trying again in {pause:.0f} s")
+            sleep(pause)
+    raise SchuColabError(f"could not create session {name!r} after {attempt} tr{'y' if attempt == 1 else 'ies'}: "
+                         f"{reason}", f"schu-colab new {name} --gpu {hardware}   (later, or with another --gpu)")
+
+
+def _failure_reason(result: CommandResult, hardware: str) -> str:
+    if _NO_CAPACITY.search(result.output):
+        return f"no {hardware} capacity right now (HTTP 503)"
+    return last_line(result.output) or f"`colab new` exited {result.returncode} and the session is not listed"
+
+
+def _new_result(session: Session, created: bool, wall: float, notes: list[str]) -> dict[str, Any]:
+    return {"command": "new", "ok": True, "created": created, "session": session.as_dict(),
+            "wall_seconds": round(wall, 1), "notes": notes}
+
+
+def stop_session(name: str) -> dict[str, Any]:
+    """Stop exactly the session ``name`` (``colab stop -s NAME``) and confirm ``colab sessions`` no longer lists it."""
+    session = session_status(name)
+    result = run_command([_colab(), "stop", "-s", name], STOP_SECONDS)
+    if _find(name) is not None:
+        raise SchuColabError(f"session {name!r} is still listed after `colab stop`: {last_line(result.output)}",
+                             f"schu-colab stop {name}")
+    return {"command": "stop", "ok": True, "stopped": session.as_dict()}
+
+
+def _cost(session: dict[str, Any]) -> str:
+    if session["units_per_hour"] is None:
+        return "cost unknown"
+    approx = "~" if session["cost_source"] == "approximate" else ""
+    return f"{approx}{session['units_per_hour']:g} units/h"
+
+
+def format_session(session: dict[str, Any]) -> str:
+    """One session as one text line; GPU sessions start with a warning sign."""
+    parts = [session["hardware"] or "?", session["shape"] or "?", _cost(session)]
+    if "uptime" in session:
+        parts.append(f"up {session['uptime']}")
+    return f"{'⚠ ' if session['gpu'] else '  '}{session['name']:<16} " + " | ".join(parts)
+
+
+def _format_list(result: dict[str, Any]) -> str:
+    if not result["sessions"]:
+        return "no sessions"
+    lines = [format_session(session) for session in result["sessions"]]
+    if any(session["gpu"] for session in result["sessions"]):
+        lines.append("⚠ = GPU session (bills by the hour until stopped); ~ = approximate rate")
+    return "\n".join(lines)
+
+
+def _format_new(result: dict[str, Any]) -> str:
+    verb = "created" if result["created"] else "reused"
+    return f"{verb} in {result['wall_seconds']:g} s:\n{format_session(result['session'])}"
+
+
+def _run_new(args: argparse.Namespace) -> dict[str, Any]:
+    return new_session(args.name, args.gpu, high_mem=args.high_mem, reuse=args.reuse)
+
+
+def _run_list(args: argparse.Namespace) -> dict[str, Any]:
+    return {"command": "list", "ok": True, "sessions": [session.as_dict() for session in list_sessions()]}
+
+
+def _run_status(args: argparse.Namespace) -> dict[str, Any]:
+    return {"command": "status", "ok": True, "session": session_status(args.name).as_dict()}
+
+
+def _run_stop(args: argparse.Namespace) -> dict[str, Any]:
+    return stop_session(args.name)
+
+
+def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
+    """Register ``schu-colab new``, ``list``, ``status`` and ``stop``."""
+    new = subparsers.add_parser("new", parents=[parent], help="create a session (billed until stopped)",
+                                description="Create the Colab session NAME, retried on no capacity (HTTP 503).")
+    new.add_argument("name", metavar="NAME")
+    new.add_argument("--gpu", required=True, type=str.upper, choices=HARDWARE_CHOICES,
+                     help="the accelerator; CPU means no GPU")
+    new.add_argument("--high-mem", action="store_true", help="a High-RAM machine shape (ignored for L4)")
+    new.add_argument("--reuse", action="store_true", help="return NAME if it already exists with this hardware")
+    new.set_defaults(handler=_run_new, render=_format_new)
+    listing = subparsers.add_parser("list", parents=[parent], help="list sessions with hardware, shape and cost",
+                                    description="List every Colab session (only reads).")
+    listing.set_defaults(handler=_run_list, render=_format_list)
+    status = subparsers.add_parser("status", parents=[parent], help="show one session",
+                                   description="Show the session NAME (only reads).")
+    status.add_argument("name", metavar="NAME")
+    status.set_defaults(handler=_run_status, render=lambda result: format_session(result["session"]))
+    stop = subparsers.add_parser("stop", parents=[parent], help="stop the session NAME",
+                                 description="Stop exactly the session NAME and confirm Colab no longer lists it.")
+    stop.add_argument("name", metavar="NAME")
+    stop.set_defaults(handler=_run_stop, render=lambda result: f"stopped: {format_session(result['stopped'])}")

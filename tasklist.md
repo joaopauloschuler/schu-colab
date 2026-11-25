@@ -6,9 +6,9 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `schu-colab`), `CLAUDE.md`, argparse CLI with `--json` and `--version`, errors that end with
   the next command, `schu-colab doctor` (colab CLI and version, signed in, SSH key, ssh/rsync/
   ssh-keygen), the conftest guard against real `colab`/`ssh`/`scp`/`rsync`/`ssh-keygen`.
-- [ ] **Step 2 — sessions.** `new`/`list`/`status`/`stop` with `--gpu L4|G4|T4|A100|H100|CPU`
-  and `--high-mem`; retries on HTTP 503 / no capacity; the machine shape (cores, RAM, GPU) shown
-  in `list`.
+- [x] **Step 2 — sessions.** `new`/`list`/`status`/`stop` with `--gpu L4|G4|T4|A100|H100|CPU`
+  and `--high-mem`; retries on HTTP 503 / no capacity; the machine shape (hardware and
+  High-RAM/Standard, as `colab sessions` reports it) and units per hour shown in `list`.
 - [ ] **Step 3 — SSH connection.** One held ssh master per session through `colab ssh
   --proxy-mode` (checked against `colab sessions` first), key creation, `run NAME -- cmd`, and
   the Python API.
