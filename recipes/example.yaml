@@ -1,0 +1,10 @@
+# An example recipe for `schu-colab setup NAME recipes/example.yaml --preset comfyui`:
+# a small tool, ffmpeg, and one ungated VAE (254 MB) linked into ComfyUI's models folder.
+# Every key is optional; see `schu-colab setup --help` and the docstring of schu_colab/recipes.py.
+apt: [ffmpeg]
+pip: ["huggingface_hub[hf_xet]"]
+git: []   # e.g. {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
+hf:
+  - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
+run:
+  - ls -laL /content/ComfyUI/models/vae

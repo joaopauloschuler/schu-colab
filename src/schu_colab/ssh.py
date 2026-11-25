@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from schu_colab.files import Transfer
     from schu_colab.forwards import Forward
     from schu_colab.jobs import JobStatus, LogChunk
+    from schu_colab.machine_setup import SetupReport
+    from schu_colab.recipes import Recipe
     from schu_colab.services import Service
 
 #: Where the master sockets, known_hosts files and lock files live.
@@ -345,6 +347,17 @@ class Session:
         from schu_colab import forwards
         return forwards.forwards(self)
 
+
+    # -- setup from recipes (see :mod:`schu_colab.machine_setup`) ----------------------------------
+
+    def setup(self, recipes: Recipe | Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
+              out: Callable[[str], None] | None = None) -> SetupReport:
+        """Apply ``recipes`` as one detached job, giving each ``###`` timing line to ``out``; items done before
+        are skipped unless ``force``. See :func:`schu_colab.machine_setup.setup`."""
+        from schu_colab import machine_setup
+        from schu_colab.recipes import Recipe
+        found = [recipes] if isinstance(recipes, Recipe) else list(recipes)
+        return machine_setup.setup(self, found, only, force, out)
 
 def end_master(name: str) -> bool:
     """End the master of session ``name`` (and so its port forwards) whoever opened it; True when one was running."""

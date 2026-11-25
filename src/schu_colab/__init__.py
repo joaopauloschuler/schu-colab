@@ -6,7 +6,8 @@ connection: ``Session(name).run(cmd) -> Result``, ``.push``/``.pull``/``.sync ->
 with an optional SHA-256 :class:`Checksum`), detached jobs (``.job_start``/``.job_status``/``.jobs``/
 ``.job_logs``/``.job_wait``/``.job_kill`` -> :class:`JobStatus`, :class:`LogChunk`), services
 (``.serve``/``.services`` -> :class:`Service`), local port forwards over the master (``.forward(port) -> int``,
-``.unforward``, ``.forwards`` -> :class:`Forward`), ``.close()``, a context manager).
+``.unforward``, ``.forwards`` -> :class:`Forward`), setup from recipes (``.setup(recipes) -> SetupReport``;
+recipes from :func:`load_recipe`, :func:`preset` or :class:`Recipe`), ``.close()``, a context manager).
 """
 
 __version__ = "0.1.0"
@@ -17,6 +18,10 @@ from schu_colab.files import Checksum, Transfer  # noqa: E402
 from schu_colab.jobs import JobStatus, LogChunk  # noqa: E402
 from schu_colab.forwards import Forward  # noqa: E402
 from schu_colab.services import Service  # noqa: E402
+from schu_colab.recipes import GitItem, HfItem, Recipe, load_recipe, parse_recipe  # noqa: E402
+from schu_colab.presets import preset  # noqa: E402
+from schu_colab.machine_setup import SetupReport  # noqa: E402
 
-__all__ = ["Checksum", "Forward", "JobStatus", "LogChunk", "Result", "Service", "Session", "SessionInfo", "Transfer",
-           "__version__", "list_sessions", "new_session", "session_status", "stop_session"]
+__all__ = ["Checksum", "Forward", "GitItem", "HfItem", "JobStatus", "LogChunk", "Recipe", "Result", "Service", "Session",
+           "SessionInfo", "SetupReport", "Transfer", "__version__", "list_sessions", "load_recipe", "new_session",
+           "parse_recipe", "preset", "session_status", "stop_session"]

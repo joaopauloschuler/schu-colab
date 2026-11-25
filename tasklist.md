@@ -16,7 +16,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   protected folders, delete only when asked (opt-in).
 - [x] **Step 5 — jobs.** Detached jobs with nohup/setsid: `start`/`status`/`list`/`logs`/`wait`/`kill`.
 - [x] **Step 6 — services.** `serve` and wait for the port; forward a port over the master.
-- [ ] **Step 7 — setup recipes.** YAML recipes: pip, apt, git, ungated Hugging Face downloads in
+- [x] **Step 7 — setup recipes.** YAML recipes: pip, apt, git, ungated Hugging Face downloads in
   parallel; idempotent and timed. Presets: ComfyUI and GPU WebGL.
 - [ ] **Step 8 — cost ledger.**
 - [ ] **Step 9 — agent guide and end-to-end run.** A one-page `AGENTS.md`, a `guide` command,

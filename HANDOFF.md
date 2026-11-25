@@ -317,3 +317,79 @@ needs `python3` on the VM. Service folders stay until the VM goes (no `job rm`).
 **Test.** `timeout 300 .venv/bin/python -m pytest -q` (150 passed in 5.3 s; 11 in `tests/test_services.py`, 3 of them
 run the snippets with a local `bash` against a local socket; 9 in `tests/test_forwards.py`; 1 new in
 `tests/test_jobs.py`).
+
+## Step 7 — setup recipes and presets
+
+**Built.** `schu-colab setup NAME [RECIPE.yaml ...] [--preset comfyui|gpu-webgl]... [--nodes OWNER/REPO[@REF],...]
+[--only SECTION]... [--force]` and `Session.setup(recipes, only=(), force=False, out=None) -> SetupReport`. A recipe
+(`apt`, `pip`, `git` `{url, dest, ref, requirements}`, `hf` `{repo, file, dest}`, `run`) becomes one bash script run as
+the Step 5 job `setup-<names>`; the local side follows its log, prints the `###` lines live and ends with a timing table.
+
+**Files.** New: `src/schu_colab/{recipes,presets,setupscript,machine_setup}.py`, `recipes/example.yaml`,
+`tests/test_setup.py` (24 tests). Changed: `src/schu_colab/{jobs,ssh,cli,__init__}.py`, `pyproject.toml`,
+`tests/test_cli.py`, `README.md`, `CLAUDE.md`, `tasklist.md`.
+
+**Interfaces.** `schu_colab.Recipe(name, apt, pip, git, hf, run)`, `GitItem(url, dest, ref, requirements)`,
+`HfItem(repo, file, dest)`, `load_recipe(path)`, `parse_recipe(data, name, source)`, `preset(name, nodes=())`,
+`SetupReport(session, job, recipes, items, seconds, wall_seconds, exit_code, tail)` with `ok`, `as_dict()`;
+`Session.setup`. In `recipes`: `SECTIONS`, `item_key`, `describe`. In `setupscript`: `setup_script(recipes, only, force,
+markers, hf_dir, hf_api)`, `merged_items`, `parse_timings -> (list[ItemTime], total)`, `stamp_lines`, `GATE`, `MARKERS`
+(`/content/.schu-colab/setup`), `HF_DIR` (`/content/hf`), `TORCH_LINES`. In `machine_setup`: `setup`, `gather`, `job_id`,
+`format_report`. In `jobs`: `remove_script`, `remove` (deletes an ended job's folder so its id can be used again). In
+`cli`: a parser default `positional_tail` lets list positionals follow options (`setup NAME --preset comfyui x.yaml`).
+
+**Decisions.**
+- **PyYAML is the one runtime dependency** (`PyYAML>=5.1`; CLAUDE.md's fixed decision now says so). The format is
+  YAML as the step asked; a stdlib subset parser would be more code than the rest of the format, and TOML needs 3.11.
+  Colab has PyYAML, but it is needed only here (the recipe is parsed locally). JSON recipes load too (YAML superset).
+- Order on the VM: `hf` tool check (`pip install -U huggingface_hub[hf_xet]` only when `hf` or `hf_xet` is missing),
+  then the downloads in a background subshell, `apt` (one `apt-get update` + install of all pending packages), `pip`
+  (one install), `git` items in order, wait for the downloads, then `run` lines (each `bash -c`; `blocked` once anything
+  failed). Independent sections keep going after a failure; the script exits 1 with `SETUP FAILED`.
+- Markers: one per item (`<section>-<16 hex of sha256(section, fields)>`), written only on success. `git` and `hf`
+  items also need their `.git` / linked file to exist, so a deleted file is fetched again. `apt`/`pip` packages are one
+  item each but installed in one call.
+- `hf`: the file goes to `/content/hf/<repo>/<file>` (as vidgen), `dest` is a folder that gets a symlink. Gating is
+  checked on the VM in the item (`python3 -c GATE https://huggingface.co/api/models/<repo>`): anything but
+  `"gated": false` fails the item. Downloads run with `env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN
+  HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_XET_HIGH_PERFORMANCE=1 hf download`.
+- `git` into a folder that already holds files (found live: the `hf` link into `ComfyUI/models/vae/` was made before
+  the ComfyUI clone, and `git clone` refused, exit 128): clone `--no-checkout` beside it, move `.git` in, `reset
+  --hard`. Untracked files (the links) stay.
+- Job id `setup-<names joined by ->` (`setup-<12 hex>` past 64 chars). An ended job of that id is removed first; a
+  running one with the same script is followed (Step 5's idempotent start). `--only` takes sections, not items.
+- A `run` entry whose first line is `# text` is labelled `run text` in the log (the gpu-webgl preset uses it).
+- Presets are Python (`presets.py`), not YAML files, because `comfyui` takes `--nodes`. `comfyui` does not pin
+  commits (vidgen's pins were for LTX); pin with `@REF` or a recipe `git` item. `gpu-webgl` writes only the two ICD
+  files; `LD_LIBRARY_PATH=/usr/lib64-nvidia` is already set in a Colab SSH shell (checked live), so no env file.
+- The two script tests take 1.1 and 2.3 s (4 bash runs with real git and python3). I left them unmarked like
+  Step 4's rsync tests: the whole suite is 9.4 s, and marking them slow would drop the only proof of the script.
+
+**Real check (colab 0.8.0, L4 `sc7`, 13:43-13:48 UTC, about 5.5 min of session, ~0.18 units).** `new sc7 --gpu L4`
+99 s, try 1. Runs of `setup sc7 --preset comfyui --preset gpu-webgl recipes/example.yaml` (ffmpeg, `huggingface_hub
+[hf_xet]`, the 254 MB ungated `Comfy-Org/Qwen-Image` VAE linked into `ComfyUI/models/vae/`):
+
+| run | what happened | VM s | here s |
+|---|---|---|---|
+| 1 | hf tool 0 s; apt ffmpeg 49 s (from +0) beside hf VAE 5 s (from +0); pip 2 s; git ComfyUI FAILED (folder not empty, fixed above); 2 run lines blocked | 51 | 59.4 |
+| 2 (fix) | 3 skipped; git ComfyUI + requirements 40 s; gpu-webgl 0 s (wrote both ICD files for NVIDIA L4); `ls` 0 s | 40 | 44.6 |
+| 3 `--nodes city96/ComfyUI-GGUF` | 6 skipped; git ComfyUI-GGUF + requirements 3 s | 3 | 7.3 |
+| 4 same again | all 8 skipped (hf tool check runs, 0 s) | 0 | 4.5 |
+
+torch stayed `2.14.1+cu130` (cuda True). `serve sc7 --port 8188 --cwd /content/ComfyUI -- python main.py --listen
+127.0.0.1 --port 8188 --disable-auto-launch` answered after 27.4 s; `/system_stats` gave comfyui_version 0.46.0;
+`/object_info` listed 1094 nodes including `UnetLoaderGGUF`, and `VAELoader` offered `qwen_image_vae.safetensors`. A
+recipe with `black-forest-labs/FLUX.1-dev` failed its item in 0 s: `black-forest-labs/FLUX.1-dev is gated ('auto') on
+Hugging Face; schu-colab downloads only ungated files and never uses a token`. `stop sc7` 5.7 s; `list` then showed no
+sessions.
+
+**Gaps.** No single clean run from an empty VM in one go (run 1 failed at git; runs 1+2 together cover every item).
+`--only` cannot pick one item. Markers live on the VM only; a new VM starts empty. A `run` line has no check path, so its
+marker alone decides (gpu-webgl on a CPU VM is marked done after "nothing to do"). The hf downloads run one after
+another inside their background subshell (xet parallelises each file). `setup` follows the log with one ssh call per
+second. A setup interrupted here goes on on the VM; the same command again follows it.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (174 passed in 9.4 s; 24 in `tests/test_setup.py`: parsing and
+11 mistake cases, YAML/JSON loading, keys and labels, presets, merging, the script run 4 times by a local bash with fake
+`apt-get`/`pip`/`hf`, a real local `git` repo and `file://` API answers, a gated and a missing repo, a clone into a
+non-empty folder, `remove_script`, timing-line parsing, `setup` and the CLI with faked jobs).

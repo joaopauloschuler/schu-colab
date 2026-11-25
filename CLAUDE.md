@@ -15,7 +15,7 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 - Every command that touches a session takes an explicit session name. Nothing creates or uses a
   session silently.
 - `--high-mem` is supported wherever a session is created.
-- Standard library only at runtime. pytest is the `test` extra.
+- Standard library only at runtime, except PyYAML (setup recipes are YAML). pytest is the `test` extra.
 
 ## Hard rules learned in schu-video-generator
 - **`colab ssh --proxy-mode -s NAME` creates a missing session** (and it is billed). Before any

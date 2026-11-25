@@ -7,11 +7,11 @@ import json
 import sys
 from typing import Any, NoReturn
 
-from schu_colab import __version__, doctor, files, forwards, jobs, services, sessions, ssh
+from schu_colab import __version__, doctor, files, forwards, jobs, machine_setup, services, sessions, ssh
 from schu_colab.errors import SchuColabError
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
-COMMAND_MODULES = (doctor, sessions, ssh, files, jobs, services, forwards)
+COMMAND_MODULES = (doctor, sessions, ssh, files, jobs, services, forwards, machine_setup)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -54,7 +54,12 @@ def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
 def _run(argv: list[str]) -> int:
     parser = build_parser()
     own, passed = split_command(argv)
-    args = parser.parse_args(own)
+    args, extra = parser.parse_known_args(own)
+    tail = getattr(args, "positional_tail", None)  # a list positional that may also follow the options
+    if extra and tail and not any(word.startswith("-") for word in extra):
+        getattr(args, tail).extend(extra)
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if passed and not getattr(args, "takes_command", False):
         raise SchuColabError(f"unexpected words after `--`: {' '.join(passed)}", "schu-colab --help")
     args.passed = passed

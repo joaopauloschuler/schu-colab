@@ -1,0 +1,75 @@
+"""Recipes shipped with schu-colab (``schu-colab setup NAME --preset P``).
+
+- **comfyui**: ComfyUI in ``/content/ComfyUI`` and the custom nodes named by ``nodes`` in its
+  ``custom_nodes/``, each with its ``requirements.txt`` installed without the torch lines (Colab's
+  torch is kept). Models come from a recipe of your own (``hf`` items with ``dest:
+  /content/ComfyUI/models/<kind>/``) given in the same ``setup`` command.
+- **gpu-webgl**: the NVIDIA Vulkan and EGL vendor files Colab leaves out, so Chromium (Playwright,
+  ``--use-angle=vulkan``) renders WebGL on the GPU. The libraries stay in ``/usr/lib64-nvidia``,
+  which is on ``LD_LIBRARY_PATH`` in a Colab SSH shell. Without ``nvidia-smi`` (a CPU VM) it
+  writes nothing and succeeds.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+
+from schu_colab.errors import SchuColabError
+from schu_colab.recipes import GitItem, Recipe
+
+COMFYUI_URL = "https://github.com/Comfy-Org/ComfyUI"
+COMFYUI_DIR = "/content/ComfyUI"
+#: Where Colab puts the NVIDIA driver's user-space libraries.
+NVIDIA_LIBS = "/usr/lib64-nvidia"
+NODE_PATTERN = re.compile(r"(?P<url>https://\S+?|[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*)(?:@(?P<ref>[\w./-]+))?")
+
+GPU_WEBGL = f"""# NVIDIA Vulkan and EGL vendor files
+NV={NVIDIA_LIBS}
+command -v nvidia-smi >/dev/null || {{ echo "no nvidia-smi (no GPU): nothing to do"; exit 0; }}
+for f in libGLX_nvidia.so.0 libEGL_nvidia.so.0; do
+  [ -f "$NV/$f" ] || {{ echo "no $NV/$f: nothing to do"; exit 0; }}
+done
+mkdir -p /etc/vulkan/icd.d /etc/glvnd/egl_vendor.d
+echo '{{"file_format_version": "1.0.1", "ICD": {{"library_path": "'"$NV"'/libGLX_nvidia.so.0", "api_version": "1.3.0"}}}}' \\
+  > /etc/vulkan/icd.d/nvidia_icd.json
+echo '{{"file_format_version": "1.0.0", "ICD": {{"library_path": "'"$NV"'/libEGL_nvidia.so.0"}}}}' \\
+  > /etc/glvnd/egl_vendor.d/10_nvidia.json
+echo "wrote /etc/vulkan/icd.d/nvidia_icd.json and /etc/glvnd/egl_vendor.d/10_nvidia.json for $(nvidia-smi --query-gpu=name --format=csv,noheader | head -n 1)"
+"""
+
+
+def node_item(spec: str) -> GitItem:
+    """The git item of a ComfyUI custom node: ``OWNER/REPO`` (on GitHub) or an https URL, ``@REF`` optional."""
+    match = NODE_PATTERN.fullmatch(spec.strip())
+    if not match:
+        raise SchuColabError(f"bad custom node {spec!r}: use OWNER/REPO[@REF] or https://...[@REF]",
+                             "schu-colab setup NAME --preset comfyui --nodes city96/ComfyUI-GGUF")
+    url = match["url"] if match["url"].startswith("https://") else f"https://github.com/{match['url']}"
+    folder = url.rstrip("/").removesuffix(".git").rsplit("/", 1)[-1]
+    return GitItem(url, f"{COMFYUI_DIR}/custom_nodes/{folder}", match["ref"], True)
+
+
+def comfyui(nodes: Sequence[str] = ()) -> Recipe:
+    """ComfyUI and the custom ``nodes``, each with its requirements (torch kept)."""
+    return Recipe("comfyui", git=(GitItem(COMFYUI_URL, COMFYUI_DIR, None, True), *map(node_item, nodes)),
+                  source="preset comfyui")
+
+
+def gpu_webgl() -> Recipe:
+    """The NVIDIA Vulkan and EGL vendor files (nothing on a VM without ``nvidia-smi``)."""
+    return Recipe("gpu-webgl", run=(GPU_WEBGL,), source="preset gpu-webgl")
+
+
+PRESETS = ("comfyui", "gpu-webgl")
+
+
+def preset(name: str, nodes: Sequence[str] = ()) -> Recipe:
+    """The preset ``name`` (one of :data:`PRESETS`); ``nodes`` only for ``comfyui``."""
+    if name == "comfyui":
+        return comfyui(nodes)
+    if nodes:
+        raise SchuColabError("--nodes goes with --preset comfyui", "schu-colab setup NAME --preset comfyui --nodes ...")
+    if name == "gpu-webgl":
+        return gpu_webgl()
+    raise SchuColabError(f"no preset {name!r} (presets: {', '.join(PRESETS)})", "schu-colab setup --help")

@@ -180,6 +180,19 @@ def kill_script(job_id: str, root: str = JOBS_DIR) -> str:
     ])
 
 
+def remove_script(job_id: str, root: str = JOBS_DIR) -> str:
+    """The shell lines that delete the folder of an ended job and print ``removed``, or print ``gone``
+    (no folder) or ``running`` (its runner is alive; nothing is deleted)."""
+    folder = shlex.quote(job_dir(job_id, root))
+    return "\n".join([
+        f"d={folder}",
+        '[ -d "$d" ] || { echo gone; exit 0; }',
+        'r=$(cat "$d/runner" 2>/dev/null)',
+        'if [ ! -e "$d/exit" ] && [ -n "$r" ] && kill -0 "$r" 2>/dev/null; then echo running; exit 0; fi',
+        'rm -rf "$d" && echo removed',
+    ])
+
+
 @dataclass(frozen=True)
 class JobStatus:
     """One job: its ``state`` (running, done, starting, lost or gone), ``exit_code`` when done, the
@@ -401,6 +414,12 @@ def kill(session: Session, job_id: str) -> JobStatus:
     if answer == "starting":
         raise SchuColabError(f"job {job_id} has no process yet", f"schu-colab job kill {session.name} {job_id}")
     return status(session, job_id)
+
+
+def remove(session: Session, job_id: str) -> str:
+    """Delete the folder of job ``job_id`` when it has ended, so its id can be used again; return
+    ``removed``, ``gone`` (there was none) or ``running`` (left alone)."""
+    return run_script(session, remove_script(check_id(job_id), JOBS_DIR), f"removing job {job_id}").strip()
 
 
 # -- commands ---------------------------------------------------------------------------------------

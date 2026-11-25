@@ -1,0 +1,316 @@
+"""Setup recipes: parsing and checks, presets, the generated script (run by a local ``bash`` with fake
+``apt-get``/``pip``/``hf`` and a real local ``git``), the timing lines, and the setup operation with faked jobs."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from schu_colab import cli, jobs, machine_setup, presets, setupscript
+from schu_colab.errors import SchuColabError
+from schu_colab.jobs import JobStatus
+from schu_colab.recipes import GitItem, HfItem, Recipe, describe, item_key, load_recipe, parse_recipe
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+# -- the format -------------------------------------------------------------------------------------
+
+def test_a_full_recipe_parses() -> None:
+    recipe = parse_recipe({
+        "apt": ["ffmpeg"], "pip": ["huggingface_hub[hf_xet]"],
+        "git": [{"url": "https://github.com/a/B", "dest": "/content/B", "ref": "v1", "requirements": True}],
+        "hf": [{"repo": "o/m", "file": "vae/x.safetensors", "dest": "/content/models/vae/"}],
+        "run": ["nvidia-smi"]}, "tiny")
+    assert recipe.git == (GitItem("https://github.com/a/B", "/content/B", "v1", True),)
+    assert recipe.hf == (HfItem("o/m", "vae/x.safetensors", "/content/models/vae/"),)
+    assert (recipe.apt, recipe.pip, recipe.run) == (("ffmpeg",), ("huggingface_hub[hf_xet]",), ("nvidia-smi",))
+    assert parse_recipe(None, "empty") == Recipe("empty")
+
+
+@pytest.mark.parametrize(("data", "message"), [
+    ({"apt": ["x"], "models": []}, "unknown key 'models'"),
+    ({"git": [{"url": "u", "dest": "d", "branch": "x"}]}, "git[0] has unknown key 'branch'"),
+    ({"git": [{"url": "u"}]}, "git[0] needs 'dest'"),
+    ({"hf": [{"repo": "o/m"}]}, "hf[0] needs 'file'"),
+    ({"hf": [{"repo": "no-owner", "file": "f"}]}, "is not OWNER/NAME"),
+    ({"hf": [{"repo": "o/m", "file": "../etc/passwd"}]}, "must be a path inside the repo"),
+    ({"apt": "ffmpeg"}, "apt must be a list"),
+    ({"apt": ["ffmpeg; rm -rf /"]}, "is not a Debian package name"),
+    ({"run": [""]}, "run[0] must be a non-empty string"),
+    ({"git": [{"url": "u", "dest": "d", "requirements": "yes"}]}, "requirements must be true or false"),
+    (["apt"], "a recipe is a mapping"),
+])
+def test_mistakes_are_errors(data: Any, message: str) -> None:
+    with pytest.raises(SchuColabError, match="my.yaml: .*" + message.replace("[", r"\[").replace("]", r"\]")):
+        parse_recipe(data, "my", "my.yaml")
+
+
+def test_load_recipe_reads_yaml_and_json(tmp_path: Path) -> None:
+    (tmp_path / "a.yaml").write_text("apt: [ffmpeg]\nhf:\n  - {repo: o/m, file: f.bin}\n", encoding="utf-8")
+    (tmp_path / "b.json").write_text(json.dumps({"pip": ["x"]}), encoding="utf-8")
+    (tmp_path / "bad.yaml").write_text("apt: [ffmpeg\n", encoding="utf-8")
+    assert load_recipe(tmp_path / "a.yaml").hf == (HfItem("o/m", "f.bin"),)
+    assert load_recipe(tmp_path / "b.json").name == "b"
+    with pytest.raises(SchuColabError, match="not valid YAML"):
+        load_recipe(tmp_path / "bad.yaml")
+    with pytest.raises(SchuColabError, match="cannot read the recipe"):
+        load_recipe(tmp_path / "missing.yaml")
+    assert load_recipe(REPO_ROOT / "recipes" / "example.yaml").hf[0].repo == "Comfy-Org/Qwen-Image"
+
+
+def test_item_keys_and_labels() -> None:
+    git = GitItem("https://github.com/o/ComfyUI-GGUF.git", "/content/x")
+    assert item_key("git", git) == item_key("git", GitItem("https://github.com/o/ComfyUI-GGUF.git", "/content/x"))
+    assert item_key("git", git) != item_key("git", GitItem("https://github.com/o/ComfyUI-GGUF.git", "/content/y"))
+    assert item_key("apt", "x").startswith("apt-") and item_key("apt", "x") != item_key("pip", "x")
+    assert describe("git", git) == "git ComfyUI-GGUF"
+    assert describe("hf", HfItem("o/m", "vae/a.st")) == "hf o/m/vae/a.st"
+    assert describe("run", "# link the models\nln -s a b") == "run link the models"
+    assert describe("run", "echo " + "x" * 80).endswith("...")
+
+
+# -- presets ----------------------------------------------------------------------------------------
+
+def test_comfyui_preset_with_nodes() -> None:
+    recipe = presets.preset("comfyui", ["city96/ComfyUI-GGUF", "https://github.com/kijai/ComfyUI-KJNodes.git@187868f"])
+    assert recipe.git == (
+        GitItem(presets.COMFYUI_URL, "/content/ComfyUI", None, True),
+        GitItem("https://github.com/city96/ComfyUI-GGUF", "/content/ComfyUI/custom_nodes/ComfyUI-GGUF", None, True),
+        GitItem("https://github.com/kijai/ComfyUI-KJNodes.git", "/content/ComfyUI/custom_nodes/ComfyUI-KJNodes",
+                "187868f", True))
+    with pytest.raises(SchuColabError, match="bad custom node"):
+        presets.node_item("not a node")
+    with pytest.raises(SchuColabError, match="no preset"):
+        presets.preset("nope")
+    with pytest.raises(SchuColabError, match="--nodes goes with --preset comfyui"):
+        machine_setup.gather([], ["gpu-webgl"], ["a/b"])
+
+
+def test_gpu_webgl_skips_without_nvidia_smi(tmp_path: Path) -> None:
+    run = subprocess.run(["/bin/bash", "-c", presets.GPU_WEBGL], capture_output=True, text=True, timeout=30,
+                         env={"PATH": str(tmp_path)}, check=True)
+    assert "no nvidia-smi (no GPU): nothing to do" in run.stdout
+    assert describe("run", presets.GPU_WEBGL) == "run NVIDIA Vulkan and EGL vendor files"
+
+
+def test_presets_come_first_and_items_are_merged_once(tmp_path: Path) -> None:
+    (tmp_path / "m.yaml").write_text("git:\n  - {url: https://github.com/Comfy-Org/ComfyUI, dest: /content/ComfyUI, "
+                                     "requirements: true}\napt: [ffmpeg]\n", encoding="utf-8")
+    recipes = machine_setup.gather([tmp_path / "m.yaml"], ["comfyui", "gpu-webgl"])
+    assert [recipe.name for recipe in recipes] == ["comfyui", "gpu-webgl", "m"]
+    items = setupscript.merged_items(recipes)
+    assert [item.label for item in items] == ["apt ffmpeg", "git ComfyUI", "run NVIDIA Vulkan and EGL vendor files"]
+    assert [item.section for item in setupscript.merged_items(recipes, ["run"])] == ["run"]
+    assert machine_setup.job_id(recipes) == "setup-comfyui-gpu-webgl-m"
+    long = [Recipe("r" * 40), Recipe("s" * 40)]
+    assert machine_setup.job_id(long).startswith("setup-") and len(machine_setup.job_id(long)) == 18
+
+
+# -- the script, run here with fake apt-get, pip and hf ---------------------------------------------
+
+FAKE = """#!/bin/bash
+echo "$(basename "$0") $*" >> {log}
+{body}
+"""
+FAKE_HF = """[ "$1" = download ] || exit 2
+[ -z "${HF_TOKEN:-}" ] || { echo "a token reached hf"; exit 9; }
+mkdir -p "$(dirname "$5/$3")" && echo weights > "$5/$3"
+"""
+FAKE_PIP = """for a in "$@"; do [ -f "$a" ] && sed 's/^/  req: /' "$a" >> {log}; done
+true
+"""
+
+
+@pytest.fixture
+def vm(tmp_path: Path) -> dict[str, Path]:
+    """A fake VM: a bin folder with apt-get, pip and hf; a git repo to clone; a Hugging Face API folder."""
+    bin_dir, log = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir()
+    bodies = {"apt-get": "true", "pip": FAKE_PIP.format(log=log), "hf": FAKE_HF}
+    for name, body in bodies.items():
+        path = bin_dir / name
+        path.write_text(FAKE.format(log=log, body=body), encoding="utf-8")
+        path.chmod(0o755)
+    source = tmp_path / "src-repo"
+    source.mkdir()
+    (source / "requirements.txt").write_text("torch>=2\nnumpy\ntorchvision\ntorchsde\n", encoding="utf-8")
+    git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(source)], check=True, timeout=30)
+    subprocess.run([*git, "add", "."], check=True, timeout=30)
+    subprocess.run([*git, "commit", "-q", "-m", "one"], check=True, timeout=30)
+    subprocess.run([*git, "tag", "v1"], check=True, timeout=30)
+    api = tmp_path / "api"
+    for repo, gated in (("o/open", False), ("o/closed", "manual")):
+        (api / repo).parent.mkdir(parents=True, exist_ok=True)
+        (api / repo).write_text(json.dumps({"id": repo, "gated": gated}), encoding="utf-8")
+    return {"root": tmp_path, "bin": bin_dir, "log": log, "source": source, "api": api}
+
+
+def _recipe(vm: dict[str, Path], hf_repo: str = "o/open") -> Recipe:
+    root = vm["root"]
+    return parse_recipe({
+        "apt": ["ffmpeg", "espeak-ng"], "pip": ["numpy"],
+        "git": [{"url": str(vm["source"]), "dest": str(root / "clone"), "ref": "v1", "requirements": True}],
+        "hf": [{"repo": hf_repo, "file": "vae/v.safetensors", "dest": str(root / "clone" / "models" / "vae")}],
+        "run": ["echo ran >> ran.txt"]}, "t")
+
+
+def _apply(vm: dict[str, Path], recipe: Recipe, force: bool = False) -> subprocess.CompletedProcess[str]:
+    script = setupscript.setup_script([recipe], (), force, str(vm["root"] / "markers"), str(vm["root"] / "hf"),
+                                      f"file://{vm['api']}")
+    env = {**os.environ, "PATH": f"{vm['bin']}:{os.environ['PATH']}", "HF_TOKEN": "secret"}
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, env=env,
+                          cwd=vm["root"])
+
+
+def test_script_installs_then_skips_then_forces(vm: dict[str, Path]) -> None:
+    first = _apply(vm, _recipe(vm))
+    assert first.returncode == 0, first.stdout + first.stderr
+    items, total = setupscript.parse_timings(first.stdout)
+    assert {item.what: item.state for item in items} == {
+        "hf tool": "done", "apt ffmpeg espeak-ng": "done", "pip numpy": "done", "git src-repo": "done",
+        "hf o/open/vae/v.safetensors": "done", "run echo ran >> ran.txt": "done"}
+    assert total is not None and all(item.seconds is not None for item in items)
+    link = vm["root"] / "clone" / "models" / "vae" / "v.safetensors"  # inside the clone
+    assert link.is_symlink() and link.read_text(encoding="utf-8") == "weights\n"
+    calls = vm["log"].read_text(encoding="utf-8")
+    assert calls.count("apt-get install") == 1 and "ffmpeg espeak-ng" in calls
+    assert "req: numpy" in calls and "req: torchsde" in calls and "req: torch>=2" not in calls
+    assert "req: torchvision" not in calls and "a token reached hf" not in first.stdout
+    assert (vm["root"] / "clone" / "requirements.txt").exists()
+
+    again = _apply(vm, _recipe(vm))
+    assert again.returncode == 0
+    states = {item.what: item.state for item in setupscript.parse_timings(again.stdout)[0]}
+    assert states.pop("hf tool") == "done"  # the tool check is cheap and always runs
+    assert set(states.values()) == {"skipped"}
+    assert len(states) == 6  # the two apt packages are two items
+    assert (vm["root"] / "ran.txt").read_text(encoding="utf-8") == "ran\n"
+
+    link.unlink()  # a marker without its file does not count
+    third = _apply(vm, _recipe(vm))
+    assert {item.what: item.state for item in setupscript.parse_timings(third.stdout)[0]}[
+        "hf o/open/vae/v.safetensors"] == "done"
+    forced = _apply(vm, _recipe(vm), force=True)
+    assert "skipped" not in {item.state for item in setupscript.parse_timings(forced.stdout)[0]}
+
+
+def test_a_gated_repo_fails_its_item_and_blocks_the_run_lines(vm: dict[str, Path]) -> None:
+    result = _apply(vm, _recipe(vm, "o/closed"))
+    assert result.returncode == 1
+    states = {item.what: item.state for item in setupscript.parse_timings(result.stdout)[0]}
+    assert states["hf o/closed/vae/v.safetensors"] == "failed"
+    assert states["git src-repo"] == "done"
+    assert states["run echo ran >> ran.txt"] == "blocked"
+    assert "o/closed is gated ('manual')" in result.stdout + result.stderr
+    assert "SETUP FAILED" in result.stdout
+    missing = _apply(vm, _recipe(vm, "o/missing"))
+    assert missing.returncode == 1 and "cannot read" in missing.stdout + missing.stderr
+
+
+def test_parse_timings() -> None:
+    log = "\n".join(["### 10:00:00 +0s start apt ffmpeg", "noise", "### 10:00:01 +1s start hf o/m/f",
+                     "### 10:00:05 +5s done apt ffmpeg in 5s", "### 10:00:09 +9s FAILED hf o/m/f in 8s (exit 1)",
+                     "### 10:00:09 +9s skip pip x (done before)", "### 10:00:09 +9s blocked run y (an earlier item "
+                     "failed)", "### 10:00:09 +9s SETUP FAILED in 9s (1 failed)"])
+    items, total = setupscript.parse_timings(log)
+    assert [(item.what, item.state, item.at, item.seconds) for item in items] == [
+        ("apt ffmpeg", "done", 0, 5), ("hf o/m/f", "failed", 1, 8), ("pip x", "skipped", 9, None),
+        ("run y", "blocked", 9, None)]
+    assert total == 9
+    assert setupscript.parse_timings("### 1 +2s start x")[1] is None
+
+
+# -- the operation and the command (jobs faked) -----------------------------------------------------
+
+class _FakeSession:
+    name = "sc7"
+
+    def __init__(self) -> None:
+        self.notes: list[str] = []
+
+    def say(self, line: str) -> None:
+        self.notes.append(line)
+
+
+LOG = ("### 10:00:00 +0s start apt ffmpeg\napt says hi\n### 10:00:04 +4s done apt ffmpeg in 4s\n"
+       "### 10:00:04 +4s SETUP DONE in 4s\n")
+
+
+@pytest.fixture
+def fake_jobs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    seen: dict[str, Any] = {"exit": 0, "log": LOG}
+
+    def follow(session: Any, job_id: str, offset: int, out: Any) -> None:
+        text = seen["log"]
+        out(text[:20])  # a line split across two chunks
+        out(text[20:])
+
+    monkeypatch.setattr(jobs, "remove", lambda session, job_id: seen.setdefault("removed", job_id))
+    monkeypatch.setattr(jobs, "start", lambda session, script, cwd, job_id: seen.update(script=script, id=job_id))
+    monkeypatch.setattr(jobs, "follow", follow)
+    monkeypatch.setattr(jobs, "status", lambda session, job_id: JobStatus(job_id, "done", seen["exit"]))
+    return seen
+
+
+def test_setup_runs_one_job_and_reports(fake_jobs: dict[str, Any]) -> None:
+    lines: list[str] = []
+    report = machine_setup.setup(_FakeSession(), [Recipe("t", apt=("ffmpeg",))], out=lines.append)
+    assert fake_jobs["removed"] == fake_jobs["id"] == "setup-t"
+    assert "apt_install" in fake_jobs["script"]
+    assert lines == ["### 10:00:00 +0s start apt ffmpeg", "### 10:00:04 +4s done apt ffmpeg in 4s",
+                     "### 10:00:04 +4s SETUP DONE in 4s"]
+    assert report.ok and report.seconds == 4 and report.tail == []
+    assert report.as_dict()["counts"] == {"done": 1, "skipped": 0, "failed": 0, "blocked": 0}
+    with pytest.raises(SchuColabError, match="nothing to set up"):
+        machine_setup.setup(_FakeSession(), [])
+    with pytest.raises(SchuColabError, match="not a section"):
+        machine_setup.setup(_FakeSession(), [Recipe("t")], only=["models"])
+
+
+def test_setup_command_text_and_failure(fake_jobs: dict[str, Any], tmp_path: Path,
+                                        capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "t.yaml").write_text("apt: [ffmpeg]\n", encoding="utf-8")
+    assert cli.main(["setup", "sc7", "--preset", "gpu-webgl", str(tmp_path / "t.yaml")]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("### 10:00:00 +0s start apt ffmpeg\n")
+    assert "setup-gpu-webgl-t on sc7: done; 1 done, 0 skipped" in out and "+0         4s  done     apt ffmpeg" in out
+    fake_jobs.update(exit=1, log="### 10:00:00 +0s start apt ffmpeg\nE: no package\n"
+                                 "### 10:00:01 +1s FAILED apt ffmpeg in 1s (exit 100)\n")
+    assert cli.main(["--json", "setup", "sc7", str(tmp_path / "t.yaml"), "--only", "apt"]) == 1
+    document = json.loads(capsys.readouterr().out)
+    assert document["ok"] is False and document["counts"]["failed"] == 1 and "E: no package" in document["tail"]
+    assert cli.main(["setup", "sc7", str(tmp_path / "t.yaml")]) == 1
+    assert "next: schu-colab job logs sc7 setup-t" in capsys.readouterr().out
+
+
+def test_a_clone_into_a_folder_that_already_holds_files(vm: dict[str, Path]) -> None:
+    dest = vm["root"] / "clone"
+    (dest / "models" / "vae").mkdir(parents=True)
+    (dest / "models" / "vae" / "v.safetensors").write_text("linked first\n", encoding="utf-8")
+    recipe = parse_recipe({"git": [{"url": str(vm["source"]), "dest": str(dest)}]}, "t")
+    result = _apply(vm, recipe)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (dest / "requirements.txt").exists() and (dest / ".git").is_dir()
+    assert (dest / "models" / "vae" / "v.safetensors").read_text(encoding="utf-8") == "linked first\n"
+
+
+def test_remove_script_deletes_only_ended_jobs(tmp_path: Path) -> None:
+    root = tmp_path / "jobs"
+    for name, files in (("ended", {"exit": "0", "runner": "1"}), ("live", {"runner": str(os.getpid())})):
+        (root / name).mkdir(parents=True)
+        for file, text in files.items():
+            (root / name / file).write_text(text, encoding="utf-8")
+
+    def remove(job_id: str) -> str:
+        return subprocess.run(["bash", "-c", jobs.remove_script(job_id, str(root))], capture_output=True, text=True,
+                              timeout=30, check=True).stdout.strip()
+
+    assert (remove("ended"), remove("live"), remove("nope")) == ("removed", "running", "gone")
+    assert sorted(path.name for path in root.iterdir()) == ["live"]

@@ -2,7 +2,7 @@
 
 An agent-first command line and Python interface to Google Colab, for AI agents. It is a wrapper
 on top of Google's `colab` CLI (google-colab-cli), which must be installed and signed in. Linux
-only, Python >= 3.10, standard library only.
+only, Python >= 3.10; PyYAML (for setup recipes) is the one runtime dependency.
 
 ## Install
 
@@ -150,6 +150,45 @@ In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None)` 
 return `Service` (`.name`, `.port`, `.answers`, `.job`, `.seconds`, `.local`); `.forward(port,
 local=None)` returns the local port, `.unforward(port)` the local port it removed, `.forwards()` a
 list of `Forward(local, remote)`.
+
+## Setting up a machine from a recipe
+
+```bash
+schu-colab setup NAME RECIPE.yaml [RECIPE.yaml ...] [--only SECTION]... [--force]
+schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...] --preset gpu-webgl models.yaml
+```
+
+A recipe is a short YAML file (every key optional, any other key an error; see `recipes/example.yaml`):
+
+```yaml
+apt: [ffmpeg]
+pip: ["huggingface_hub[hf_xet]"]
+git:
+  - {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
+hf:   # ungated Hugging Face files, no token
+  - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
+run:
+  - ls -laL /content/ComfyUI/models/vae
+```
+
+`setup` sends one bash script and runs it as the detached job `setup-<recipe names>` (presets
+first, then the files; an identical item appears once). The `hf` downloads run in the background
+while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). A
+`git` item with `requirements: true` installs `DEST/requirements.txt` without its torch lines
+(Colab's torch is kept); a folder that already holds files gets the clone around them. An `hf` file
+goes to `/content/hf/<repo>/<file>` and `dest` (a folder) gets a symlink to it; the item fails
+unless `https://huggingface.co/api/models/<repo>` says `"gated": false`, and downloads run with
+every token variable removed (`hf download`, xet transfer).
+
+Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT`; `setup` prints those lines
+as they come (`job logs --from`) and ends with a table of each item's start offset and seconds. A
+finished item leaves a marker in `/content/.schu-colab/setup/` (a hash of the item), so the same
+command again skips what is done (a `git` or `hf` item also needs its clone or file still there);
+`--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
+the last log lines. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the `--nodes` in its
+`custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and EGL vendor
+files, so Chromium renders WebGL on the GPU; nothing to do without `nvidia-smi`). In Python:
+`Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")])` returns a `SetupReport`.
 
 Every command accepts `--json` and prints one JSON document. Every error ends with the next
 command to run. `schu-colab --version` prints the version.
