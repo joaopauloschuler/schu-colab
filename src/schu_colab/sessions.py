@@ -56,7 +56,7 @@ Say = Callable[[str], None]
 
 
 @dataclass(frozen=True)
-class Session:
+class SessionInfo:
     """One line of ``colab sessions``: ``fields`` holds every ``Key: Value`` pair after the endpoint."""
 
     name: str
@@ -89,14 +89,14 @@ class Session:
         return document
 
 
-def parse_sessions(text: str) -> list[Session]:
+def parse_sessions(text: str) -> list[SessionInfo]:
     """The sessions in ``colab sessions`` output; lines like ``[ltx] gpu-l4-... | Hardware: L4 | ...``."""
     sessions = []
     for line in text.splitlines():
         match = _SESSION_LINE.match(line)
         if match and match["name"] != "colab":
             fields = {item["key"]: item["value"] for item in _FIELD.finditer(match["rest"])}
-            sessions.append(Session(match["name"], match["endpoint"], fields))
+            sessions.append(SessionInfo(match["name"], match["endpoint"], fields))
     return sessions
 
 
@@ -113,7 +113,7 @@ def _check_name(name: str) -> None:
                              "schu-colab list")
 
 
-def list_sessions() -> list[Session]:
+def list_sessions() -> list[SessionInfo]:
     """Every session ``colab sessions`` lists (this only reads)."""
     result = run_command([_colab(), "sessions"], SESSIONS_SECONDS)
     if not result.ok:
@@ -121,11 +121,11 @@ def list_sessions() -> list[Session]:
     return parse_sessions(result.output)
 
 
-def _find(name: str) -> Session | None:
+def _find(name: str) -> SessionInfo | None:
     return next((session for session in list_sessions() if session.name == name), None)
 
 
-def session_status(name: str) -> Session:
+def session_status(name: str) -> SessionInfo:
     """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it."""
     _check_name(name)
     session = _find(name)
@@ -142,7 +142,7 @@ def new_args(colab: str, name: str, hardware: str, high_mem: bool) -> list[str]:
     return args + (["--high-mem"] if high_mem else [])
 
 
-def _hardware_matches(hardware: str, session: Session) -> bool:
+def _hardware_matches(hardware: str, session: SessionInfo) -> bool:
     return not session.gpu if hardware == "CPU" else session.hardware.upper() == hardware
 
 
@@ -207,14 +207,20 @@ def _failure_reason(result: CommandResult, hardware: str) -> str:
     return last_line(result.output) or f"`colab new` exited {result.returncode} and the session is not listed"
 
 
-def _new_result(session: Session, created: bool, wall: float, notes: list[str]) -> dict[str, Any]:
+def _new_result(session: SessionInfo, created: bool, wall: float, notes: list[str]) -> dict[str, Any]:
     return {"command": "new", "ok": True, "created": created, "session": session.as_dict(),
             "wall_seconds": round(wall, 1), "notes": notes}
 
 
 def stop_session(name: str) -> dict[str, Any]:
-    """Stop exactly the session ``name`` (``colab stop -s NAME``) and confirm ``colab sessions`` no longer lists it."""
+    """Stop exactly the session ``name`` (``colab stop -s NAME``) and confirm ``colab sessions`` no longer lists it.
+
+    Its SSH master (if any) is ended first: it outlives the VM otherwise.
+    """
+    from schu_colab.ssh import end_master  # ssh imports this module
+
     session = session_status(name)
+    end_master(name)
     result = run_command([_colab(), "stop", "-s", name], STOP_SECONDS)
     if _find(name) is not None:
         raise SchuColabError(f"session {name!r} is still listed after `colab stop`: {last_line(result.output)}",

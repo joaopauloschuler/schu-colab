@@ -1,0 +1,311 @@
+"""The SSH connection to a Colab VM: ``ssh`` through ``colab ssh --proxy-mode``, one held master per session.
+
+- **Session check**: ``colab ssh --proxy-mode -s NAME`` creates a missing session (billed), so a
+  master is opened only after ``colab sessions`` lists NAME. Calls through the master carry
+  ``ProxyCommand=false``: when the master is gone they fail (ssh's exit code 255) instead of
+  starting a ``colab ssh`` of their own, and :meth:`Session.run` then checks and reconnects once.
+- **Key**: only ``~/.ssh/colab_ed25519`` (:data:`schu_colab.doctor.KEY`), created with
+  ``ssh-keygen`` when missing; ``colab ssh`` sends its public half to the VM.
+- **Master**: ``ControlMaster=yes``, ``ControlPersist`` :data:`PERSIST` (a forgotten master ends
+  after that long idle). The socket and a per-session known_hosts file live in
+  :data:`SOCKET_DIR` (mode 0700); the socket is named from a short hash of the session name so
+  the ControlPath fits a Unix socket path (:data:`SOCKET_PATH_MAX`). Opening is serialised by a
+  lock file per session; calls are not (they may run in parallel).
+- **No user config**: ``ssh -F /dev/null``; ``~/.ssh/config`` and ``~/.ssh/known_hosts`` are never
+  read or written. The login is ``root@colab`` (``colab ssh`` maps any host to the session).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import os
+import shlex
+import sys
+import time
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from types import TracebackType
+from typing import Any
+
+from schu_colab import doctor, sessions
+from schu_colab.errors import SchuColabError
+from schu_colab.process import CommandResult, StreamResult, find_program, last_line, run_command, stream_command
+
+#: Where the master sockets, known_hosts files and lock files live.
+SOCKET_DIR = Path.home() / ".cache" / "schu-colab" / "ssh"
+#: A Unix socket path must fit in 108 bytes (``sun_path``), its end byte included.
+SOCKET_PATH_MAX = 107
+LOGIN = "root@colab"
+#: A master nobody uses ends after this long.
+PERSIST = "20m"
+#: The folder a command runs in unless ``cwd`` says otherwise.
+DEFAULT_CWD = "/content"
+#: The time limit of one :meth:`Session.run` unless ``timeout`` says otherwise.
+RUN_SECONDS = 600.0
+OPEN_SECONDS = 90.0
+CONTROL_SECONDS = 15.0
+KEYGEN_SECONDS = 30.0
+#: ssh's own exit code: the connection failed (or the remote command exited 255).
+SSH_FAILED = 255
+#: The cheap command that proves a new master carries commands.
+PROBE = "echo schu-colab-ssh-ok"
+#: Exit code of a command whose ``cwd`` does not exist on the VM.
+NO_CWD = 3
+
+Say = Callable[[str], None]
+
+
+def _say_on_stderr(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def short_hash(text: str) -> str:
+    """12 hex characters of the SHA-256 of ``text``."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def control_path(name: str, socket_dir: Path | None = None) -> Path:
+    """The master socket of session ``name``: in ``socket_dir`` (default :data:`SOCKET_DIR`), else in
+    ``/tmp/schu-colab-UID`` when that path would not fit :data:`SOCKET_PATH_MAX` bytes."""
+    path = (socket_dir or SOCKET_DIR) / short_hash(name)
+    if len(os.fsencode(str(path))) > SOCKET_PATH_MAX:
+        path = Path("/tmp") / f"schu-colab-{os.getuid()}" / short_hash(name)
+    return path
+
+
+def ensure_key(key: Path, say: Say = _say_on_stderr) -> bool:
+    """Create the SSH key ``key`` when it is missing (``ssh-keygen``, no passphrase); True when created."""
+    if key.is_file():
+        return False
+    keygen = find_program("ssh-keygen")
+    if keygen is None:
+        raise SchuColabError("`ssh-keygen` is not on PATH", "sudo apt install openssh-client")
+    key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    result = run_command([keygen, "-t", "ed25519", "-N", "", "-C", "schu-colab", "-f", str(key)], KEYGEN_SECONDS)
+    if not result.ok or not key.is_file():
+        raise SchuColabError(f"could not create the SSH key {key}: {last_line(result.output)}",
+                             f'ssh-keygen -t ed25519 -N "" -C schu-colab -f {key}')
+    say(f"created the SSH key {key} (colab ssh sends its public half to the VM)")
+    return True
+
+
+@dataclass(frozen=True)
+class Result:
+    """One remote command: its exit code, stdout, stderr and wall time in seconds."""
+
+    exit: int
+    stdout: str
+    stderr: str
+    seconds: float
+
+    @property
+    def ok(self) -> bool:
+        return self.exit == 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def remote_command(command: str | Sequence[str], cwd: str | None = None) -> str:
+    """The shell line run on the VM: ``cd CWD || exit 3; COMMAND``.
+
+    ``command`` is a shell line (a string) or words (a sequence, each quoted). ``;`` rather than
+    ``&&`` after the ``cd``: ``cd X && cmd &`` would put the whole list in a background subshell
+    that keeps the ssh channel open until ``cmd`` ends. Anything detached must follow this shape.
+    """
+    line = command if isinstance(command, str) else shlex.join(command)
+    if not line.strip():
+        raise SchuColabError("no command to run", "schu-colab run NAME -- COMMAND...")
+    return f"cd {shlex.quote(cwd or DEFAULT_CWD)} || exit {NO_CWD}; {line}"
+
+
+class Session:
+    """The SSH connection to the Colab session ``name`` (see the module docstring).
+
+    ``run`` connects on first use. ``close`` ends the master when this object opened it. Usable as
+    a context manager. ``name`` must already exist (``schu-colab new``); nothing here creates one.
+    """
+
+    def __init__(self, name: str, say: Say = _say_on_stderr, socket_dir: Path | None = None) -> None:
+        self.name = name
+        self.say = say
+        self.socket_dir = socket_dir or SOCKET_DIR
+        self.opened = False
+
+    # -- paths and command lines ------------------------------------------------------------------
+
+    @property
+    def key(self) -> Path:
+        return doctor.KEY
+
+    @property
+    def control_path(self) -> Path:
+        return control_path(self.name, self.socket_dir)
+
+    @property
+    def known_hosts(self) -> Path:
+        return self.socket_dir / f"{short_hash(self.name)}.known_hosts"
+
+    def _proxy(self) -> str:
+        colab = find_program("colab") or "colab"
+        return shlex.join([colab, "ssh", "--proxy-mode", "-s", self.name, "-i", str(self.key)])
+
+    def ssh_args(self, *extra: str, proxy: bool = False) -> list[str]:
+        """``ssh`` with schu-colab's options, then ``extra``. Only ``proxy=True`` carries the real
+        ``colab ssh`` ProxyCommand; otherwise the call can only go through the master."""
+        options = ["-F", "/dev/null", "-i", str(self.key), "-o", "IdentitiesOnly=yes",
+                   "-o", f"ProxyCommand={self._proxy() if proxy else 'false'}",
+                   "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known_hosts}",
+                   "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                   "-o", "LogLevel=ERROR", "-o", f"ControlPath={self.control_path}"]
+        return [find_program("ssh") or "ssh", *options, *extra]
+
+    def login_args(self) -> list[str]:
+        """The ``ssh`` command a person or agent can run by hand: the master if one is up, else its own
+        connection through ``colab ssh --proxy-mode``."""
+        return self.ssh_args(LOGIN, proxy=True)
+
+    # -- master -----------------------------------------------------------------------------------
+
+    def prepare(self) -> None:
+        """Check Colab lists the session, create the key if needed, and make the socket folders (0700)."""
+        sessions.session_status(self.name)  # raises when Colab does not list it (colab ssh would create it)
+        ensure_key(self.key, self.say)
+        for folder in {self.socket_dir, self.control_path.parent}:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            folder.chmod(0o700)
+
+    def master_up(self) -> bool:
+        """Whether a master for this session answers (``ssh -O check``, local and cheap)."""
+        return run_command(self.ssh_args("-O", "check", LOGIN), CONTROL_SECONDS).ok
+
+    @contextmanager
+    def _open_lock(self) -> Iterator[None]:
+        with (self.socket_dir / f"{short_hash(self.name)}.lock").open("a", encoding="utf-8") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def connect(self) -> None:
+        """Check Colab lists the session, create the key if needed, and open a master when none
+        answers; a new master must carry :data:`PROBE`."""
+        if self.master_up():
+            return
+        self.prepare()
+        with self._open_lock():
+            if self.master_up():
+                return
+            self.known_hosts.unlink(missing_ok=True)  # a new VM has a new host key
+            self.control_path.unlink(missing_ok=True)
+            result = run_command(self.ssh_args("-o", "ControlMaster=yes", "-o", f"ControlPersist={PERSIST}",
+                                               "-f", "-N", LOGIN, proxy=True), OPEN_SECONDS)
+            if not result.ok or not self.master_up():
+                raise SchuColabError(f"cannot open an SSH connection to {self.name}: {last_line(result.output)}",
+                                     f"schu-colab doctor {self.name}")
+            self.opened = True
+        probe = self._call(PROBE, CONTROL_SECONDS, echo=False)
+        if probe.returncode != 0 or "schu-colab-ssh-ok" not in probe.stdout:
+            raise SchuColabError(f"the SSH connection to {self.name} opened but does not run commands: "
+                                 f"{last_line(probe.stderr)}", f"schu-colab doctor {self.name}")
+
+    def close(self) -> None:
+        """End the master when this object opened it (safe to repeat)."""
+        if self.opened:
+            run_command(self.ssh_args("-O", "exit", LOGIN), CONTROL_SECONDS)
+            self.opened = False
+
+    def __enter__(self) -> Session:
+        return self
+
+    def __exit__(self, kind: type[BaseException] | None, error: BaseException | None,
+                 trace: TracebackType | None) -> None:
+        self.close()
+
+    # -- commands ---------------------------------------------------------------------------------
+
+    def _call(self, line: str, timeout_seconds: float, echo: bool) -> StreamResult:
+        return stream_command(self.ssh_args("-o", "ControlMaster=no", LOGIN, line), timeout_seconds, echo)
+
+    def run(self, command: str | Sequence[str], cwd: str | None = None, timeout: float | None = None,
+            echo: bool = False) -> Result:
+        """Run ``command`` on the VM in ``cwd`` (default ``/content``) and return its :class:`Result`.
+
+        ``command`` is a shell line or a list of words. ``timeout`` (default :data:`RUN_SECONDS`)
+        stops the local ssh (exit 124); the remote command may go on running. ``echo`` copies
+        stdout and stderr here as they arrive. When the call fails with 255 and the master is gone,
+        it reconnects once and runs the command again.
+        """
+        line = remote_command(command, cwd)
+        start = time.monotonic()
+        self.connect()
+        result = self._call(line, timeout or RUN_SECONDS, echo)
+        if result.returncode == SSH_FAILED and not self.master_up():
+            self.say(f"ssh to {self.name} dropped ({last_line(result.stderr)}); reconnecting once")
+            self.connect()
+            result = self._call(line, timeout or RUN_SECONDS, echo)
+        return Result(result.returncode, result.stdout, result.stderr, round(time.monotonic() - start, 3))
+
+
+def end_master(name: str) -> bool:
+    """End the master of session ``name`` whoever opened it; True when one was running."""
+    session = Session(name)
+    if not session.master_up():
+        return False
+    run_command(session.ssh_args("-O", "exit", LOGIN), CONTROL_SECONDS)
+    return True
+
+
+def check_connection(name: str) -> doctor.Check:
+    """The doctor check for session ``name``: connect and run :data:`PROBE`, timed. Leaves the master up."""
+    start = time.monotonic()
+    try:
+        result = Session(name).run(PROBE, timeout=CONTROL_SECONDS)
+    except SchuColabError as error:
+        return doctor.Check(f"ssh to {name}", False, error.message, error.next_command)
+    if not result.ok:
+        return doctor.Check(f"ssh to {name}", False, f"exit {result.exit}: {last_line(result.stderr)}",
+                            f"schu-colab status {name}")
+    return doctor.Check(f"ssh to {name}", True, f"{LOGIN} answers ({time.monotonic() - start:.1f} s)")
+
+
+# -- commands ---------------------------------------------------------------------------------------
+
+def _run_run(args: argparse.Namespace) -> dict[str, Any]:
+    words = args.passed
+    command: str | list[str] = words[0] if len(words) == 1 else words
+    result = Session(args.name).run(command, cwd=args.cwd, timeout=args.timeout, echo=not args.json)
+    return {"command": "run", "ok": result.ok, "session": args.name, **result.as_dict()}
+
+
+def _run_ssh(args: argparse.Namespace) -> dict[str, Any]:
+    session = Session(args.name)
+    session.prepare()
+    login = session.login_args()
+    return {"command": "ssh", "ok": True, "session": args.name, "argv": login, "line": shlex.join(login)}
+
+
+def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
+    """Register ``schu-colab run`` and ``schu-colab ssh``."""
+    run = subparsers.add_parser(
+        "run", parents=[parent], help="run a command on a session over SSH", usage="schu-colab run NAME "
+        "[--cwd DIR] [--timeout SECONDS] [--json] -- COMMAND...",
+        description="Run COMMAND on the session NAME in /content (or --cwd), streaming its stdout and stderr; "
+                    "exit with its exit code. One word is a shell line ('ls | wc -l'); several words are "
+                    "quoted one by one.")
+    run.add_argument("name", metavar="NAME")
+    run.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
+    run.add_argument("--timeout", type=float, metavar="SECONDS",
+                     help=f"stop waiting after this long, exit 124 (default {RUN_SECONDS:g})")
+    run.set_defaults(handler=_run_run, render=lambda result: "", takes_command=True)
+    ssh = subparsers.add_parser(
+        "ssh", parents=[parent], help="print the ssh command line for a session",
+        description="Print the exact ssh command (ProxyCommand and ControlPath included) for the session NAME. "
+                    "It opens no shell. Check NAME is listed first: the ProxyCommand creates a missing session.")
+    ssh.add_argument("name", metavar="NAME")
+    ssh.set_defaults(handler=_run_ssh, render=lambda result: result["line"])

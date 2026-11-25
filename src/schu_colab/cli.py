@@ -7,11 +7,11 @@ import json
 import sys
 from typing import Any, NoReturn
 
-from schu_colab import __version__, doctor, sessions
+from schu_colab import __version__, doctor, sessions, ssh
 from schu_colab.errors import SchuColabError
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
-COMMAND_MODULES = (doctor, sessions)
+COMMAND_MODULES = (doctor, sessions, ssh)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -43,9 +43,21 @@ def _print_json(document: dict[str, Any]) -> None:
     print(json.dumps(document, indent=2, ensure_ascii=False))
 
 
+def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
+    """``argv`` before the first ``--`` (schu-colab's own words) and after it (a command to pass on)."""
+    if "--" not in argv:
+        return argv, []
+    index = argv.index("--")
+    return argv[:index], argv[index + 1:]
+
+
 def _run(argv: list[str]) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    own, passed = split_command(argv)
+    args = parser.parse_args(own)
+    if passed and not getattr(args, "takes_command", False):
+        raise SchuColabError(f"unexpected words after `--`: {' '.join(passed)}", "schu-colab --help")
+    args.passed = passed
     if args.version:
         if args.json:
             _print_json({"ok": True, "version": __version__})
@@ -62,17 +74,21 @@ def _run(argv: list[str]) -> int:
     if args.json:
         _print_json(result)
     else:
-        print(args.render(result))
+        text = args.render(result)
+        if text:
+            print(text)
+    if "exit" in result:  # `run` exits with the remote command's exit code
+        return int(result["exit"])
     return 0 if result["ok"] else 1
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run ``schu-colab``; return the exit code (0 ok, 1 a failed check, 2 an error)."""
+    """Run ``schu-colab``; return the exit code (0 ok, 1 a failed check, 2 an error; ``run``: the remote exit code)."""
     argv = sys.argv[1:] if argv is None else argv
     try:
         return _run(argv)
     except SchuColabError as error:
-        if "--json" in argv:
+        if "--json" in split_command(argv)[0]:
             _print_json({"ok": False, "error": error.message, "next": error.next_command})
         else:
             print(f"error: {error.message}\nnext: {error.next_command}", file=sys.stderr)

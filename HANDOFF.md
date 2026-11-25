@@ -89,3 +89,61 @@ replace the table with measured values. No core/RAM counts: `colab sessions` doe
 
 **Test.** `timeout 300 .venv/bin/python -m pytest -q` (57 passed in about 0.5 s; 24 in
 `tests/test_sessions.py`).
+
+## Step 3 — SSH connection, run, Python API
+
+**Built.** `src/schu_colab/ssh.py`: the SSH connection (`Session`), `schu-colab run NAME -- CMD...`,
+`schu-colab ssh NAME`, and `doctor NAME`. `stop` now ends the session's master before `colab stop`.
+
+**Files.** `src/schu_colab/ssh.py` (new), `src/schu_colab/{__init__,cli,doctor,process,sessions}.py`,
+`tests/test_ssh.py` (new, 23 tests), `tests/{conftest,test_cli,test_sessions}.py`, `README.md`,
+`tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.**
+- `schu_colab.Session(name, say=..., socket_dir=None)`: `.run(command, cwd=None, timeout=None,
+  echo=False) -> Result`, `.connect()`, `.prepare()`, `.close()`, `.master_up()`, `.ssh_args(*extra,
+  proxy=False)`, `.login_args()`, context manager. `schu_colab.Result(exit, stdout, stderr, seconds)`
+  with `ok` and `as_dict()`.
+- `ssh.ensure_key(key, say)`, `ssh.control_path(name, socket_dir)`, `ssh.remote_command(command, cwd)`,
+  `ssh.end_master(name)`, `ssh.check_connection(name) -> doctor.Check`; constants `SOCKET_DIR`
+  (`~/.cache/schu-colab/ssh`), `SOCKET_PATH_MAX` 107, `LOGIN`, `PERSIST` 20m, `RUN_SECONDS` 600,
+  `PROBE`, `NO_CWD` 3.
+- **Renamed**: the `colab sessions` line dataclass `sessions.Session` is now `SessionInfo` (so
+  `schu_colab.Session` is the connection, as the step asked).
+- `process.run_command` now captures through temporary files (an `ssh -f` master keeps inherited
+  pipes open); new `process.stream_command(args, timeout, echo) -> StreamResult(returncode, stdout,
+  stderr, seconds)` keeps the streams apart and copies them live when `echo`.
+- CLI: `cli.split_command(argv)` splits at the first `--`; words after it reach only commands that
+  set `takes_command=True` (`run`), as `args.passed`. A result with an `exit` key sets the process
+  exit code; an empty render prints nothing.
+
+**Decisions.**
+- Only the master-opening call (and the line `schu-colab ssh` prints) carries the real
+  `colab ssh --proxy-mode` ProxyCommand. Calls use `ControlMaster=no` and `ProxyCommand=false`, so a
+  call with no master fails with 255 instead of starting a proxy that could create a session.
+- Reconnect once only when the call exits 255 **and** `ssh -O check` says the master is gone; a
+  remote command that itself exits 255 is not run again.
+- When a master already answers, `run` skips `colab sessions` (0.5 s per call instead of about
+  1.3 s); `colab sessions` is checked every time a master is opened.
+- Opening a master is serialised by `flock` on `SOCKET_DIR/<hash>.lock`; calls take no lock. The
+  known_hosts file is emptied on each open (a new VM has a new host key).
+- The CLI `run` leaves the master up (held, `ControlPersist=20m`); `Session.close()` ends it only when
+  that object opened it. `stop` ends it regardless (found live: after `colab stop` the master and its
+  `colab ssh` proxy were still running a minute later).
+- Remote line: `cd DIR || exit 3; COMMAND` (`;`, not `&&`: see `remote_command`'s docstring).
+- One word after `--` is a shell line; several words are `shlex.join`ed.
+
+**Real check (colab 0.8.0, CPU Standard `sc3`).** `new sc3 --gpu CPU` 9.6 s. `run sc3 -- nproc`
+6.1 s (opens the master; printed `2`), `run sc3 -- python3 -c 'print(1)'` 1.3 s, a later `nproc`
+0.5 s. 5 parallel `--json run sc3 -- "sleep 2; echo pN"`: all exit 0 with their own output, each
+2.9-3.1 s, 3.8 s wall for the five. `--cwd /nope` exit 3; `'pwd; exit 5'` exit 5; `--timeout 2 --
+sleep 10` exit 124. `doctor sc3` all 7 checks ok in 3.9 s (`ssh to sc3` 0.4 s). The printed `ssh sc3`
+line ran `hostname`; `Session('sc3').run([...])` 0.39 s. `stop sc3` 6.6 s; the master had survived it,
+so I ended it by hand and added `end_master` to `stop`. Second run (new, run, stop 7.6 s): no
+proxy left, `colab sessions` listed only `ltx` (not touched).
+
+**Gaps.** A timeout stops the local ssh only; the remote command may go on. A dropped connection
+during a call runs the command again after reconnecting (the output of the first try was already
+streamed). Detached jobs are Step 5; files Step 4.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (80 passed in 0.83 s; 23 in `tests/test_ssh.py`).

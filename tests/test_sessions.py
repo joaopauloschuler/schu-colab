@@ -53,6 +53,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeColab:
     colab = FakeColab([LTX])
     monkeypatch.setattr(sessions, "run_command", colab)
     monkeypatch.setattr(sessions, "find_program", lambda name: "/usr/bin/colab")
+    monkeypatch.setattr("schu_colab.ssh.end_master", lambda name: colab.calls.append(["end_master", name]) or False)
     return colab
 
 
@@ -165,8 +166,8 @@ def test_stop_confirms(fake: FakeColab) -> None:
     fake.listed.append(SC2)
     result = sessions.stop_session("sc2")
     assert result["stopped"]["name"] == "sc2"
-    assert fake.calls[1] == ["/usr/bin/colab", "stop", "-s", "sc2"]
-    assert fake.verbs() == ["sessions", "stop", "sessions"]
+    assert fake.calls[1:3] == [["end_master", "sc2"], ["/usr/bin/colab", "stop", "-s", "sc2"]]
+    assert fake.verbs() == ["sessions", "sc2", "stop", "sessions"]
     assert fake.listed == [LTX]
 
 

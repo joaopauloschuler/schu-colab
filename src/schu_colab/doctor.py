@@ -112,13 +112,20 @@ def format_doctor(result: dict[str, Any]) -> str:
 
 
 def run_doctor(args: argparse.Namespace) -> dict[str, Any]:
-    """The ``doctor`` command."""
-    return doctor_result(run_checks())
+    """The ``doctor`` command; with a session NAME, also the SSH connection to it."""
+    checks = run_checks()
+    if args.name is not None:
+        from schu_colab.ssh import check_connection  # ssh imports doctor (KEY, Check)
+
+        checks.append(check_connection(args.name))
+    return doctor_result(checks)
 
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab doctor``."""
     parser = subparsers.add_parser(
         "doctor", parents=[parent], help="check the colab CLI, the sign-in, the SSH key and ssh/rsync",
-        description="Check this computer can drive Colab. Only reads: it lists sessions and creates none.")
+        description="Check this computer can drive Colab. Only reads: it lists sessions and creates none. "
+                    "With NAME (a listed session), also connect to it over SSH and run `echo`.")
+    parser.add_argument("name", metavar="NAME", nargs="?", help="a session to check the SSH connection to")
     parser.set_defaults(handler=run_doctor, render=format_doctor)

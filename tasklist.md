@@ -9,7 +9,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 2 — sessions.** `new`/`list`/`status`/`stop` with `--gpu L4|G4|T4|A100|H100|CPU`
   and `--high-mem`; retries on HTTP 503 / no capacity; the machine shape (hardware and
   High-RAM/Standard, as `colab sessions` reports it) and units per hour shown in `list`.
-- [ ] **Step 3 — SSH connection.** One held ssh master per session through `colab ssh
+- [x] **Step 3 — SSH connection.** One held ssh master per session through `colab ssh
   --proxy-mode` (checked against `colab sessions` first), key creation, `run NAME -- cmd`, and
   the Python API.
 - [ ] **Step 4 — files.** `push`/`pull`/`sync` with rsync over the master, SHA-256 checks,
