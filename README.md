@@ -67,5 +67,34 @@ with Session("NAME") as session:          # close() ends the master if this obje
     print(result.exit, result.stdout, result.stderr, result.seconds)
 ```
 
+## Files
+
+```bash
+schu-colab push NAME LOCAL [REMOTE] [--sha256 | --no-sha256]   # REMOTE default /content/<basename>
+schu-colab pull NAME REMOTE [LOCAL] [--sha256 | --no-sha256]   # LOCAL default ./<basename>
+schu-colab sync NAME LOCAL_DIR REMOTE_DIR [--delete] [--protect PATTERN]... [--exclude PATTERN]... [--sha256]
+schu-colab sync NAME LOCAL_DIR REMOTE_DIR --back [--exclude PATTERN]... [--sha256]
+```
+
+All three are `rsync -rlptz -s` over the session's SSH master (opened as for `run`); an unchanged
+file is not sent again. A relative REMOTE is under `/content`. A folder's contents land in the
+target folder; a file lands at the target path, or inside it when the target is a folder.
+`--sha256` hashes every file of the copy on both sides afterwards; it is on by default for a file
+and off for a folder (`--no-sha256` / `--sha256` override). A mismatch exits 1.
+
+`sync` sends new and changed files and deletes nothing unless `--delete` (then what is gone here
+is deleted there). `--protect PATTERN` paths are never deleted or overwritten on the VM;
+`--exclude PATTERN` paths are neither sent nor deleted. Patterns are rsync patterns (`keep/**`,
+`*.ckpt`, `/top-only`). `--back` copies REMOTE_DIR here instead, with `--update` (a newer file here
+is kept); it never deletes here and takes neither `--delete` nor `--protect`.
+
+`--json` prints `{direction, source, target, kind, files, bytes, seconds, mb_per_s, moved,
+deleted, sha256: {ok, checked, mismatched, seconds} | null}`; `seconds` is the whole command.
+Measured: about 3.5 MB/s each way on a CPU session (2.2 up, 3.2 down on an L4 in
+schu-video-generator). In Python: `Session(NAME).push(local, remote=None, sha256=None)`,
+`.pull(remote, local=None, sha256=None)`, `.sync(local_dir, remote_dir, delete=False, protect=(),
+exclude=(), back=False, sha256=False)`, each returning a `Transfer` (`.ok`, `.files`, `.bytes`,
+`.deleted`, `.checksum`, `.as_dict()`).
+
 Every command accepts `--json` and prints one JSON document. Every error ends with the next
 command to run. `schu-colab --version` prints the version.

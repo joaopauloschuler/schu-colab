@@ -147,3 +147,64 @@ during a call runs the command again after reconnecting (the output of the first
 streamed). Detached jobs are Step 5; files Step 4.
 
 **Test.** `timeout 300 .venv/bin/python -m pytest -q` (80 passed in 0.83 s; 23 in `tests/test_ssh.py`).
+
+## Step 4 — files (push, pull, sync)
+
+**Built.** `src/schu_colab/files.py`: `schu-colab push NAME LOCAL [REMOTE]`, `pull NAME REMOTE [LOCAL]`,
+`sync NAME LOCAL_DIR REMOTE_DIR [--delete] [--protect P]... [--exclude P]... [--back] [--sha256]`, all
+`rsync -rlptz -s --timeout=120` over the Step 3 master. `-e` is `Session.ssh_args("-o", "ControlMaster=no")`,
+each word quoted the way rsync splits `-e` (ported from vidgen's `colab_rsync.rsh`). `Session.push/pull/sync`
+return a `Transfer`; `--json` prints its `as_dict()` (files, bytes, seconds, MB/s, moved, deleted, sha256).
+
+**Files.** `src/schu_colab/files.py` (new), `src/schu_colab/{ssh,cli,__init__}.py`, `tests/test_files.py` (new,
+17 tests), `tests/{conftest,test_cli}.py`, `README.md`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** `Session.push(local, remote=None, sha256=None)`, `.pull(remote, local=None, sha256=None)`,
+`.sync(local_dir, remote_dir, delete=False, protect=(), exclude=(), back=False, sha256=False) -> Transfer`;
+`schu_colab.Transfer(command, direction, session, source, target, kind, files, deleted, seconds, checksum)` with
+`ok`, `bytes`, `mb_per_s`, `as_dict()`; `schu_colab.Checksum(checked, mismatched, seconds)`. In `files`:
+`push`, `pull`, `sync`, `sync_args`, `sync_filters`, `base_args`, `rsh`, `remote_path`, `run_rsync`,
+`remote_kind`, `local_hashes`, `remote_hashes`, `check_push`, `check_pull`, `parse_moved`.
+
+**Decisions.**
+- **SHA-256 default: on for a single file, off for a folder** (`--sha256`/`--no-sha256` override; `sync`
+  is opt-in). rsync already checks each file it moves with its own whole-file checksum, so SHA-256 is an
+  end-to-end extra. For one file it costs one read on each side (0.4-0.5 s for 20 MB, against 5.5 s of
+  copying) and catches the case that matters most (a model or a video). For a folder the check reads
+  every file on both sides, including the unchanged ones rsync skipped: re-pushing a 20 GB model folder
+  with one changed file would hash 40 GB to verify a few KB. `sync --sha256` hashes only the files moved.
+- `-s` (`--protect-args`): paths travel inside rsync's protocol, never on the VM's shell line. Tested
+  with `big $HOME; file.bin` in `dir with 'quote'` (the fake ssh's log never sees the path) and live with
+  `small dir/sub dir/a$b.txt`.
+- `--protect P` emits `--filter=P P` and `--exclude=P` (no `--delete-excluded`): the exclude alone already
+  stops both sending and deleting; the `P` rule keeps deletion blocked if a later flag ever adds
+  `--delete-excluded`. `keep/**` also keeps the `keep/` folder (rsync will not delete a folder holding
+  protected files; exit 0, tested).
+- `--back` refuses `--delete` (it would delete local work) and `--protect` (it guards VM paths; nothing on
+  the VM is written). Use `--exclude` there.
+- A relative REMOTE is under `/content` (same as `run`'s default cwd). A file push probes REMOTE (one
+  `run`, 0.4 s) so an existing folder takes the file inside it and the SHA-256 checks the right path;
+  `pull` probes always (file, folder or missing). Missing remote parents are made with
+  `--rsync-path=mkdir -p DIR && rsync` (from vidgen).
+- The VM side of the hash is a `python3 -c` script (JSON out), robust to any file name; the list of files
+  to hash goes as one base64 JSON argument, or the VM hashes the whole root when that is over 100 KB.
+- A dropped rsync (exit 255/12/30/35) with the master gone reconnects once and runs again (vidgen's rule).
+- conftest: the guard now lets `rsync` run only when its `-e` program lies inside the test's `tmp_path`
+  (the fake ssh); a test proves a plain `rsync` and one with `/usr/bin/ssh` are still refused.
+- The three real-rsync tests take 0.40-0.45 s each; I left them unmarked (the whole suite is 2.7 s and
+  marking them slow would drop the proof from the default run).
+
+**Real check (colab 0.8.0, CPU Standard `sc4`).** `new sc4 --gpu CPU` 8.2 s. VM: rsync 3.2.7 at
+`/usr/bin/rsync`, python3 at `/usr/bin/python3`, login root. `push` 20 MB random file 5.7 s (3.49 MB/s,
+SHA-256 0.4 s included); `pull` it back 5.5 s (3.66 MB/s); local `sha256sum` equal. Folder of 4 small files
+(names with spaces and `$`) `push --sha256` 1.3 s, `pull --sha256` 1.7 s, `diff -r` equal. After deleting
+`gone.txt` and the whole `keep/` here, `sync --delete --protect 'keep/**'` 1.0 s: deleted `gone.txt` there,
+sent `added.txt`, `keep/k.txt` survived. `sync --back` 1.4 s brought back a VM-made file. `stop sc4` 7.6 s;
+`colab sessions` then listed only `ltx` (not touched).
+
+**Gaps.** `seconds`/`mb_per_s` cover the whole command (probe and hash included), not rsync alone. `bytes`
+is the size of the files moved, not wire bytes. No progress output during a long copy. `--back` never
+deletes here (no mirror of VM deletions). A file name with a newline appears escaped in `moved`.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (97 passed in 2.7 s; 17 in `tests/test_files.py`, 4 of
+them with the real local rsync and a fake ssh).

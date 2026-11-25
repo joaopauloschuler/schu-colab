@@ -29,11 +29,14 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from schu_colab import doctor, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, StreamResult, find_program, last_line, run_command, stream_command
+
+if TYPE_CHECKING:
+    from schu_colab.files import Transfer
 
 #: Where the master sockets, known_hosts files and lock files live.
 SOCKET_DIR = Path.home() / ".cache" / "schu-colab" / "ssh"
@@ -250,6 +253,25 @@ class Session:
             self.connect()
             result = self._call(line, timeout or RUN_SECONDS, echo)
         return Result(result.returncode, result.stdout, result.stderr, round(time.monotonic() - start, 3))
+
+    # -- files (rsync over the master; see :mod:`schu_colab.files`) ------------------------------
+
+    def push(self, local: str | Path, remote: str | None = None, sha256: bool | None = None) -> Transfer:
+        """Copy a local file or folder to the VM (default ``/content/<basename>``); see
+        :func:`schu_colab.files.push`."""
+        from schu_colab import files
+        return files.push(self, local, remote, sha256)
+
+    def pull(self, remote: str, local: str | Path | None = None, sha256: bool | None = None) -> Transfer:
+        """Copy a file or folder from the VM here (default ``./<basename>``); see :func:`schu_colab.files.pull`."""
+        from schu_colab import files
+        return files.pull(self, remote, local, sha256)
+
+    def sync(self, local_dir: str | Path, remote_dir: str, delete: bool = False, protect: Sequence[str] = (),
+             exclude: Sequence[str] = (), back: bool = False, sha256: bool = False) -> Transfer:
+        """Make ``remote_dir`` match ``local_dir`` (``back``: the other way); see :func:`schu_colab.files.sync`."""
+        from schu_colab import files
+        return files.sync(self, local_dir, remote_dir, delete, protect, exclude, back, sha256)
 
 
 def end_master(name: str) -> bool:

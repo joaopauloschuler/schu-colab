@@ -12,7 +12,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 3 — SSH connection.** One held ssh master per session through `colab ssh
   --proxy-mode` (checked against `colab sessions` first), key creation, `run NAME -- cmd`, and
   the Python API.
-- [ ] **Step 4 — files.** `push`/`pull`/`sync` with rsync over the master, SHA-256 checks,
+- [x] **Step 4 — files.** `push`/`pull`/`sync` with rsync over the master, SHA-256 checks,
   protected folders, delete only when asked (opt-in).
 - [ ] **Step 5 — jobs.** Detached jobs with nohup/setsid: `start`/`status`/`logs`/`wait`/`kill`.
 - [ ] **Step 6 — services.** `serve` and wait for the port; forward a port over the master.
