@@ -1,0 +1,178 @@
+"""``schu-colab setup``: apply recipes and presets to a session as one detached job, and time each item.
+
+The script (:mod:`schu_colab.setupscript`) runs as the job ``setup-<recipe names>``; an ended job
+of that id is removed first, and a running one with the same script is followed instead of started
+again. The local side follows the job's log (``job logs --from``), prints its ``###`` lines as they
+come, and ends with a timing summary. The VM keeps a marker per finished item, so running the same
+setup again skips what is done (``force`` runs everything).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from schu_colab import jobs, presets, setupscript
+from schu_colab.errors import SchuColabError
+from schu_colab.recipes import SECTIONS, Recipe, load_recipe
+from schu_colab.setupscript import ItemTime
+
+if TYPE_CHECKING:
+    from schu_colab.ssh import Session
+
+#: The longest shell script sent as one job (one ssh argument).
+SCRIPT_MAX = 100_000
+#: Log lines shown when the setup fails.
+TAIL_LINES = 15
+
+
+@dataclass
+class SetupReport:
+    """The result of :func:`setup`: the ``job`` id, the recipe names, each item's timing, the VM's total
+    ``seconds``, the ``wall_seconds`` here, the job's ``exit_code`` and, on failure, the last log lines."""
+
+    session: str
+    job: str
+    recipes: list[str]
+    items: list[ItemTime]
+    seconds: int | None
+    wall_seconds: float
+    exit_code: int | None
+    tail: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.exit_code == 0
+
+    def as_dict(self) -> dict[str, Any]:
+        counts = {state: sum(item.state == state for item in self.items)
+                  for state in ("done", "skipped", "failed", "blocked")}
+        return {"session": self.session, "job": self.job, "recipes": self.recipes, "exit_code": self.exit_code,
+                "seconds": self.seconds, "wall_seconds": self.wall_seconds, "counts": counts,
+                "items": [item.as_dict() for item in self.items], "tail": self.tail}
+
+
+def job_id(recipes: Sequence[Recipe]) -> str:
+    """``setup-<names joined by ->``, or ``setup-<hash>`` when that is longer than a job id may be."""
+    name = "setup-" + "-".join(recipe.name for recipe in recipes)
+    if jobs.ID_PATTERN.fullmatch(name):
+        return name
+    return "setup-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+
+
+class _Lines:
+    """Collects log text and hands each complete ``###`` line to ``out``."""
+
+    def __init__(self, out: Callable[[str], None] | None) -> None:
+        self.out = out
+        self.text = ""
+        self._partial = ""
+
+    def __call__(self, text: str) -> None:
+        self.text += text
+        lines = (self._partial + text).split("\n")
+        self._partial = lines.pop()
+        if self.out is not None:
+            for line in setupscript.stamp_lines("\n".join(lines)):
+                self.out(line)
+
+
+def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
+          out: Callable[[str], None] | None = None, clock: Callable[[], float] = time.monotonic) -> SetupReport:
+    """Apply ``recipes`` (the sections in ``only``, or all) on ``session`` as one detached job, give each
+    ``###`` log line to ``out`` as it comes, and return the :class:`SetupReport` when the job has ended."""
+    if not recipes:
+        raise SchuColabError("nothing to set up: give a recipe file or --preset",
+                             f"schu-colab setup {session.name} recipes/example.yaml")
+    unknown = sorted(set(only) - set(SECTIONS))
+    if unknown:
+        raise SchuColabError(f"--only {unknown[0]!r} is not a section ({', '.join(SECTIONS)})",
+                             f"schu-colab setup {session.name} RECIPE --only hf")
+    script = setupscript.setup_script(recipes, only, force)
+    if len(script.encode("utf-8")) > SCRIPT_MAX:
+        raise SchuColabError(f"the setup script is over {SCRIPT_MAX} bytes; split the recipe",
+                             f"schu-colab setup {session.name} RECIPE --only apt")
+    began = clock()
+    name = job_id(recipes)
+    jobs.remove(session, name)
+    jobs.start(session, script, None, name)
+    lines = _Lines(out)
+    jobs.follow(session, name, 0, lines)
+    job = jobs.status(session, name)
+    items, total = setupscript.parse_timings(lines.text)
+    tail: list[str] = []
+    if job.exit_code != 0:
+        tail = [line for line in lines.text.splitlines() if line.strip()][-TAIL_LINES:]
+    return SetupReport(session.name, name, [recipe.name for recipe in recipes], items, total,
+                       round(clock() - began, 1), job.exit_code, tail)
+
+
+def gather(paths: Sequence[str | Path], preset_names: Sequence[str], nodes: Sequence[str] = ()) -> list[Recipe]:
+    """The presets (in the order given) and then the recipe files; ``nodes`` go to ``comfyui``."""
+    if nodes and "comfyui" not in preset_names:
+        raise SchuColabError("--nodes goes with --preset comfyui", "schu-colab setup NAME --preset comfyui --nodes ...")
+    found = [presets.preset(name, nodes if name == "comfyui" else ()) for name in preset_names]
+    return found + [load_recipe(path) for path in paths]
+
+
+# -- the command ------------------------------------------------------------------------------------
+
+def format_report(result: dict[str, Any]) -> str:
+    """The timing summary: one row per item (start offset, seconds, state, what), then the totals."""
+    rows = []
+    for item in result["items"]:
+        took = "" if item["seconds"] is None else f"{item['seconds']}s"
+        rows.append(f"  +{item['at']:<5} {took:>6}  {item['state']:<8} {item['what']}")
+    counts = result["counts"]
+    state = "done" if result["ok"] else f"FAILED (exit {result['exit_code']})"
+    head = (f"{result['job']} on {result['session']}: {state}; {counts['done']} done, {counts['skipped']} skipped, "
+            f"{counts['failed']} failed, {counts['blocked']} blocked; VM {result['seconds']} s, "
+            f"{result['wall_seconds']:g} s here")
+    text = "\n".join(["  start    took  state    item", *rows, head])
+    if not result["ok"]:
+        text += "\nlast log lines:\n" + "\n".join(f"  {line}" for line in result["tail"])
+        text += f"\nnext: schu-colab job logs {result['session']} {result['job']}"
+    return text
+
+
+def _print_now(line: str) -> None:
+    print(line, flush=True)
+
+
+def _run_setup(args: argparse.Namespace) -> dict[str, Any]:
+    from schu_colab.ssh import Session
+    session = Session(args.name)
+    recipes = gather(args.recipes, args.preset or [], [word for group in args.nodes or [] for word in group.split(",")
+                                                       if word])
+    report = setup(session, recipes, args.only or (), args.force, session.say if args.json else _print_now)
+    return {"command": "setup", "ok": report.ok, **report.as_dict()}
+
+
+def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
+    """Register ``schu-colab setup``."""
+    parser = subparsers.add_parser(
+        "setup", parents=[parent], help="install from recipe files and presets (apt/pip/git/hf/run), idempotent",
+        usage="schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [--nodes OWNER/REPO[@REF],...] "
+              "[--only SECTION]... [--force] [--json]",
+        description="Apply the presets and then the RECIPE files to the session NAME as one detached job "
+                    "(setup-<names>): apt, pip and git while the Hugging Face downloads run beside them, then the "
+                    "run lines. Prints the job's ### timing lines as they come and a summary at the end. Items done "
+                    "before are skipped (markers in /content/.schu-colab/setup); --force runs them again. A recipe "
+                    "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest}; "
+                    "ungated only, no token) and run; see recipes/example.yaml.")
+    parser.add_argument("name", metavar="NAME")
+    parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")
+    parser.add_argument("--preset", action="append", choices=presets.PRESETS,
+                        help="a recipe shipped with schu-colab (repeatable)")
+    parser.add_argument("--nodes", action="append", metavar="OWNER/REPO[@REF]",
+                        help="ComfyUI custom nodes for --preset comfyui (comma-separated, repeatable)")
+    parser.add_argument("--only", action="append", choices=SECTIONS, metavar="SECTION",
+                        help=f"apply only this section ({', '.join(SECTIONS)}; repeatable)")
+    parser.add_argument("--force", action="store_true", help="run every item again, markers or not")
+    parser.set_defaults(handler=_run_setup, render=format_report, positional_tail="recipes")
+

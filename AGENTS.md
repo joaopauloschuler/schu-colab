@@ -1,0 +1,95 @@
+# schu-colab for agents
+
+schu-colab drives Google Colab VMs from this computer: sessions, commands over SSH, files, detached
+jobs, services with port forwards, setup recipes, and a cost ledger. It wraps Google's `colab` CLI.
+
+## Install
+
+```bash
+pip install -e ~/app/schu-colab     # or the path of your schu-colab checkout
+schu-colab guide                    # prints this page
+```
+
+## Check this computer
+
+```bash
+schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has a fix line
+```
+
+## Rules
+
+- **Name every session yourself** (`new NAME`); every command takes NAME. Nothing picks one for you.
+- **Nothing stops by itself. You stop what you start** (`schu-colab stop NAME`), also after an error.
+- **GPU sessions bill** (L4 about 1.9 units/h). A CPU High-RAM session is cheap (0.26 units/h);
+  use it for any work that needs no GPU.
+- **An L4 is not always free.** `new` retries an HTTP 503 four times, which can take 17 minutes,
+  then fails; retry later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
+- **Never use Hugging Face tokens.** `setup` downloads only ungated files.
+- **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
+- Every error prints `next:` with the command to run next.
+
+## Recipes
+
+(a) A CPU High-RAM session runs a script:
+
+```bash
+schu-colab new cpu1 --gpu CPU --high-mem
+schu-colab push cpu1 script.py                      # -> /content/script.py
+schu-colab run cpu1 --timeout 3600 -- python3 script.py
+schu-colab stop cpu1
+```
+
+(b) An L4 with ComfyUI served and forwarded to `127.0.0.1:8188` here:
+
+```bash
+schu-colab new gpu1 --gpu L4
+printf 'hf:\n  - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}\n' > models.yaml
+schu-colab setup gpu1 --preset comfyui --preset gpu-webgl models.yaml
+schu-colab serve gpu1 --port 8188 --cwd /content/ComfyUI -- python main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch
+schu-colab forward gpu1 8188
+curl -s http://127.0.0.1:8188/system_stats
+```
+
+On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
+(`{repo, file, dest}`) and `run`; done items are skipped the next time.
+
+(c) Push a project, run a long job detached, follow it, pull the results:
+
+```bash
+schu-colab push gpu1 ./proj /content/proj
+schu-colab job start gpu1 --cwd /content/proj --id work -- python3 run.py
+schu-colab job logs gpu1 work --follow             # Ctrl-C leaves the job running
+schu-colab job wait gpu1 work                       # exits with the job's exit code
+schu-colab pull gpu1 /content/proj/out ./out
+```
+
+A job survives a dropped connection; `job status`, `job list`, `job kill` work on it.
+
+(d) Stop and check the cost:
+
+```bash
+schu-colab stop gpu1                                # also ends its SSH master and forwards
+schu-colab cost gpu1                                # hours, units, account balance
+schu-colab list                                     # "no sessions" when nothing is left
+```
+
+## Python API
+
+```python
+from schu_colab import Session, cost, load_recipe, new_session, preset, stop_session
+
+new_session("gpu1", "L4")
+with Session("gpu1") as s:
+    s.push("proj", "/content/proj")
+    s.setup([preset("comfyui"), load_recipe("models.yaml")])
+    s.job_start("python3 run.py", cwd="/content/proj", id="work")
+    print(s.job_wait("work").exit_code, s.run("nvidia-smi -L").stdout)
+    s.pull("/content/proj/out", "out")
+stop_session("gpu1")
+print(cost("gpu1").total_units)
+```
+
+## JSON
+
+Every command takes `--json` and prints one JSON document with an `ok` key; an error is
+`{"ok": false, "error": ..., "next": ...}`. `run` and `job wait` exit with the remote exit code.

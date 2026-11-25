@@ -1,0 +1,273 @@
+"""The bash script that applies recipes on the VM, and the timing lines it logs.
+
+Order: the ``hf`` CLI first (``huggingface_hub[hf_xet]`` when ``hf`` or the xet transfer is
+missing), then the ``hf`` downloads start in the background while ``apt``, ``pip`` and ``git``
+run; then the script waits for the downloads and runs the ``run`` lines in order (not after an
+earlier failure). ``apt`` and ``pip`` install every package not done before in one call.
+
+Every item logs ``### HH:MM:SS +Ns VERB WHAT`` lines (:func:`parse_timings` reads them back):
+``start``, ``done WHAT in Ns``, ``FAILED WHAT in Ns (exit N)``, ``skip WHAT (done before)`` and
+``blocked WHAT (an earlier item failed)``; the last line is ``SETUP DONE in Ns`` or ``SETUP FAILED
+in Ns (N failed)`` (exit 1). A finished item writes its marker ``MARKERS/<item_key>``; with a marker
+(and, for ``git`` and ``hf``, the clone or file still there) it is skipped unless ``force``.
+
+An ``hf`` item first asks ``https://huggingface.co/api/models/<repo>`` and fails unless ``gated``
+is ``false``; downloads run with every token variable removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``).
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, describe, item_key
+
+#: Where the item markers and the Hugging Face downloads live on the VM.
+MARKERS = "/content/.schu-colab/setup"
+HF_DIR = "/content/hf"
+HF_API = "https://huggingface.co/api/models"
+#: The pip spec installed when ``hf`` or the xet transfer is missing.
+HF_TOOL = "huggingface_hub[hf_xet]"
+#: requirements.txt lines left out so Colab's torch is kept.
+TORCH_LINES = r"^\s*(torch|torchvision|torchaudio)\s*([<>=~!;\[]|$)"
+
+#: Run as ``python3 -c GATE URL REPO``: exit 0 only when the model's API answer says ``"gated": false``.
+GATE = """import json, sys, urllib.error, urllib.request
+url, repo = sys.argv[1], sys.argv[2]
+try:
+    with urllib.request.urlopen(url, timeout=30) as answer:
+        info = json.load(answer)
+except urllib.error.HTTPError as error:
+    sys.exit(f"{repo}: Hugging Face answered HTTP {error.code} (no such repo, or a private one)")
+except (OSError, ValueError) as error:
+    sys.exit(f"{repo}: cannot read {url}: {error}")
+gated = info.get("gated") if isinstance(info, dict) else None
+if gated is not False:
+    sys.exit(f"{repo} is gated ({gated!r}) on Hugging Face; schu-colab downloads only ungated files and never uses a token")
+"""
+
+HEAD = r"""T0=$(date +%s)
+M={markers}
+H={hf_dir}
+FORCE={force}
+FAILS=$(mktemp)
+mkdir -p "$M" "$H" || exit 4
+stamp() {{ echo "### $(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s $*"; }}
+took() {{ echo "$(( $(date +%s) - $1 ))s"; }}
+have() {{ [ "$FORCE" = 0 ] && [ -e "$M/$1" ] && {{ [ -z "$2" ] || [ -e "$2" ]; }}; }}
+item() {{  # KEY WHAT CHECK FUNCTION
+  if have "$1" "$3"; then stamp "skip $2 (done before)"; return 0; fi
+  local s rc; s=$(date +%s)
+  stamp "start $2"
+  "$4"; rc=$?
+  if [ $rc = 0 ]; then printf '%s\n' "$2" > "$M/$1"; stamp "done $2 in $(took $s)"
+  else printf '%s\n' "$2" >> "$FAILS"; stamp "FAILED $2 in $(took $s) (exit $rc)"; fi
+  return $rc
+}}
+batch() {{  # SECTION FUNCTION, on the arrays todo (words) and keys (markers)
+  [ ${{#todo[@]}} -gt 0 ] || return 0
+  local s rc k what="$1 ${{todo[*]}}"; s=$(date +%s)
+  stamp "start $what"
+  "$2" "${{todo[@]}}"; rc=$?
+  if [ $rc = 0 ]; then for k in "${{keys[@]}}"; do printf '%s\n' "$what" > "$M/$k"; done; stamp "done $what in $(took $s)"
+  else printf '%s\n' "$what" >> "$FAILS"; stamp "FAILED $what in $(took $s) (exit $rc)"; fi
+}}
+want() {{  # KEY WHAT WORD: queue WORD for batch unless done before
+  if have "$1" ""; then stamp "skip $2 (done before)"; else todo+=("$3"); keys+=("$1"); fi
+}}
+apt_install() {{ export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends "$@"; }}
+pip_install() {{ pip install -q "$@"; }}
+requirements() {{  # DIR: pip install DIR/requirements.txt without the torch lines
+  [ -f "$1/requirements.txt" ] || return 0
+  local r; r=$(mktemp)
+  grep -v -E {torch} "$1/requirements.txt" > "$r"
+  pip install -q -r "$r"
+}}
+"""
+
+TAIL = """n=$(wc -l < "$FAILS")
+if [ "$n" -gt 0 ]; then stamp "SETUP FAILED in $(took $T0) ($n failed)"; exit 1; fi
+stamp "SETUP DONE in $(took $T0)"
+"""
+
+
+@dataclass(frozen=True)
+class Item:
+    """One item to apply: its ``section``, the entry itself, its marker ``key`` and its ``label``."""
+
+    section: str
+    entry: str | GitItem | HfItem
+    key: str
+    label: str
+
+
+def merged_items(recipes: Sequence[Recipe], only: Sequence[str] = ()) -> list[Item]:
+    """Every item of ``recipes``, section by section (each section in recipe order), each one once;
+    ``only`` keeps those sections."""
+    items: list[Item] = []
+    seen: set[str] = set()
+    for section in SECTIONS:
+        if only and section not in only:
+            continue
+        for recipe in recipes:
+            for entry in getattr(recipe, section):
+                key = item_key(section, entry)
+                if key not in seen:
+                    seen.add(key)
+                    items.append(Item(section, entry, key, describe(section, entry)))
+    return items
+
+
+def _git_body(item: GitItem) -> list[str]:
+    dest = shlex.quote(item.dest)
+    url = shlex.quote(item.url)
+    lines = [f"local d={dest} t",
+             # a folder that already holds files (an hf link made first) gets the clone's .git and its files
+             'if [ ! -d "$d/.git" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then',
+             f'  t=$(mktemp -d "$(dirname "$d")/.clone.XXXXXX") && git clone -q --no-checkout {url} "$t/c" && mv "$t/c/.git" "$d/.git" '
+             '&& rm -rf "$t" && git -C "$d" reset -q --hard || return',
+             f'elif [ ! -d "$d/.git" ]; then git clone -q {url} "$d" || return; fi']
+    if item.ref:
+        ref = shlex.quote(item.ref)
+        lines.append(f'if git -C "$d" fetch -q origin {ref}; then git -C "$d" checkout -q FETCH_HEAD; '
+                     f'else git -C "$d" checkout -q {ref}; fi || return')
+    lines.append('echo "commit $(git -C "$d" rev-parse HEAD)"')
+    if item.requirements:
+        lines.append('requirements "$d"')
+    return lines
+
+
+def hf_path(item: HfItem, hf_dir: str = HF_DIR) -> str:
+    """Where the file of ``item`` is downloaded on the VM."""
+    return f"{hf_dir}/{item.repo}/{item.file}"
+
+
+def hf_check(item: HfItem, hf_dir: str = HF_DIR) -> str:
+    """The path that proves ``item`` is still there: its link in ``dest``, or the download itself."""
+    return f"{item.dest.rstrip('/')}/{item.file.rsplit('/', 1)[-1]}" if item.dest else hf_path(item, hf_dir)
+
+
+def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
+    repo, file, path = shlex.quote(item.repo), shlex.quote(item.file), shlex.quote(hf_path(item, hf_dir))
+    lines = [
+        f'python3 -c "$GATE" {shlex.quote(f"{hf_api}/{item.repo}")} {repo} || return',
+        "local out",
+        "out=$(env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_XET_HIGH_PERFORMANCE=1 "
+        f'hf download {repo} {file} --local-dir {shlex.quote(f"{hf_dir}/{item.repo}")} 2>&1) '
+        "|| { printf '%s\\n' \"$out\" | tail -n 5; return 1; }",
+        f"[ -f {path} ] || {{ echo {shlex.quote(f'hf download wrote no {hf_path(item, hf_dir)}')}; return 1; }}",
+    ]
+    if item.dest:
+        dest = shlex.quote(item.dest)
+        lines.append(f"mkdir -p {dest} && ln -sfn {path} {shlex.quote(hf_check(item, hf_dir))}")
+    return lines
+
+
+def _function(name: str, body: Sequence[str]) -> str:
+    return "\n".join([f"{name}() {{", *(f"  {line}" for line in body), "}"])
+
+
+def _item_line(item: Item, function: str, check: str = "") -> str:
+    return f"item {item.key} {shlex.quote(item.label)} {shlex.quote(check)} {function}"
+
+
+def _batch(section: str, items: Sequence[Item], function: str) -> list[str]:
+    if not items:
+        return []
+    return ["todo=(); keys=()",
+            *(f"want {item.key} {shlex.quote(item.label)} {shlex.quote(str(item.entry))}" for item in items),
+            f"batch {section} {function}"]
+
+
+def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
+                 markers: str = MARKERS, hf_dir: str = HF_DIR, hf_api: str = HF_API) -> str:
+    """The bash script that applies ``recipes`` (the sections in ``only``, or all) on the VM."""
+    items = merged_items(recipes, only)
+    by_section = {section: [item for item in items if item.section == section] for section in SECTIONS}
+    head = HEAD.format(markers=shlex.quote(markers), hf_dir=shlex.quote(hf_dir), force=int(force),
+                       torch=shlex.quote(TORCH_LINES))
+    lines = [head]
+    if by_section["hf"]:
+        lines += [f"GATE={shlex.quote(GATE)}",
+                  _function("hf_tool", [f"command -v hf >/dev/null && python3 -c 'import hf_xet' 2>/dev/null && return 0",
+                                        f"pip install -q -U {shlex.quote(HF_TOOL)} || command -v hf >/dev/null"]),
+                  's=$(date +%s); stamp "start hf tool"; hf_tool; stamp "done hf tool in $(took $s)"']
+        downloads = []
+        for index, item in enumerate(by_section["hf"]):
+            assert isinstance(item.entry, HfItem)
+            lines.append(_function(f"hf_{index}", _hf_body(item.entry, hf_dir, hf_api)))
+            downloads.append(_item_line(item, f"hf_{index}", hf_check(item.entry, hf_dir)))
+        lines.append("( " + "\n  ".join(downloads) + "\n) &\nHF_PID=$!")
+    lines += _batch("apt", by_section["apt"], "apt_install")
+    lines += _batch("pip", by_section["pip"], "pip_install")
+    for index, item in enumerate(by_section["git"]):
+        assert isinstance(item.entry, GitItem)
+        lines.append(_function(f"git_{index}", _git_body(item.entry)))
+        lines.append(_item_line(item, f"git_{index}", f"{item.entry.dest}/.git"))
+    if by_section["hf"]:
+        lines.append('stamp "waiting for the hf downloads"; wait "$HF_PID"')
+    for index, item in enumerate(by_section["run"]):
+        lines.append(_function(f"run_{index}", [f"bash -c {shlex.quote(str(item.entry))}"]))
+        lines.append(f'if [ -s "$FAILS" ]; then stamp {shlex.quote(f"blocked {item.label} (an earlier item failed)")}; '
+                     f"else {_item_line(item, f'run_{index}')}; fi")
+    lines.append(TAIL)
+    return "\n".join(lines)
+
+
+# -- the timing lines ---------------------------------------------------------------------------------
+
+STAMP = re.compile(r"^### (?P<clock>\d\d:\d\d:\d\d) \+(?P<at>\d+)s (?P<verb>start|done|FAILED|skip|blocked|SETUP) "
+                   r"(?P<rest>.*)$")
+DONE = re.compile(r"^(?P<what>.*) in (?P<seconds>\d+)s$")
+FAILED = re.compile(r"^(?P<what>.*) in (?P<seconds>\d+)s \(exit (?P<exit>\d+)\)$")
+SETUP_END = re.compile(r"^(?P<state>DONE|FAILED) in (?P<seconds>\d+)s")
+
+
+@dataclass
+class ItemTime:
+    """One item in the log: ``what``, its ``state`` (running, done, failed, skipped, blocked), when it
+    started (``at``, seconds after the script began) and how long it took."""
+
+    what: str
+    state: str
+    at: int
+    seconds: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def stamp_lines(text: str) -> list[str]:
+    """The ``###`` lines of a setup log."""
+    return [line for line in text.splitlines() if line.startswith("### ")]
+
+
+def parse_timings(text: str) -> tuple[list[ItemTime], int | None]:
+    """The items in a setup log, in the order they started or were skipped, and the script's total
+    seconds (None until its ``SETUP`` line)."""
+    items: list[ItemTime] = []
+    total: int | None = None
+    for line in stamp_lines(text):
+        match = STAMP.match(line)
+        if not match:
+            continue
+        verb, rest, at = match["verb"], match["rest"], int(match["at"])
+        if verb == "start":
+            items.append(ItemTime(rest, "running", at))
+        elif verb in ("done", "FAILED"):
+            end = (DONE if verb == "done" else FAILED).match(rest)
+            if end:
+                for item in reversed(items):
+                    if item.what == end["what"] and item.state == "running":
+                        item.state, item.seconds = ("done" if verb == "done" else "failed"), int(end["seconds"])
+                        break
+        elif verb in ("skip", "blocked"):
+            items.append(ItemTime(rest.rsplit(" (", 1)[0], "skipped" if verb == "skip" else "blocked", at))
+        else:
+            end = SETUP_END.match(rest)
+            if end:
+                total = int(end["seconds"])
+    return items, total

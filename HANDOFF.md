@@ -1,0 +1,528 @@
+# Handoff
+
+One section per step, appended by the agent that did it.
+
+## Step 1 — skeleton and doctor
+
+**Built.** The `schu-colab` package (src layout, standard library only at runtime, pytest as the
+`test` extra), the argparse CLI with a global `--json` and `--version`, and `schu-colab doctor`.
+
+**Files.** `pyproject.toml`, `src/schu_colab/{__init__,__main__,cli,doctor,errors,process}.py`,
+`tests/{conftest,test_guard,test_process,test_doctor,test_cli}.py`, `CLAUDE.md`, `README.md`,
+`tasklist.md`, `HANDOFF.md`. `.venv/` was already in `.gitignore`.
+
+**Interfaces.**
+- `SchuColabError(message, next_command)` in `schu_colab/errors.py`. `cli.main` prints it as
+  `error: ...` / `next: ...` on stderr (exit 2), or `{"ok": false, "error", "next"}` on stdout
+  under `--json`. argparse usage errors go through the same path (`_Parser.error`).
+- Command pattern: a module with `add_parser(subparsers, parent)` that sets `handler` (returns a
+  JSON-ready dict with `ok`) and `render` (dict -> text), listed in `cli.COMMAND_MODULES`. The
+  `parent` parser gives each subcommand its own `--json`, so `--json` works before or after the
+  command. Exit code: 0 when `ok`, 1 when not (a failed doctor check), 2 on `SchuColabError`.
+- `schu_colab.process.run_command(args, timeout_seconds) -> CommandResult(returncode, output)`:
+  stdin is `/dev/null`, 127 for a missing program, 124 on timeout. `last_line` strips the rich
+  box drawing the `colab` CLI prints around errors. `find_program` wraps `shutil.which`.
+- `schu_colab.doctor`: `Check(name, ok, detail, fix)`, `run_checks()`, `doctor_result()`,
+  `format_doctor()`, `KEY = ~/.ssh/colab_ed25519`. The JSON document is `{"command": "doctor",
+  "ok", "checks": [...], "next"}`, `next` being the first failed check's fix.
+
+**Decisions.**
+- The sign-in check runs `colab sessions` (read-only, 90 s timeout, no stdin); it counts lines
+  shaped `[name] ...` for the detail. `colab version` (30 s timeout) gives the version; `colab`
+  has no `--version` flag.
+- The key check also reports a missing `.pub` half. It creates nothing (key creation is Step 3).
+- `tests/conftest.py` wraps `subprocess.Popen`, `os.system`, `os.exec*` and `os.posix_spawn*`
+  so that starting `colab`, `ssh`, `scp`, `rsync` or `ssh-keygen` (by any path) raises
+  `AssertionError`, and points `schu_colab.doctor.KEY` into `tmp_path`.
+- No `slow` marker yet: the whole suite takes under 1 s.
+
+**Gaps for later steps.** No session, SSH or file code yet. Step 2 needs a `colab sessions`
+parser (vidgen's `parse_sessions` regex in `src/vidgen/colab.py` is the reference); doctor's
+session count uses a simpler line match.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (33 passed in 0.40 s). By hand, once:
+`.venv/bin/schu-colab doctor` passed all 6 checks on the owner's machine (colab 0.8.0, 1 session
+listed).
+
+## Step 2 — sessions
+
+**Built.** `schu-colab new NAME --gpu {L4,G4,T4,A100,H100,CPU} [--high-mem] [--reuse]`, `list`,
+`status NAME`, `stop NAME`, and the same in Python (`schu_colab.new_session`, `list_sessions`,
+`session_status`, `stop_session`, `Session`), in `src/schu_colab/sessions.py`.
+
+**Files.** `src/schu_colab/sessions.py` (new), `src/schu_colab/{__init__,cli}.py`,
+`tests/test_sessions.py` (new), `tests/test_cli.py` (command list), `README.md`, `tasklist.md`,
+`HANDOFF.md`.
+
+**Interfaces.**
+- `parse_sessions(text) -> list[Session]`: a line `[name] endpoint | Key: Value | ...` gives
+  `Session(name, endpoint, fields)`; `[colab] ...` lines (the empty message) are skipped.
+  Properties `hardware`, `shape`, `gpu` (Variant GPU or a GPU name); `as_dict()` adds
+  `units_per_hour` and `cost_source` (`measured`/`approximate`/None) from `COST_PER_HOUR`, and
+  `uptime` only when Colab prints an `Uptime:` field (colab 0.8.0 prints none).
+- `new_session(name, hardware, high_mem=False, reuse=False, say=..., sleep=..., clock=...)`
+  returns `{"command": "new", "ok", "created", "session", "wall_seconds", "notes"}`. Progress lines
+  go to stderr (`say`), so `--json` stdout stays one document.
+- `stop_session(name)` returns `{"command": "stop", "ok", "stopped"}`; it raises when NAME is not
+  listed (stops nothing) or is still listed after `colab stop`.
+- `new_args(colab, name, hardware, high_mem)`: CPU leaves `--gpu` out; `--high-mem` passes through.
+
+**Decisions.**
+- Retries only when the `colab new` output matches 503 / Service Unavailable / capacity; other
+  failures (entitlement, sign-in) raise after 1 try. 4 tries, pauses 30, 60, 120 s. Success is
+  judged by `colab sessions` listing NAME, not by the exit code.
+- `--reuse` refuses an existing session whose hardware differs from `--gpu`.
+- Session names must match `[A-Za-z0-9][A-Za-z0-9._-]*`.
+- Costs: L4 1.94 and CPU Standard 0.08 units/h are measured; CPU High-RAM 0.12, T4, A100, H100
+  are approximate public figures; G4 has no entry (shown as "cost unknown").
+- doctor keeps its own simple line count (doctor cannot import sessions: sessions imports
+  doctor's `COLAB_INSTALL_FIX`).
+
+**Real check (colab 0.8.0).** `schu-colab new sc2 --gpu CPU --high-mem` created it in 9.7 s on
+try 1; `colab sessions` printed `[sc2] m-hm-use4b0-3hgc0ystwy658 | Hardware: CPU | Shape: High-RAM
+| Variant: DEFAULT` (a CPU session's variant is `DEFAULT`). `list` and `status sc2` showed it;
+`schu-colab stop sc2` stopped it and `colab sessions` then listed only `ltx` (not touched).
+
+**Gaps.** No measured rate for G4, T4, A100, H100 or CPU High-RAM. The ledger (Step 8) can
+replace the table with measured values. No core/RAM counts: `colab sessions` does not print them
+(Step 3 can read them over SSH).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (57 passed in about 0.5 s; 24 in
+`tests/test_sessions.py`).
+
+## Step 3 — SSH connection, run, Python API
+
+**Built.** `src/schu_colab/ssh.py`: the SSH connection (`Session`), `schu-colab run NAME -- CMD...`,
+`schu-colab ssh NAME`, and `doctor NAME`. `stop` now ends the session's master before `colab stop`.
+
+**Files.** `src/schu_colab/ssh.py` (new), `src/schu_colab/{__init__,cli,doctor,process,sessions}.py`,
+`tests/test_ssh.py` (new, 23 tests), `tests/{conftest,test_cli,test_sessions}.py`, `README.md`,
+`tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.**
+- `schu_colab.Session(name, say=..., socket_dir=None)`: `.run(command, cwd=None, timeout=None,
+  echo=False) -> Result`, `.connect()`, `.prepare()`, `.close()`, `.master_up()`, `.ssh_args(*extra,
+  proxy=False)`, `.login_args()`, context manager. `schu_colab.Result(exit, stdout, stderr, seconds)`
+  with `ok` and `as_dict()`.
+- `ssh.ensure_key(key, say)`, `ssh.control_path(name, socket_dir)`, `ssh.remote_command(command, cwd)`,
+  `ssh.end_master(name)`, `ssh.check_connection(name) -> doctor.Check`; constants `SOCKET_DIR`
+  (`~/.cache/schu-colab/ssh`), `SOCKET_PATH_MAX` 107, `LOGIN`, `PERSIST` 20m, `RUN_SECONDS` 600,
+  `PROBE`, `NO_CWD` 3.
+- **Renamed**: the `colab sessions` line dataclass `sessions.Session` is now `SessionInfo` (so
+  `schu_colab.Session` is the connection, as the step asked).
+- `process.run_command` now captures through temporary files (an `ssh -f` master keeps inherited
+  pipes open); new `process.stream_command(args, timeout, echo) -> StreamResult(returncode, stdout,
+  stderr, seconds)` keeps the streams apart and copies them live when `echo`.
+- CLI: `cli.split_command(argv)` splits at the first `--`; words after it reach only commands that
+  set `takes_command=True` (`run`), as `args.passed`. A result with an `exit` key sets the process
+  exit code; an empty render prints nothing.
+
+**Decisions.**
+- Only the master-opening call (and the line `schu-colab ssh` prints) carries the real
+  `colab ssh --proxy-mode` ProxyCommand. Calls use `ControlMaster=no` and `ProxyCommand=false`, so a
+  call with no master fails with 255 instead of starting a proxy that could create a session.
+- Reconnect once only when the call exits 255 **and** `ssh -O check` says the master is gone; a
+  remote command that itself exits 255 is not run again.
+- When a master already answers, `run` skips `colab sessions` (0.5 s per call instead of about
+  1.3 s); `colab sessions` is checked every time a master is opened.
+- Opening a master is serialised by `flock` on `SOCKET_DIR/<hash>.lock`; calls take no lock. The
+  known_hosts file is emptied on each open (a new VM has a new host key).
+- The CLI `run` leaves the master up (held, `ControlPersist=20m`); `Session.close()` ends it only when
+  that object opened it. `stop` ends it regardless (found live: after `colab stop` the master and its
+  `colab ssh` proxy were still running a minute later).
+- Remote line: `cd DIR || exit 3; COMMAND` (`;`, not `&&`: see `remote_command`'s docstring).
+- One word after `--` is a shell line; several words are `shlex.join`ed.
+
+**Real check (colab 0.8.0, CPU Standard `sc3`).** `new sc3 --gpu CPU` 9.6 s. `run sc3 -- nproc`
+6.1 s (opens the master; printed `2`), `run sc3 -- python3 -c 'print(1)'` 1.3 s, a later `nproc`
+0.5 s. 5 parallel `--json run sc3 -- "sleep 2; echo pN"`: all exit 0 with their own output, each
+2.9-3.1 s, 3.8 s wall for the five. `--cwd /nope` exit 3; `'pwd; exit 5'` exit 5; `--timeout 2 --
+sleep 10` exit 124. `doctor sc3` all 7 checks ok in 3.9 s (`ssh to sc3` 0.4 s). The printed `ssh sc3`
+line ran `hostname`; `Session('sc3').run([...])` 0.39 s. `stop sc3` 6.6 s; the master had survived it,
+so I ended it by hand and added `end_master` to `stop`. Second run (new, run, stop 7.6 s): no
+proxy left, `colab sessions` listed only `ltx` (not touched).
+
+**Gaps.** A timeout stops the local ssh only; the remote command may go on. A dropped connection
+during a call runs the command again after reconnecting (the output of the first try was already
+streamed). Detached jobs are Step 5; files Step 4.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (80 passed in 0.83 s; 23 in `tests/test_ssh.py`).
+
+## Step 4 — files (push, pull, sync)
+
+**Built.** `src/schu_colab/files.py`: `schu-colab push NAME LOCAL [REMOTE]`, `pull NAME REMOTE [LOCAL]`,
+`sync NAME LOCAL_DIR REMOTE_DIR [--delete] [--protect P]... [--exclude P]... [--back] [--sha256]`, all
+`rsync -rlptz -s --timeout=120` over the Step 3 master. `-e` is `Session.ssh_args("-o", "ControlMaster=no")`,
+each word quoted the way rsync splits `-e` (ported from vidgen's `colab_rsync.rsh`). `Session.push/pull/sync`
+return a `Transfer`; `--json` prints its `as_dict()` (files, bytes, seconds, MB/s, moved, deleted, sha256).
+
+**Files.** `src/schu_colab/files.py` (new), `src/schu_colab/{ssh,cli,__init__}.py`, `tests/test_files.py` (new,
+17 tests), `tests/{conftest,test_cli}.py`, `README.md`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** `Session.push(local, remote=None, sha256=None)`, `.pull(remote, local=None, sha256=None)`,
+`.sync(local_dir, remote_dir, delete=False, protect=(), exclude=(), back=False, sha256=False) -> Transfer`;
+`schu_colab.Transfer(command, direction, session, source, target, kind, files, deleted, seconds, checksum)` with
+`ok`, `bytes`, `mb_per_s`, `as_dict()`; `schu_colab.Checksum(checked, mismatched, seconds)`. In `files`:
+`push`, `pull`, `sync`, `sync_args`, `sync_filters`, `base_args`, `rsh`, `remote_path`, `run_rsync`,
+`remote_kind`, `local_hashes`, `remote_hashes`, `check_push`, `check_pull`, `parse_moved`.
+
+**Decisions.**
+- **SHA-256 default: on for a single file, off for a folder** (`--sha256`/`--no-sha256` override; `sync`
+  is opt-in). rsync already checks each file it moves with its own whole-file checksum, so SHA-256 is an
+  end-to-end extra. For one file it costs one read on each side (0.4-0.5 s for 20 MB, against 5.5 s of
+  copying) and catches the case that matters most (a model or a video). For a folder the check reads
+  every file on both sides, including the unchanged ones rsync skipped: re-pushing a 20 GB model folder
+  with one changed file would hash 40 GB to verify a few KB. `sync --sha256` hashes only the files moved.
+- `-s` (`--protect-args`): paths travel inside rsync's protocol, never on the VM's shell line. Tested
+  with `big $HOME; file.bin` in `dir with 'quote'` (the fake ssh's log never sees the path) and live with
+  `small dir/sub dir/a$b.txt`.
+- `--protect P` emits `--filter=P P` and `--exclude=P` (no `--delete-excluded`): the exclude alone already
+  stops both sending and deleting; the `P` rule keeps deletion blocked if a later flag ever adds
+  `--delete-excluded`. `keep/**` also keeps the `keep/` folder (rsync will not delete a folder holding
+  protected files; exit 0, tested).
+- `--back` refuses `--delete` (it would delete local work) and `--protect` (it guards VM paths; nothing on
+  the VM is written). Use `--exclude` there.
+- A relative REMOTE is under `/content` (same as `run`'s default cwd). A file push probes REMOTE (one
+  `run`, 0.4 s) so an existing folder takes the file inside it and the SHA-256 checks the right path;
+  `pull` probes always (file, folder or missing). Missing remote parents are made with
+  `--rsync-path=mkdir -p DIR && rsync` (from vidgen).
+- The VM side of the hash is a `python3 -c` script (JSON out), robust to any file name; the list of files
+  to hash goes as one base64 JSON argument, or the VM hashes the whole root when that is over 100 KB.
+- A dropped rsync (exit 255/12/30/35) with the master gone reconnects once and runs again (vidgen's rule).
+- conftest: the guard now lets `rsync` run only when its `-e` program lies inside the test's `tmp_path`
+  (the fake ssh); a test proves a plain `rsync` and one with `/usr/bin/ssh` are still refused.
+- The three real-rsync tests take 0.40-0.45 s each; I left them unmarked (the whole suite is 2.7 s and
+  marking them slow would drop the proof from the default run).
+
+**Real check (colab 0.8.0, CPU Standard `sc4`).** `new sc4 --gpu CPU` 8.2 s. VM: rsync 3.2.7 at
+`/usr/bin/rsync`, python3 at `/usr/bin/python3`, login root. `push` 20 MB random file 5.7 s (3.49 MB/s,
+SHA-256 0.4 s included); `pull` it back 5.5 s (3.66 MB/s); local `sha256sum` equal. Folder of 4 small files
+(names with spaces and `$`) `push --sha256` 1.3 s, `pull --sha256` 1.7 s, `diff -r` equal. After deleting
+`gone.txt` and the whole `keep/` here, `sync --delete --protect 'keep/**'` 1.0 s: deleted `gone.txt` there,
+sent `added.txt`, `keep/k.txt` survived. `sync --back` 1.4 s brought back a VM-made file. `stop sc4` 7.6 s;
+`colab sessions` then listed only `ltx` (not touched).
+
+**Gaps.** `seconds`/`mb_per_s` cover the whole command (probe and hash included), not rsync alone. `bytes`
+is the size of the files moved, not wire bytes. No progress output during a long copy. `--back` never
+deletes here (no mirror of VM deletions). A file name with a newline appears escaped in `moved`.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (97 passed in 2.7 s; 17 in `tests/test_files.py`, 4 of
+them with the real local rsync and a fake ssh).
+
+## Step 5 — detached jobs
+
+**Built.** `src/schu_colab/jobs.py`: `schu-colab job start NAME [--cwd DIR] [--id ID] -- CMD...`, `job status NAME ID`,
+`job list NAME`, `job logs NAME ID [--from OFFSET] [--follow]`, `job wait NAME ID [--timeout S]`, `job kill NAME ID`.
+Each operation is one small shell snippet over `Session.run` (`wait` and `--follow` poll).
+
+**Files.** `src/schu_colab/jobs.py` (new), `src/schu_colab/{ssh,cli,__init__}.py`, `tests/test_jobs.py` (new, 32 tests),
+`tests/test_cli.py` (command list), `README.md`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** `Session.job_start(command, cwd=None, id=None)`, `.job_status(id)`, `.jobs()`, `.job_wait(id,
+timeout=None)`, `.job_kill(id) -> JobStatus`; `.job_logs(id, offset=0) -> LogChunk`. `schu_colab.JobStatus(id, state,
+exit_code, pid, started, ended, seconds, cmd, killed)` with `running`, `as_dict()`; `schu_colab.LogChunk(id, text,
+offset, next_offset, size, done)` with `complete`, `as_dict()`. In `jobs`: `start`, `status`, `jobs`, `logs`, `follow`,
+`wait`, `kill`, the snippet builders `start_script`/`status_script`/`logs_script`/`kill_script`, `RUNNER`,
+`parse_status`, `parse_logs`, `new_id`, `check_id`, `format_job`; constants `JOBS_DIR` (`/content/.schu-colab/jobs`),
+`LOG_CHUNK` 4 MB, `WAIT_TIMED_OUT` 124, `WAIT_POLLS` (0.5, 1, 2, 3, 5 s), `FOLLOW_POLL` 1 s, `ID_TAKEN` 5, `NO_FOLDER` 4.
+
+**Decisions.**
+- Two `setsid`s. The start line is `setsid nohup bash -c RUNNER schu-colab-job "$d" > /dev/null 2>&1 < /dev/null &`
+  after plain lines (the `cd DIR || exit 3;` shape; no `&&` before the `&`), so nothing holds the ssh channel. The
+  runner starts the job with `setsid bash "$d/cmd"` in a process group of its own, `wait`s and writes `ended`, then
+  `exit` (via `exit.tmp` + `mv`). `kill` signals only the job's group (`kill -TERM -- -PGID`, KILL after 5 s if the group
+  is still there), so the runner survives to record 143/137. Children the job starts in the background die with it
+  (checked live); a child that calls `setsid` itself escapes.
+- The job inherits the starter's cwd (`--cwd`, default `/content`); a missing one is exit 3, reported as an error.
+- `mkdir` of the job folder is the id check (atomic); a taken id exits 5 and becomes an error naming `job list`.
+- States: `running` (runner pid alive, no `exit`), `done`, `starting` (no runner pid yet), `lost` (runner gone, no
+  `exit`), `gone` (no folder). `start` waits up to 2 s on the VM for the `pid` file, so it never reports `starting`.
+- JSON key `exit_code`, not `exit`: the CLI exits with a result's `exit`, and only `job wait` should exit with the
+  job's code. The job's shell line is `cmd` (the result's `command` is the schu-colab command, as everywhere).
+- `wait` timeout exits 124 (as `run --timeout`); `--json` has `timed_out` to tell it from a job that exited 124.
+- Logs: `exit` is read before the log's size, so a size seen together with an exit code is the whole log. The
+  bytes travel base64; a UTF-8 character split at the end of a chunk is held back for the next call (not when the job
+  has ended and the chunk reaches the end). `status` gives `gone` with exit 1; `logs`/`wait`/`kill` of a gone job raise.
+- Run times use the VM clock (`date +%s.%N` printed in the same status call).
+
+**Real check (colab 0.8.0, CPU Standard `sc5`).** `new sc5 --gpu CPU` 9.4 s. `job start` 0.67-0.72 s on a held master
+(6 starts; it is two ssh calls: start, then status). Job `j7` (`for i in $(seq 1 20); ... exit 7`): status running 3.7 s,
+`logs --from 0` gave `1..5`, next 10; status running 7.7 s, `logs --from 6` gave `4..9`, next 18. Ended the master
+(`end_master`; `master_up` False), then `status` reconnected (5.3 s) and showed done exit 7, 20 s; all 20 lines in the
+log; `wait` 0.37 s exit 7. Second drop (`drop2`, 25 s): master ended at 2 s, status after reconnect running 10.4 s;
+`wait --timeout 5` exit 124; `wait` exit 7; log `1..25` complete. `k1` (`sleep 300 & sleep 301`): `kill` 0.84 s, done
+exit 143 killed, `pgrep` found no `sleep 30x` left. `status sc5 nope` gone exit 1; `--cwd /nope` error exit 2;
+`logs --follow` printed `a`, `b` and returned when the job ended. `stop sc5` 6.7 s; `list` then showed only `ltx` (not
+touched).
+
+**Gaps.** Job folders are never cleaned (no `job rm`); they go with the VM. A child that calls `setsid` itself escapes
+`kill`. If `start`'s ssh call drops after the job started, `Session.run` runs it again and gets "already exists" (the job
+runs once; the caller sees an error). `--follow` polls every 1 s (one ssh call each). `cmd` in status is the first
+200 bytes, tabs and newlines as spaces.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (129 passed in 4.4 s; 32 in `tests/test_jobs.py`, 5 of them run
+the snippets with a local `bash` in `tmp_path`, slowest 0.43 s: start + kill).
+
+## Step 6 — services (serve, forward)
+
+**Built.** `src/schu_colab/services.py`: `schu-colab serve NAME --port P [--name SVC] [--cwd DIR] [--wait S] -- CMD...`
+and `schu-colab services NAME`. `src/schu_colab/forwards.py`: `schu-colab forward NAME P [--local L]`, `forward NAME P
+--cancel`, `forward NAME --list`. `jobs.start` is now idempotent for a retried start (the Step 5 gap).
+
+**Files.** `src/schu_colab/{services,forwards}.py` (new), `src/schu_colab/{jobs,ssh,cli,__init__}.py`,
+`tests/{test_services,test_forwards}.py` (new, 11 + 9 tests), `tests/{test_jobs,test_cli}.py`, `README.md`,
+`tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** `Session.serve(command, port, name=None, cwd=None, wait=None) -> Service`, `.services() ->
+list[Service]`, `.forward(port, local=None) -> int`, `.unforward(port) -> int` (the local port removed), `.forwards() ->
+list[Forward]`, property `.forwards_file`. `schu_colab.Service(name, port, answers, job, seconds, local)` with
+`as_dict()` (adds `state`); `schu_colab.Forward(local, remote)`. In `services`: `serve`, `services`, `probe`,
+`ready_script`, `services_script`, `tail_script`, `parse_services`, `service_name`, `format_service`, `PROBE`,
+`WAIT_SECONDS` 300, `POLLS` (0.5, 1, 2), `PROGRESS_SECONDS` 15, `TAIL_LINES` 20. In `forwards`: `forward`, `unforward`,
+`forwards`, `pick_local`, `port_free`, `check_port`, `control_args`, `forward_spec`, `read_state`, `write_state`,
+`format_forward`, `SEARCH` 100. In `jobs`: `start(..., files=None)` and `start_script(..., files=None)` write extra
+files into the job folder; `_run` became the public `run_script` (services uses it).
+
+**Decisions.**
+- A service is a job with a `port` file in its folder (written by `start_script` before the runner starts); `services`
+  lists exactly those. No separate registry on the VM.
+- The ready probe is `python3 -c` with `socket.create_connection(('127.0.0.1', P), 2)` (TCP connect, no HTTP), in the
+  same ssh call as the job's status lines, so each poll is one call. The port answering wins over the job state: a
+  command that forks a daemon and exits still counts as ready.
+- `serve` prints `waiting for port ...` on stderr every 15 s. A timeout raises (exit 2) and leaves the job running.
+- Idempotent start: when `mkdir` of the job folder fails, the snippet waits up to 2 s for `pid`, then succeeds when
+  `cmd` is byte-identical (`printf | cmp -s`), there is no `exit` and the runner pid is alive. A finished job with the
+  same id is still refused. So `serve` of a running service only waits for its port (1.0 s live).
+- The forward record is `socket_dir/<hash>.forwards.json`, beside the known_hosts file rather than the socket: the
+  socket may fall back to `/tmp/schu-colab-UID`, and `socket_dir` is what conftest points into `tmp_path`. ssh cannot
+  list a master's forwards, so the record is the source; `forwards()` drops it when `ssh -O check` fails, `connect`
+  drops it when opening a new master, `close`/`end_master` (so `stop`) drop it.
+- Forwarding a VM port that is already forwarded returns its local port (no second ssh call); asking for a different
+  `--local` then is an error naming `--cancel`. An explicit `--local` that is taken here is an error, not moved.
+
+**Real check (colab 0.8.0, CPU Standard `sc6`; no other session existed, so `ltx` was not there to touch).** `new sc6
+--gpu CPU` 9.5 s. `serve sc6 --port 8765 -- python3 -m http.server 8765` ready in 5.4 s (master opening included),
+`forward sc6 8765` 0.2 s gave local 8765; `curl http://127.0.0.1:8765/` HTTP 200 in 0.23 s; `services` showed `svc-8765
+port 8765 running answers forwarded to 127.0.0.1:8765`. Serving it again: 1.0 s, no second job. A command that exits
+(`sys.exit("boom")`) failed with exit 2 and its log lines `starting`, `boom`. `--wait 3` on `sleep 60` timed out (exit
+2), job left running. With a local `http.server` holding 8768 here, `forward sc6 8768` picked 8769 and curl got 200.
+`forward sc6 8765 --cancel`: curl then exit 7 (connection refused), 8765 no longer listening. `stop sc6` 6.9 s: `list`
+showed no sessions, no `ControlMaster=yes` process, no local listener on 8765-8769, no `.forwards.json` left.
+
+**Gaps.** The master's `ControlPersist` (20 min) counts only open channels: a forward with no connection for 20 min
+and no ssh calls ends with the master (a browser left idle on ComfyUI will lose it; `forward` again reconnects). A
+forward made by one schu-colab process is recorded but a master opened elsewhere (plain `ssh -O`) is not seen. The probe
+needs `python3` on the VM. Service folders stay until the VM goes (no `job rm`).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (150 passed in 5.3 s; 11 in `tests/test_services.py`, 3 of them
+run the snippets with a local `bash` against a local socket; 9 in `tests/test_forwards.py`; 1 new in
+`tests/test_jobs.py`).
+
+## Step 7 — setup recipes and presets
+
+**Built.** `schu-colab setup NAME [RECIPE.yaml ...] [--preset comfyui|gpu-webgl]... [--nodes OWNER/REPO[@REF],...]
+[--only SECTION]... [--force]` and `Session.setup(recipes, only=(), force=False, out=None) -> SetupReport`. A recipe
+(`apt`, `pip`, `git` `{url, dest, ref, requirements}`, `hf` `{repo, file, dest}`, `run`) becomes one bash script run as
+the Step 5 job `setup-<names>`; the local side follows its log, prints the `###` lines live and ends with a timing table.
+
+**Files.** New: `src/schu_colab/{recipes,presets,setupscript,machine_setup}.py`, `recipes/example.yaml`,
+`tests/test_setup.py` (24 tests). Changed: `src/schu_colab/{jobs,ssh,cli,__init__}.py`, `pyproject.toml`,
+`tests/test_cli.py`, `README.md`, `CLAUDE.md`, `tasklist.md`.
+
+**Interfaces.** `schu_colab.Recipe(name, apt, pip, git, hf, run)`, `GitItem(url, dest, ref, requirements)`,
+`HfItem(repo, file, dest)`, `load_recipe(path)`, `parse_recipe(data, name, source)`, `preset(name, nodes=())`,
+`SetupReport(session, job, recipes, items, seconds, wall_seconds, exit_code, tail)` with `ok`, `as_dict()`;
+`Session.setup`. In `recipes`: `SECTIONS`, `item_key`, `describe`. In `setupscript`: `setup_script(recipes, only, force,
+markers, hf_dir, hf_api)`, `merged_items`, `parse_timings -> (list[ItemTime], total)`, `stamp_lines`, `GATE`, `MARKERS`
+(`/content/.schu-colab/setup`), `HF_DIR` (`/content/hf`), `TORCH_LINES`. In `machine_setup`: `setup`, `gather`, `job_id`,
+`format_report`. In `jobs`: `remove_script`, `remove` (deletes an ended job's folder so its id can be used again). In
+`cli`: a parser default `positional_tail` lets list positionals follow options (`setup NAME --preset comfyui x.yaml`).
+
+**Decisions.**
+- **PyYAML is the one runtime dependency** (`PyYAML>=5.1`; CLAUDE.md's fixed decision now says so). The format is
+  YAML as the step asked; a stdlib subset parser would be more code than the rest of the format, and TOML needs 3.11.
+  Colab has PyYAML, but it is needed only here (the recipe is parsed locally). JSON recipes load too (YAML superset).
+- Order on the VM: `hf` tool check (`pip install -U huggingface_hub[hf_xet]` only when `hf` or `hf_xet` is missing),
+  then the downloads in a background subshell, `apt` (one `apt-get update` + install of all pending packages), `pip`
+  (one install), `git` items in order, wait for the downloads, then `run` lines (each `bash -c`; `blocked` once anything
+  failed). Independent sections keep going after a failure; the script exits 1 with `SETUP FAILED`.
+- Markers: one per item (`<section>-<16 hex of sha256(section, fields)>`), written only on success. `git` and `hf`
+  items also need their `.git` / linked file to exist, so a deleted file is fetched again. `apt`/`pip` packages are one
+  item each but installed in one call.
+- `hf`: the file goes to `/content/hf/<repo>/<file>` (as vidgen), `dest` is a folder that gets a symlink. Gating is
+  checked on the VM in the item (`python3 -c GATE https://huggingface.co/api/models/<repo>`): anything but
+  `"gated": false` fails the item. Downloads run with `env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN
+  HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_XET_HIGH_PERFORMANCE=1 hf download`.
+- `git` into a folder that already holds files (found live: the `hf` link into `ComfyUI/models/vae/` was made before
+  the ComfyUI clone, and `git clone` refused, exit 128): clone `--no-checkout` beside it, move `.git` in, `reset
+  --hard`. Untracked files (the links) stay.
+- Job id `setup-<names joined by ->` (`setup-<12 hex>` past 64 chars). An ended job of that id is removed first; a
+  running one with the same script is followed (Step 5's idempotent start). `--only` takes sections, not items.
+- A `run` entry whose first line is `# text` is labelled `run text` in the log (the gpu-webgl preset uses it).
+- Presets are Python (`presets.py`), not YAML files, because `comfyui` takes `--nodes`. `comfyui` does not pin
+  commits (vidgen's pins were for LTX); pin with `@REF` or a recipe `git` item. `gpu-webgl` writes only the two ICD
+  files; `LD_LIBRARY_PATH=/usr/lib64-nvidia` is already set in a Colab SSH shell (checked live), so no env file.
+- The two script tests take 1.1 and 2.3 s (4 bash runs with real git and python3). I left them unmarked like
+  Step 4's rsync tests: the whole suite is 9.4 s, and marking them slow would drop the only proof of the script.
+
+**Real check (colab 0.8.0, L4 `sc7`, 13:43-13:48 UTC, about 5.5 min of session, ~0.18 units).** `new sc7 --gpu L4`
+99 s, try 1. Runs of `setup sc7 --preset comfyui --preset gpu-webgl recipes/example.yaml` (ffmpeg, `huggingface_hub
+[hf_xet]`, the 254 MB ungated `Comfy-Org/Qwen-Image` VAE linked into `ComfyUI/models/vae/`):
+
+| run | what happened | VM s | here s |
+|---|---|---|---|
+| 1 | hf tool 0 s; apt ffmpeg 49 s (from +0) beside hf VAE 5 s (from +0); pip 2 s; git ComfyUI FAILED (folder not empty, fixed above); 2 run lines blocked | 51 | 59.4 |
+| 2 (fix) | 3 skipped; git ComfyUI + requirements 40 s; gpu-webgl 0 s (wrote both ICD files for NVIDIA L4); `ls` 0 s | 40 | 44.6 |
+| 3 `--nodes city96/ComfyUI-GGUF` | 6 skipped; git ComfyUI-GGUF + requirements 3 s | 3 | 7.3 |
+| 4 same again | all 8 skipped (hf tool check runs, 0 s) | 0 | 4.5 |
+
+torch stayed `2.14.1+cu130` (cuda True). `serve sc7 --port 8188 --cwd /content/ComfyUI -- python main.py --listen
+127.0.0.1 --port 8188 --disable-auto-launch` answered after 27.4 s; `/system_stats` gave comfyui_version 0.46.0;
+`/object_info` listed 1094 nodes including `UnetLoaderGGUF`, and `VAELoader` offered `qwen_image_vae.safetensors`. A
+recipe with `black-forest-labs/FLUX.1-dev` failed its item in 0 s: `black-forest-labs/FLUX.1-dev is gated ('auto') on
+Hugging Face; schu-colab downloads only ungated files and never uses a token`. `stop sc7` 5.7 s; `list` then showed no
+sessions.
+
+**Gaps.** No single clean run from an empty VM in one go (run 1 failed at git; runs 1+2 together cover every item).
+`--only` cannot pick one item. Markers live on the VM only; a new VM starts empty. A `run` line has no check path, so its
+marker alone decides (gpu-webgl on a CPU VM is marked done after "nothing to do"). The hf downloads run one after
+another inside their background subshell (xet parallelises each file). `setup` follows the log with one ssh call per
+second. A setup interrupted here goes on on the VM; the same command again follows it.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (174 passed in 9.4 s; 24 in `tests/test_setup.py`: parsing and
+11 mistake cases, YAML/JSON loading, keys and labels, presets, merging, the script run 4 times by a local bash with fake
+`apt-get`/`pip`/`hf`, a real local `git` repo and `file://` API answers, a gated and a missing repo, a clone into a
+non-empty folder, `remove_script`, timing-line parsing, `setup` and the CLI with faked jobs).
+
+## Step 8 — cost ledger
+
+**Built.** `src/schu_colab/ledger.py`: the local ledger `~/.local/share/schu-colab/ledger.jsonl`
+(`$XDG_DATA_HOME` if set), one JSON line per event. `src/schu_colab/costs.py`: `schu-colab cost [NAME]
+[--since DATE]` and `schu_colab.cost(name=None, since=None) -> CostReport`. `list` and `status` now show
+hours and units so far. Nothing stops a session; the ledger only records and reports.
+
+**Files.** `src/schu_colab/{ledger,costs}.py` (new), `src/schu_colab/{sessions,ssh,jobs,cli,__init__}.py`,
+`tests/test_cost.py` (new, 18 tests), `tests/{conftest,test_cli,test_ssh}.py`, `README.md`, `tasklist.md`,
+`HANDOFF.md`.
+
+**Interfaces.**
+- Events (all with `name`, `time` ISO 8601 UTC): `new` (`hardware`, `shape`, `endpoint`; written by
+  `new_session` only when it created the session, not on `--reuse`), `stop` (by `stop_session` after Colab no
+  longer lists it), `seen` (`endpoint` when known; by `list_sessions` for every listed session, so `list`,
+  `status`, `new`, `stop` and the SSH pre-check, and by `Session.run` after any call that did not fail with 255;
+  at most one per session per 60 s, `SEEN_EVERY`), `job` (`id`, `seconds`, `started`; by `jobs.status`/`jobs.jobs`
+  for every `done` job not already in the ledger, so `job status/list/wait/kill` and `setup` record it).
+- `ledger`: `LEDGER`, `append(event, path=None)`, `read`, `recent(path, size)` (the last 1 MB, `RECENT_BYTES`),
+  `record_new/stop/seen/jobs`, `runs(events) -> list[Run]`, `Run(name, hardware, shape, endpoint, start, stop,
+  last_seen, jobs)` with `same_vm(endpoint)`, `stamp`, `parse_time`, `utc_now`.
+- `costs`: `CostReport(sessions, total_hours, total_units, approximate, usage, since, notes)` with `as_dict()`;
+  `SessionCost(name, hardware, shape, state, start, end, hours, units_per_hour, units, approximate, jobs)`;
+  `JobCost(id, seconds)`; `Usage(balance, rate_per_hour, active)`; `build_report(events, listed, now, name, since,
+  usage, notes)` (pure), `cost`, `hours_so_far`, `match_listed`, `parse_usage`, `account_usage`, `rate`,
+  `format_report`; states `STOPPED`, `RUNNING`, `ENDED_BY_COLAB`, `UNKNOWN_START`.
+- `sessions.check_name` (was `_check_name`) and `sessions.with_hours(listed)`; `list`/`status` JSON sessions gain
+  `hours` and `units` (None for a session schu-colab did not create).
+- Top-level exports: `cost`, `CostReport`, `SessionCost`, `JobCost`, `Usage`. The module is `costs` because
+  `schu_colab.cost` is the function.
+
+**Decisions.**
+- **colab 0.8.0 has `colab usage`** ("Show account compute-unit usage rate and balance"): it prints `Current
+  balance: 1768.30 compute units`, `Usage rate: 0.00/hr`, `Active assignments: 0`. `cost` shows all three (one
+  call, about 2 s); a failure becomes a note, not an error. The rate is the account total, not per session, so
+  the per-session rate stays the Step 2 table (`COST_PER_HOUR`). `list` does not call `colab usage` (one more
+  network call each time). No other subcommand (`status`, `log`) gives rates. No web pages were read.
+- Writes: `os.open(O_WRONLY|O_APPEND|O_CREAT)`, `flock(LOCK_EX)`, one `os.write` of the whole line. An
+  unwritable ledger prints a warning on stderr and the command goes on (its work is already done).
+- Runs: a `new` opens a run of that name; its `stop` closes it; `seen`/`job` events attach to the open run. A
+  `seen` on another endpoint (same name, another VM) does not count. A listed session is "running" only when its
+  name's latest run is open and the endpoint matches; otherwise it is "unknown start" (no hours, not in the
+  total). An open run that Colab no longer lists is "ended by Colab (time unknown)", counted to its last
+  `seen`/`job` (or 0 h when never seen). A new `new` of the same name leaves the old open run in that state.
+- `--since` clips each run's start to DATE and drops runs that ended before it; jobs are those seen after it.
+  Unknown-start sessions are always shown. A DATE without a zone is local time.
+- The seen throttle and the job dedupe read only the ledger's last 1 MB (a few weeks of use), so `list` and
+  `run` stay cheap; a job seen again after that would get a second line.
+
+**Gaps.** A session stopped with plain `colab stop` counts as "ended by Colab (time unknown)". Hours to a last
+`seen` undercount by up to a minute plus the time nobody looked. No measured rates beyond L4 and CPU Standard
+yet; `colab usage`'s rate with one session running could measure them (not done: no real session in this step).
+The ledger is never trimmed.
+
+**Real check (read-only).** `colab usage` printed the 3 lines above. `schu-colab cost` (3.8 s, no sessions)
+printed "no sessions in the ledger", total 0.00 h, and the balance 1768.30 units; `list` printed "no sessions".
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (192 passed in 13.5 s; 18 in `tests/test_cost.py`: appends,
+2 processes appending 300 lines of 0.5 KB each at once (0.6 s, all 600 lines whole and in order per writer;
+left unmarked as the only proof), the seen throttle, job dedupe, stopped/running/ended-by-Colab/unknown-start
+hours, another VM under the same name, a name reused after stop, `--since` and NAME, `colab usage` parsing, the
+ledger lines from `new`/`list`/`stop`, the `cost` command text and JSON, the API without usage, and jobs; plus a
+`seen` check in `tests/test_ssh.py`).
+
+## Step 9 — AGENTS.md, guide, end-to-end run
+
+**Built.** `AGENTS.md`, a one-page guide for agents in other projects (what it is, install, `doctor`,
+rules, recipes (a) CPU High-RAM script, (b) L4 + ComfyUI served and forwarded, (c) push / detached job /
+follow / pull, (d) stop and cost, the Python API in 11 lines, `--json`). `schu-colab guide` prints the
+shipped copy `src/schu_colab/data/AGENTS.md` (package data). README points to AGENTS.md at the top and
+stays the full reference.
+
+**Files.** New: `AGENTS.md`, `src/schu_colab/data/AGENTS.md`, `src/schu_colab/guide.py`,
+`tests/test_guide.py` (4 tests). Changed: `src/schu_colab/{cli,doctor,sessions}.py`, `pyproject.toml`
+(package-data), `tests/{test_cli,test_doctor,test_cost,test_sessions}.py`, `README.md`, `CLAUDE.md`,
+`tasklist.md`.
+
+**Interfaces.** `schu-colab guide` (`--json`: `{"command": "guide", "ok", "text"}`);
+`schu_colab.guide.guide_text()`. No API change.
+
+**Decisions.**
+- **Test markers: the rule changed, no `slow` marker.** The whole suite is 11-21 s; the tests over
+  0.4 s (setup script 3.2 s and 1.0 s, job start+kill 0.7 s, rsync 0.45 s, two-process append) run real
+  local bash/git/rsync and are the only proof of the VM-side scripts. CLAUDE.md now says: everything runs
+  by default while the run stays under about 60 s; add a `slow` marker and its conftest deselection only
+  past that.
+- `tests/test_guide.py` checks the root and shipped copies are equal, `guide` prints it (text and JSON),
+  README names it, and every `schu-colab ...` line in a bash block of AGENTS.md parses.
+- CLAUDE.md: a Docs rule to edit the shipped AGENTS.md and copy it to the root.
+
+**Fixes found by following AGENTS.md literally.**
+- `doctor` counted Colab's `[colab] No active sessions found on server.` notice as a session ("1 session
+  listed" with none). It now skips the `[colab]` line as `parse_sessions` does (new test).
+- No L4 capacity: `new e2e --gpu L4` failed after 4 tries (HTTP 503) in 16 min 50 s (each try about
+  3.3 min before the 503, plus 30+60+120 s pauses). AGENTS.md now says so and names the CPU fallback.
+- On a CPU session ComfyUI needs `--cpu` (recipe (b) is for an L4); AGENTS.md says so.
+- CPU High-RAM rate: `colab usage` with `e2e` the only session read `Usage rate: 0.26/hr`, not the
+  approximate 0.12. `COST_PER_HOUR[("CPU", "High-RAM")]` is now 0.26 "measured" (comment updated); the
+  rule in AGENTS.md says 0.26. The L4 1.94 stays as it was (not measured here: no L4).
+
+**Real run (colab 0.8.0, 2026-11-25 UTC; fallback `e2e` CPU High-RAM, 54.7 GB RAM; about 3.0 min of
+session, ~0.01 units).**
+
+| step | command | seconds |
+|---|---|---|
+| doctor | `doctor` | 3.9 |
+| new L4 | `new e2e --gpu L4` (failed: 4 x 503, no session made) | 1010 |
+| new CPU | `new e2e --gpu CPU --high-mem` (try 1) | 12.6 |
+| usage | `colab usage`: 0.26/hr, 1 active | ~2 |
+| setup | `setup e2e --preset comfyui --preset gpu-webgl models.yaml` (hf VAE 5 s beside git ComfyUI 39 s; gpu-webgl 0 s, no GPU) | 50.2 (VM 40) |
+| serve | `serve e2e --port 8188 --cwd /content/ComfyUI -- python main.py ... --cpu` | 26.9 |
+| forward | `forward e2e 8188` | 0.4 |
+| curl | `/system_stats` from here: comfyui_version 0.46.0, pytorch 2.14.1+cpu | 0.6 |
+| push | `push e2e ./proj /content/proj` | 2.8 |
+| job start | `job start e2e --cwd /content/proj --id work -- python3 run.py` | 1.7 |
+| logs | `job logs e2e work --follow` (6 steps, 5 s each) | 29.5 |
+| wait | `job wait e2e work` (done, exit 0, 30 s) | 0.9 |
+| pull | `pull e2e /content/proj/out ./out` (`result.txt` came back) | 3.7 |
+| cost | `cost e2e`: 0.04 h, ~0.01 units; jobs 39 s and 30 s | 7.2 |
+| stop | `stop e2e` | 12.4 |
+
+After `stop`: `list` "no sessions", `colab sessions` "No active sessions", no `ControlMaster`/`colab ssh`
+process, nothing listening on 8188 here, no socket or `.forwards.json` in `~/.cache/schu-colab/ssh/`, and
+`colab usage` rate 0.00/hr with 0 active.
+
+**Gaps.** Not checked on a GPU: the L4 rate (1.94 stays from schu-video-generator), gpu-webgl writing
+its files, ComfyUI on CUDA. The Python API block in AGENTS.md was not run live (its names are checked
+against the code only). `~/.cache/schu-colab/ssh/` keeps one `.known_hosts` and `.lock` per session
+name ever used (small, harmless).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (197 passed in 20.7 s; 4 in `tests/test_guide.py`,
+1 new in `tests/test_doctor.py`).
