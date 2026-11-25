@@ -7,11 +7,11 @@ import json
 import sys
 from typing import Any, NoReturn
 
-from schu_colab import __version__, doctor, files, jobs, sessions, ssh
+from schu_colab import __version__, doctor, files, forwards, jobs, services, sessions, ssh
 from schu_colab.errors import SchuColabError
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
-COMMAND_MODULES = (doctor, sessions, ssh, files, jobs)
+COMMAND_MODULES = (doctor, sessions, ssh, files, jobs, services, forwards)
 
 
 class _Parser(argparse.ArgumentParser):

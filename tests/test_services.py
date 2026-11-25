@@ -1,0 +1,196 @@
+"""Services: the probe snippets (run by a local ``bash`` against a local socket), the ready-wait loop and the CLI."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from schu_colab import JobStatus, Service, cli, forwards, jobs, services
+from schu_colab.errors import SchuColabError
+from schu_colab.forwards import Forward
+
+
+def _bash(script: str) -> str:
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, check=True).stdout
+
+
+@pytest.fixture
+def listening() -> Iterator[int]:
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        yield server.getsockname()[1]
+
+
+def _closed_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+# -- the snippets -----------------------------------------------------------------------------------
+
+def test_ready_script_probes_the_port_and_reads_the_job(tmp_path: Path, listening: int) -> None:
+    folder = tmp_path / "jobs" / "web"
+    folder.mkdir(parents=True)
+    (folder / "runner").write_text(f"{os.getpid()}\n", encoding="utf-8")  # a live pid
+    (folder / "started").write_text("100.0\n", encoding="utf-8")
+    found = services.parse_services(_bash(services.ready_script("web", listening, str(tmp_path / "jobs"))))
+    assert [(item.name, item.port, item.answers, item.job.state) for item in found] == \
+        [("web", listening, True, "running")]
+    silent = services.parse_services(_bash(services.ready_script("web", _closed_port(), str(tmp_path / "jobs"))))
+    assert silent[0].answers is False
+
+
+def test_services_script_lists_only_jobs_with_a_port(tmp_path: Path, listening: int) -> None:
+    root = tmp_path / "jobs"
+    for name, port in (("svc-a", str(listening)), ("svc-b", str(_closed_port())), ("plain", None)):
+        (root / name).mkdir(parents=True)
+        (root / name / "exit").write_text("0\n", encoding="utf-8")
+        if port:
+            (root / name / "port").write_text(port, encoding="utf-8")
+    found = {item.name: item for item in services.parse_services(_bash(services.services_script(str(root))))}
+    assert sorted(found) == ["svc-a", "svc-b"]
+    assert found["svc-a"].answers and not found["svc-b"].answers and found["svc-a"].job.state == "done"
+    assert services.parse_services(_bash(services.services_script(str(tmp_path / "none")))) == []
+
+
+def test_tail_script_prints_the_last_lines(tmp_path: Path) -> None:
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "log").write_text("".join(f"{n}\n" for n in range(30)), encoding="utf-8")
+    assert _bash(services.tail_script("web", 3, str(tmp_path))) == "27\n28\n29\n"
+    assert _bash(services.tail_script("nope", 3, str(tmp_path))) == ""
+
+
+def test_service_names() -> None:
+    assert services.service_name(8188) == "svc-8188"
+    assert services.service_name(8188, "comfy") == "comfy"
+    with pytest.raises(SchuColabError, match="bad job id"):
+        services.service_name(8188, "a b")
+
+
+# -- the ready-wait loop (start and probe mocked) ---------------------------------------------------
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+class Vm:
+    name = "sc6"
+
+    def __init__(self) -> None:
+        self.said: list[str] = []
+
+    def say(self, line: str) -> None:
+        self.said.append(line)
+
+
+@pytest.fixture
+def started(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def start(session: Any, command: Any, cwd: Any, job_id: Any, files: Any = None) -> JobStatus:
+        calls.append({"command": command, "cwd": cwd, "id": job_id, "files": files})
+        return JobStatus(job_id, "running")
+
+    monkeypatch.setattr(jobs, "start", start)
+    return calls
+
+
+def _probes(monkeypatch: pytest.MonkeyPatch, clock: Clock, answers: list[tuple[bool, str]]) -> None:
+    def probe(session: Any, name: str, port: int) -> Service:
+        clock.now += 0.3  # one ssh call
+        ok, state = answers.pop(0)
+        return Service(name, port, ok, JobStatus(name, state, 1 if state == "done" else None))
+
+    monkeypatch.setattr(services, "probe", probe)
+
+
+def test_serve_waits_until_the_port_answers(monkeypatch: pytest.MonkeyPatch, started: list[dict[str, Any]]) -> None:
+    clock = Clock()
+    _probes(monkeypatch, clock, [(False, "starting"), (False, "running"), (False, "running"), (True, "running")])
+    service = services.serve(Vm(), ["python3", "-m", "http.server", "8765"], 8765, sleep=clock.sleep,
+                             clock=lambda: clock.now)
+    assert started == [{"command": ["python3", "-m", "http.server", "8765"], "cwd": None, "id": "svc-8765",
+                        "files": {"port": "8765"}}]
+    assert service.answers and service.name == "svc-8765" and clock.pauses == [0.5, 1.0, 2.0]
+    assert service.seconds == 4.7
+
+
+def test_serve_fails_with_the_log_when_the_job_dies(monkeypatch: pytest.MonkeyPatch,
+                                                     started: list[dict[str, Any]]) -> None:
+    clock = Clock()
+    _probes(monkeypatch, clock, [(False, "running"), (False, "done")])
+    monkeypatch.setattr(jobs, "run_script", lambda session, script, what: "Traceback\nOSError: port in use\n")
+    with pytest.raises(SchuColabError, match="exited with code 1 before port 8188 answered") as caught:
+        services.serve(Vm(), "python3 main.py", 8188, name="comfy", sleep=clock.sleep, clock=lambda: clock.now)
+    assert caught.value.message.endswith("its last log lines:\nTraceback\nOSError: port in use")
+    assert caught.value.next_command == "schu-colab job logs sc6 comfy"
+
+
+def test_serve_gives_up_after_wait_and_says_it_is_waiting(monkeypatch: pytest.MonkeyPatch,
+                                                          started: list[dict[str, Any]]) -> None:
+    clock = Clock()
+    _probes(monkeypatch, clock, [(False, "running")] * 100)
+    vm = Vm()
+    with pytest.raises(SchuColabError, match="did not answer within 40 s; service svc-1 goes on running"):
+        services.serve(vm, "sleep 99", 1, wait=40, sleep=clock.sleep, clock=lambda: clock.now)
+    assert len(vm.said) == 2 and "waiting for port 1 of sc6" in vm.said[0]
+    assert 40 <= clock.now < 41
+
+
+def test_serve_refuses_a_bad_port(started: list[dict[str, Any]]) -> None:
+    with pytest.raises(SchuColabError, match="not between 1 and 65535"):
+        services.serve(Vm(), "x", 70000)
+    assert started == []
+
+
+def test_services_adds_the_local_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = "svc\tsvc-8765\t8765\t1\nsvc\tcomfy\t8188\t0\n" + "\t".join(
+        ["job", "comfy", "9", "100.0", "", "", "8", "1", "0", "python3 main.py"]) + "\nnow\t130.0\n"
+    monkeypatch.setattr(jobs, "run_script", lambda session, script, what: output)
+    monkeypatch.setattr(forwards, "forwards", lambda session: [Forward(8766, 8765)])
+    found = services.services(Vm())  # type: ignore[arg-type]
+    assert [(item.name, item.answers, item.job.state, item.local) for item in found] == \
+        [("comfy", False, "running", None), ("svc-8765", True, "gone", 8766)]
+    assert services.format_service(found[1].as_dict()) == "svc-8765 port 8765 gone answers forwarded to 127.0.0.1:8766"
+
+
+# -- CLI --------------------------------------------------------------------------------------------
+
+def test_cli_serve(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    seen: dict[str, Any] = {}
+
+    def serve(session: Any, command: Any, port: int, name: Any, cwd: Any, wait: Any) -> Service:
+        seen.update(session=session.name, command=command, port=port, name=name, cwd=cwd, wait=wait)
+        return Service("svc-8765", port, True, JobStatus("svc-8765", "running"), 3.2)
+
+    monkeypatch.setattr(services, "serve", serve)
+    assert cli.main(["serve", "sc6", "--port", "8765", "--wait", "60", "--", "python3", "-m", "http.server"]) == 0
+    assert capsys.readouterr().out == ("svc-8765 answers on port 8765 of sc6 after 3.2 s\n"
+                                       "next: schu-colab forward sc6 8765\n")
+    assert seen == {"session": "sc6", "command": ["python3", "-m", "http.server"], "port": 8765, "name": None,
+                    "cwd": None, "wait": 60.0}
+    assert cli.main(["--json", "serve", "sc6", "--port", "8765", "--name", "web", "--", "x"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["command"], out["answers"], out["seconds"], seen["name"], seen["command"]) == \
+        ("serve", True, 3.2, "web", "x")
+
+
+def test_cli_services_empty(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(services, "services", lambda session: [])
+    assert cli.main(["services", "sc6"]) == 0
+    assert capsys.readouterr().out == "no services\n"

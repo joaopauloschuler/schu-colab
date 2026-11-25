@@ -116,11 +116,40 @@ exits 1 for a job that is gone; `lost` means it ended without an exit code (its 
 next time to read only what is new (at most 4 MB per call). `--follow` prints the log until the job
 ends. `wait` polls (0.5 s growing to 5 s) and, under `--json`, says `timed_out`. A killed job's exit
 code is 143 (TERM) or 137 (KILL), with `killed: true`.
+Starting the same command under an id whose job still runs returns that job (a start retried
+after a dropped connection is safe); another command under a taken id is refused.
 
 In Python: `Session(NAME).job_start(command, cwd=None, id=None)`, `.job_status(id)`, `.jobs()`,
 `.job_wait(id, timeout=None)`, `.job_kill(id)` return a `JobStatus` (`.id`, `.state`, `.exit_code`, `.pid`,
 `.seconds`, `.cmd`, `.running`); `.job_logs(id, offset=0)` returns a `LogChunk` (`.text`, `.next_offset`,
 `.complete`).
+
+## Services and port forwards
+
+```bash
+schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] -- COMMAND...
+schu-colab services NAME               # each service: port, job state, answers now, local forward
+schu-colab forward NAME PORT [--local L]   # 127.0.0.1:L here -> 127.0.0.1:PORT on the VM
+schu-colab forward NAME PORT --cancel
+schu-colab forward NAME --list
+```
+
+`serve` starts COMMAND as a detached job whose id is the service name (default `svc-PORT`), then
+polls (0.5 s growing to 2 s, one ssh call each) until `127.0.0.1:PORT` on the VM accepts a TCP
+connection, and prints the time that took. A job that ends first fails with its last 20 log lines;
+a port still silent after `--wait` (default 300 s) fails and leaves the job running (`job logs`,
+`job kill` work on it). Serving the same command again while it runs only waits for the port.
+
+`forward` adds `-L 127.0.0.1:L:127.0.0.1:PORT` to the session's held SSH master (`ssh -O forward`).
+L defaults to PORT, or the next free port here when PORT is taken; the local side binds only to
+127.0.0.1. The forward lives as long as the master: `stop` ends it, and the master ends by itself
+after 20 minutes with no ssh call and no open forwarded connection (a listening forward alone does
+not keep it up). `--list` reads a small record next to the master's known_hosts file.
+
+In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None)` and `.services()`
+return `Service` (`.name`, `.port`, `.answers`, `.job`, `.seconds`, `.local`); `.forward(port,
+local=None)` returns the local port, `.unforward(port)` the local port it removed, `.forwards()` a
+list of `Forward(local, remote)`.
 
 Every command accepts `--json` and prints one JSON document. Every error ends with the next
 command to run. `schu-colab --version` prints the version.

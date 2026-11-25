@@ -47,8 +47,8 @@ def test_no_command_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_no_command_json_lists_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--json"]) == 0
-    assert _json_out(capsys) == {"ok": True, "commands": ["doctor", "job", "list", "new", "pull", "push", "run", "ssh", "status",
-                                                     "stop", "sync"]}
+    assert _json_out(capsys) == {"ok": True, "commands": ["doctor", "forward", "job", "list", "new", "pull", "push",
+                                                         "run", "serve", "services", "ssh", "status", "stop", "sync"]}
 
 
 @pytest.mark.parametrize("argv", [["--json", "doctor"], ["doctor", "--json"]])

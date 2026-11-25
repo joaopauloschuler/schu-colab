@@ -173,6 +173,15 @@ def test_an_existing_id_and_a_missing_cwd_are_refused(vm: LocalVm, tmp_path: Pat
         jobs.start(vm, "true", cwd=str(tmp_path / "nope"), job_id="two")
 
 
+def test_a_retried_start_of_the_running_job_succeeds(vm: LocalVm) -> None:
+    first = jobs.start(vm, "sleep 5", job_id="svc", files={"port": "8765"})
+    again = jobs.start(vm, "sleep 5", job_id="svc", files={"port": "1"})  # what a reconnect retry does
+    assert again.state == "running" and again.pid == first.pid
+    assert (Path(jobs.JOBS_DIR) / "svc" / "port").read_text(encoding="utf-8") == "8765"
+    with pytest.raises(SchuColabError, match="already exists"):
+        jobs.start(vm, "sleep 6", job_id="svc")  # another command under a taken id
+
+
 def test_gone_jobs(vm: LocalVm) -> None:
     assert jobs.status(vm, "nope") == JobStatus("nope", "gone")
     assert jobs.jobs(vm) == []

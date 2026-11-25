@@ -262,3 +262,58 @@ runs once; the caller sees an error). `--follow` polls every 1 s (one ssh call e
 
 **Test.** `timeout 300 .venv/bin/python -m pytest -q` (129 passed in 4.4 s; 32 in `tests/test_jobs.py`, 5 of them run
 the snippets with a local `bash` in `tmp_path`, slowest 0.43 s: start + kill).
+
+## Step 6 — services (serve, forward)
+
+**Built.** `src/schu_colab/services.py`: `schu-colab serve NAME --port P [--name SVC] [--cwd DIR] [--wait S] -- CMD...`
+and `schu-colab services NAME`. `src/schu_colab/forwards.py`: `schu-colab forward NAME P [--local L]`, `forward NAME P
+--cancel`, `forward NAME --list`. `jobs.start` is now idempotent for a retried start (the Step 5 gap).
+
+**Files.** `src/schu_colab/{services,forwards}.py` (new), `src/schu_colab/{jobs,ssh,cli,__init__}.py`,
+`tests/{test_services,test_forwards}.py` (new, 11 + 9 tests), `tests/{test_jobs,test_cli}.py`, `README.md`,
+`tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** `Session.serve(command, port, name=None, cwd=None, wait=None) -> Service`, `.services() ->
+list[Service]`, `.forward(port, local=None) -> int`, `.unforward(port) -> int` (the local port removed), `.forwards() ->
+list[Forward]`, property `.forwards_file`. `schu_colab.Service(name, port, answers, job, seconds, local)` with
+`as_dict()` (adds `state`); `schu_colab.Forward(local, remote)`. In `services`: `serve`, `services`, `probe`,
+`ready_script`, `services_script`, `tail_script`, `parse_services`, `service_name`, `format_service`, `PROBE`,
+`WAIT_SECONDS` 300, `POLLS` (0.5, 1, 2), `PROGRESS_SECONDS` 15, `TAIL_LINES` 20. In `forwards`: `forward`, `unforward`,
+`forwards`, `pick_local`, `port_free`, `check_port`, `control_args`, `forward_spec`, `read_state`, `write_state`,
+`format_forward`, `SEARCH` 100. In `jobs`: `start(..., files=None)` and `start_script(..., files=None)` write extra
+files into the job folder; `_run` became the public `run_script` (services uses it).
+
+**Decisions.**
+- A service is a job with a `port` file in its folder (written by `start_script` before the runner starts); `services`
+  lists exactly those. No separate registry on the VM.
+- The ready probe is `python3 -c` with `socket.create_connection(('127.0.0.1', P), 2)` (TCP connect, no HTTP), in the
+  same ssh call as the job's status lines, so each poll is one call. The port answering wins over the job state: a
+  command that forks a daemon and exits still counts as ready.
+- `serve` prints `waiting for port ...` on stderr every 15 s. A timeout raises (exit 2) and leaves the job running.
+- Idempotent start: when `mkdir` of the job folder fails, the snippet waits up to 2 s for `pid`, then succeeds when
+  `cmd` is byte-identical (`printf | cmp -s`), there is no `exit` and the runner pid is alive. A finished job with the
+  same id is still refused. So `serve` of a running service only waits for its port (1.0 s live).
+- The forward record is `socket_dir/<hash>.forwards.json`, beside the known_hosts file rather than the socket: the
+  socket may fall back to `/tmp/schu-colab-UID`, and `socket_dir` is what conftest points into `tmp_path`. ssh cannot
+  list a master's forwards, so the record is the source; `forwards()` drops it when `ssh -O check` fails, `connect`
+  drops it when opening a new master, `close`/`end_master` (so `stop`) drop it.
+- Forwarding a VM port that is already forwarded returns its local port (no second ssh call); asking for a different
+  `--local` then is an error naming `--cancel`. An explicit `--local` that is taken here is an error, not moved.
+
+**Real check (colab 0.8.0, CPU Standard `sc6`; no other session existed, so `ltx` was not there to touch).** `new sc6
+--gpu CPU` 9.5 s. `serve sc6 --port 8765 -- python3 -m http.server 8765` ready in 5.4 s (master opening included),
+`forward sc6 8765` 0.2 s gave local 8765; `curl http://127.0.0.1:8765/` HTTP 200 in 0.23 s; `services` showed `svc-8765
+port 8765 running answers forwarded to 127.0.0.1:8765`. Serving it again: 1.0 s, no second job. A command that exits
+(`sys.exit("boom")`) failed with exit 2 and its log lines `starting`, `boom`. `--wait 3` on `sleep 60` timed out (exit
+2), job left running. With a local `http.server` holding 8768 here, `forward sc6 8768` picked 8769 and curl got 200.
+`forward sc6 8765 --cancel`: curl then exit 7 (connection refused), 8765 no longer listening. `stop sc6` 6.9 s: `list`
+showed no sessions, no `ControlMaster=yes` process, no local listener on 8765-8769, no `.forwards.json` left.
+
+**Gaps.** The master's `ControlPersist` (20 min) counts only open channels: a forward with no connection for 20 min
+and no ssh calls ends with the master (a browser left idle on ComfyUI will lose it; `forward` again reconnects). A
+forward made by one schu-colab process is recorded but a master opened elsewhere (plain `ssh -O`) is not seen. The probe
+needs `python3` on the VM. Service folders stay until the VM goes (no `job rm`).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (150 passed in 5.3 s; 11 in `tests/test_services.py`, 3 of them
+run the snippets with a local `bash` against a local socket; 9 in `tests/test_forwards.py`; 1 new in
+`tests/test_jobs.py`).

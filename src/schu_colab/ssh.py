@@ -37,7 +37,9 @@ from schu_colab.process import CommandResult, StreamResult, find_program, last_l
 
 if TYPE_CHECKING:
     from schu_colab.files import Transfer
+    from schu_colab.forwards import Forward
     from schu_colab.jobs import JobStatus, LogChunk
+    from schu_colab.services import Service
 
 #: Where the master sockets, known_hosts files and lock files live.
 SOCKET_DIR = Path.home() / ".cache" / "schu-colab" / "ssh"
@@ -154,6 +156,11 @@ class Session:
     def known_hosts(self) -> Path:
         return self.socket_dir / f"{short_hash(self.name)}.known_hosts"
 
+    @property
+    def forwards_file(self) -> Path:
+        """The local port forwards on the current master (see :mod:`schu_colab.forwards`)."""
+        return self.socket_dir / f"{short_hash(self.name)}.forwards.json"
+
     def _proxy(self) -> str:
         colab = find_program("colab") or "colab"
         return shlex.join([colab, "ssh", "--proxy-mode", "-s", self.name, "-i", str(self.key)])
@@ -207,6 +214,7 @@ class Session:
                 return
             self.known_hosts.unlink(missing_ok=True)  # a new VM has a new host key
             self.control_path.unlink(missing_ok=True)
+            self.forwards_file.unlink(missing_ok=True)  # a new master has no forwards
             result = run_command(self.ssh_args("-o", "ControlMaster=yes", "-o", f"ControlPersist={PERSIST}",
                                                "-f", "-N", LOGIN, proxy=True), OPEN_SECONDS)
             if not result.ok or not self.master_up():
@@ -222,6 +230,7 @@ class Session:
         """End the master when this object opened it (safe to repeat)."""
         if self.opened:
             run_command(self.ssh_args("-O", "exit", LOGIN), CONTROL_SECONDS)
+            self.forwards_file.unlink(missing_ok=True)
             self.opened = False
 
     def __enter__(self) -> Session:
@@ -306,10 +315,41 @@ class Session:
         from schu_colab import jobs
         return jobs.kill(self, id)
 
+    # -- services and port forwards (see :mod:`schu_colab.services`, :mod:`schu_colab.forwards`) --
+
+    def serve(self, command: str | Sequence[str], port: int, name: str | None = None, cwd: str | None = None,
+              wait: float | None = None) -> Service:
+        """Start ``command`` as the service ``name`` (default ``svc-<port>``) and wait until ``port`` answers
+        on the VM; see :func:`schu_colab.services.serve`."""
+        from schu_colab import services
+        return services.serve(self, command, port, name, cwd, wait)
+
+    def services(self) -> list[Service]:
+        """Every service started with :meth:`serve`, with its job state and whether its port answers now."""
+        from schu_colab import services
+        return services.services(self)
+
+    def forward(self, port: int, local: int | None = None) -> int:
+        """Forward ``127.0.0.1:local`` here to ``127.0.0.1:port`` on the VM over the master; return the local
+        port (default ``port``, or the next free one). It lives as long as the master."""
+        from schu_colab import forwards
+        return forwards.forward(self, port, local)
+
+    def unforward(self, port: int) -> int:
+        """Remove the forward of VM port ``port``; return the local port it used."""
+        from schu_colab import forwards
+        return forwards.unforward(self, port)
+
+    def forwards(self) -> list[Forward]:
+        """The local port forwards on the current master (none when no master is up)."""
+        from schu_colab import forwards
+        return forwards.forwards(self)
+
 
 def end_master(name: str) -> bool:
-    """End the master of session ``name`` whoever opened it; True when one was running."""
+    """End the master of session ``name`` (and so its port forwards) whoever opened it; True when one was running."""
     session = Session(name)
+    session.forwards_file.unlink(missing_ok=True)  # the forwards end with the master
     if not session.master_up():
         return False
     run_command(session.ssh_args("-O", "exit", LOGIN), CONTROL_SECONDS)

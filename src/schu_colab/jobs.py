@@ -25,7 +25,7 @@ import secrets
 import shlex
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -94,20 +94,34 @@ def command_line(command: str | Sequence[str]) -> str:
     return line
 
 
-def start_script(job_id: str, command: str, root: str = JOBS_DIR) -> str:
-    """The shell lines that make the job folder, start the runner detached and print ``started`` and ``pid``.
+def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping[str, str] | None = None) -> str:
+    """The shell lines that make the job folder, write ``files`` (name to text) into it, start the runner
+    detached and print the job's ``pid``.
 
     Every fd of the detached runner is redirected and the ``&`` follows a plain line, so the ssh
-    channel closes as soon as these lines end (they wait up to 2 s for the runner's ``pid``).
+    channel closes as soon as these lines end (they wait up to 2 s for the runner's ``pid``). When
+    the folder exists, holds the same ``cmd`` and its runner is alive, the lines print that job's
+    ``pid`` and succeed (a start retried after a dropped connection); otherwise they exit
+    :data:`ID_TAKEN`.
     """
-    folder = shlex.quote(job_dir(job_id, root))
+    write_cmd = f"printf '%s\\n' {shlex.quote(command)}"
+    wait_pid = 'i=0; while [ ! -s "$d/pid" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done'
     return "\n".join([
         f"mkdir -p {shlex.quote(root)} || exit {NO_FOLDER}",
-        f"mkdir {folder} 2>/dev/null || {{ echo 'job {job_id} already exists' >&2; exit {ID_TAKEN}; }}",
-        f"d={folder}",
-        f"printf '%s\\n' {shlex.quote(command)} > \"$d/cmd\" || exit {NO_FOLDER}",
+        f"d={shlex.quote(job_dir(job_id, root))}",
+        'if ! mkdir "$d" 2>/dev/null; then',
+        f"  {wait_pid}",
+        '  r=$(cat "$d/runner" 2>/dev/null)',
+        f'  if {write_cmd} | cmp -s - "$d/cmd" && [ ! -e "$d/exit" ] && [ -n "$r" ] && kill -0 "$r" 2>/dev/null; then',
+        '    cat "$d/pid"; exit 0',
+        "  fi",
+        f"  echo 'job {job_id} already exists' >&2; exit {ID_TAKEN}",
+        "fi",
+        *[f"printf '%s' {shlex.quote(text)} > \"$d/{name}\" || exit {NO_FOLDER}"
+          for name, text in (files or {}).items()],
+        f'{write_cmd} > "$d/cmd" || exit {NO_FOLDER}',
         f"setsid nohup bash -c {shlex.quote(RUNNER)} schu-colab-job \"$d\" > /dev/null 2>&1 < /dev/null &",
-        'i=0; while [ ! -s "$d/pid" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done',
+        wait_pid,
         'cat "$d/pid" 2>/dev/null',
     ])
 
@@ -285,7 +299,8 @@ def parse_logs(job_id: str, offset: int, output: str) -> LogChunk | None:
 
 # -- the operations (each one Session.run call, except wait and follow) ----------------------------
 
-def _run(session: Session, script: str, what: str, cwd: str | None = None) -> str:
+def run_script(session: Session, script: str, what: str, cwd: str | None = None) -> str:
+    """Run the snippet ``script`` on the session and return its stdout; a failure raises :class:`SchuColabError`."""
     result = session.run(script, cwd=cwd, timeout=CALL_SECONDS)
     if result.exit == NO_CWD and cwd:
         raise SchuColabError(f"the folder {cwd} does not exist on {session.name}",
@@ -303,29 +318,35 @@ def _gone(session: Session, job_id: str) -> SchuColabError:
 
 
 def start(session: Session, command: str | Sequence[str], cwd: str | None = None,
-          job_id: str | None = None) -> JobStatus:
-    """Start ``command`` detached on the VM in ``cwd`` (default ``/content``) and return its status."""
+          job_id: str | None = None, files: Mapping[str, str] | None = None) -> JobStatus:
+    """Start ``command`` detached on the VM in ``cwd`` (default ``/content``) and return its status.
+
+    ``files`` (name to text) are written into the job folder first. Starting the same command under
+    an id whose job still runs returns that job (so a retried start is safe); another command under
+    a taken id raises :class:`SchuColabError`.
+    """
     job_id = check_id(job_id) if job_id else new_id()
-    _run(session, start_script(job_id, command_line(command), JOBS_DIR), f"starting job {job_id}", cwd or DEFAULT_CWD)
+    run_script(session, start_script(job_id, command_line(command), JOBS_DIR, files), f"starting job {job_id}",
+               cwd or DEFAULT_CWD)
     return status(session, job_id)
 
 
 def status(session: Session, job_id: str) -> JobStatus:
     """The status of job ``job_id`` (state ``gone`` when its folder does not exist)."""
-    found = parse_status(_run(session, status_script([check_id(job_id)], JOBS_DIR), f"job status {job_id}"))
+    found = parse_status(run_script(session, status_script([check_id(job_id)], JOBS_DIR), f"job status {job_id}"))
     return found[0] if found else JobStatus(job_id, "gone")
 
 
 def jobs(session: Session) -> list[JobStatus]:
     """Every job on the session, oldest first."""
-    return parse_status(_run(session, status_script((), JOBS_DIR), "listing jobs"))
+    return parse_status(run_script(session, status_script((), JOBS_DIR), "listing jobs"))
 
 
 def logs(session: Session, job_id: str, offset: int = 0, limit: int = LOG_CHUNK) -> LogChunk:
     """The log of job ``job_id`` from byte ``offset``: pass ``next_offset`` back to read only what is new."""
     if offset < 0:
         raise SchuColabError("the log offset must be 0 or more", f"schu-colab job logs {session.name} {job_id}")
-    output = _run(session, logs_script(check_id(job_id), offset, limit, JOBS_DIR), f"reading the log of {job_id}")
+    output = run_script(session, logs_script(check_id(job_id), offset, limit, JOBS_DIR), f"reading the log of {job_id}")
     chunk = parse_logs(job_id, offset, output)
     if chunk is None:
         raise _gone(session, job_id)
@@ -374,7 +395,7 @@ def wait(session: Session, job_id: str, timeout: float | None = None, sleep: Cal
 
 def kill(session: Session, job_id: str) -> JobStatus:
     """Kill job ``job_id``'s whole process group (TERM, then KILL after 5 s) and return its status."""
-    answer = _run(session, kill_script(check_id(job_id), JOBS_DIR), f"killing job {job_id}").strip()
+    answer = run_script(session, kill_script(check_id(job_id), JOBS_DIR), f"killing job {job_id}").strip()
     if answer == "gone":
         raise _gone(session, job_id)
     if answer == "starting":
