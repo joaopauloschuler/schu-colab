@@ -96,5 +96,31 @@ schu-video-generator). In Python: `Session(NAME).push(local, remote=None, sha256
 exclude=(), back=False, sha256=False)`, each returning a `Transfer` (`.ok`, `.files`, `.bytes`,
 `.deleted`, `.checksum`, `.as_dict()`).
 
+## Detached jobs
+
+```bash
+schu-colab job start NAME [--cwd DIR] [--id ID] -- COMMAND...   # prints the job id (default HHMMSS-xxxx)
+schu-colab job status NAME ID          # running | done (exit code) | starting | lost | gone, and the run time
+schu-colab job list NAME               # every job on the session, oldest first
+schu-colab job logs NAME ID [--from OFFSET] [--follow]
+schu-colab job wait NAME ID [--timeout SECONDS]   # exits with the job's exit code; 124 on timeout
+schu-colab job kill NAME ID            # TERM to the job's process group, KILL after 5 s
+```
+
+A job is a shell command started with `setsid nohup`, every fd redirected, so it keeps running when
+the SSH connection drops and `start` returns at once (0.7 s on a held master). Each job has a
+folder `/content/.schu-colab/jobs/<id>/` on the VM with `cmd`, `pid` (its process group), `log`
+(stdout and stderr), `started`/`ended` (epoch seconds) and `exit` (written when it ends). `status`
+exits 1 for a job that is gone; `lost` means it ended without an exit code (its watcher was killed).
+`logs --json` gives `{text, offset, next_offset, size, done, complete}`: pass `next_offset` as `--from`
+next time to read only what is new (at most 4 MB per call). `--follow` prints the log until the job
+ends. `wait` polls (0.5 s growing to 5 s) and, under `--json`, says `timed_out`. A killed job's exit
+code is 143 (TERM) or 137 (KILL), with `killed: true`.
+
+In Python: `Session(NAME).job_start(command, cwd=None, id=None)`, `.job_status(id)`, `.jobs()`,
+`.job_wait(id, timeout=None)`, `.job_kill(id)` return a `JobStatus` (`.id`, `.state`, `.exit_code`, `.pid`,
+`.seconds`, `.cmd`, `.running`); `.job_logs(id, offset=0)` returns a `LogChunk` (`.text`, `.next_offset`,
+`.complete`).
+
 Every command accepts `--json` and prints one JSON document. Every error ends with the next
 command to run. `schu-colab --version` prints the version.

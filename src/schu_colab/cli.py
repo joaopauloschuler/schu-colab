@@ -7,11 +7,11 @@ import json
 import sys
 from typing import Any, NoReturn
 
-from schu_colab import __version__, doctor, files, sessions, ssh
+from schu_colab import __version__, doctor, files, jobs, sessions, ssh
 from schu_colab.errors import SchuColabError
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
-COMMAND_MODULES = (doctor, sessions, ssh, files)
+COMMAND_MODULES = (doctor, sessions, ssh, files, jobs)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -77,7 +77,7 @@ def _run(argv: list[str]) -> int:
         text = args.render(result)
         if text:
             print(text)
-    if "exit" in result:  # `run` exits with the remote command's exit code
+    if "exit" in result:  # `run` and `job wait` exit with the remote command's exit code
         return int(result["exit"])
     return 0 if result["ok"] else 1
 

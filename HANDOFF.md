@@ -208,3 +208,57 @@ deletes here (no mirror of VM deletions). A file name with a newline appears esc
 
 **Test.** `timeout 300 .venv/bin/python -m pytest -q` (97 passed in 2.7 s; 17 in `tests/test_files.py`, 4 of
 them with the real local rsync and a fake ssh).
+
+## Step 5 — detached jobs
+
+**Built.** `src/schu_colab/jobs.py`: `schu-colab job start NAME [--cwd DIR] [--id ID] -- CMD...`, `job status NAME ID`,
+`job list NAME`, `job logs NAME ID [--from OFFSET] [--follow]`, `job wait NAME ID [--timeout S]`, `job kill NAME ID`.
+Each operation is one small shell snippet over `Session.run` (`wait` and `--follow` poll).
+
+**Files.** `src/schu_colab/jobs.py` (new), `src/schu_colab/{ssh,cli,__init__}.py`, `tests/test_jobs.py` (new, 32 tests),
+`tests/test_cli.py` (command list), `README.md`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** `Session.job_start(command, cwd=None, id=None)`, `.job_status(id)`, `.jobs()`, `.job_wait(id,
+timeout=None)`, `.job_kill(id) -> JobStatus`; `.job_logs(id, offset=0) -> LogChunk`. `schu_colab.JobStatus(id, state,
+exit_code, pid, started, ended, seconds, cmd, killed)` with `running`, `as_dict()`; `schu_colab.LogChunk(id, text,
+offset, next_offset, size, done)` with `complete`, `as_dict()`. In `jobs`: `start`, `status`, `jobs`, `logs`, `follow`,
+`wait`, `kill`, the snippet builders `start_script`/`status_script`/`logs_script`/`kill_script`, `RUNNER`,
+`parse_status`, `parse_logs`, `new_id`, `check_id`, `format_job`; constants `JOBS_DIR` (`/content/.schu-colab/jobs`),
+`LOG_CHUNK` 4 MB, `WAIT_TIMED_OUT` 124, `WAIT_POLLS` (0.5, 1, 2, 3, 5 s), `FOLLOW_POLL` 1 s, `ID_TAKEN` 5, `NO_FOLDER` 4.
+
+**Decisions.**
+- Two `setsid`s. The start line is `setsid nohup bash -c RUNNER schu-colab-job "$d" > /dev/null 2>&1 < /dev/null &`
+  after plain lines (the `cd DIR || exit 3;` shape; no `&&` before the `&`), so nothing holds the ssh channel. The
+  runner starts the job with `setsid bash "$d/cmd"` in a process group of its own, `wait`s and writes `ended`, then
+  `exit` (via `exit.tmp` + `mv`). `kill` signals only the job's group (`kill -TERM -- -PGID`, KILL after 5 s if the group
+  is still there), so the runner survives to record 143/137. Children the job starts in the background die with it
+  (checked live); a child that calls `setsid` itself escapes.
+- The job inherits the starter's cwd (`--cwd`, default `/content`); a missing one is exit 3, reported as an error.
+- `mkdir` of the job folder is the id check (atomic); a taken id exits 5 and becomes an error naming `job list`.
+- States: `running` (runner pid alive, no `exit`), `done`, `starting` (no runner pid yet), `lost` (runner gone, no
+  `exit`), `gone` (no folder). `start` waits up to 2 s on the VM for the `pid` file, so it never reports `starting`.
+- JSON key `exit_code`, not `exit`: the CLI exits with a result's `exit`, and only `job wait` should exit with the
+  job's code. The job's shell line is `cmd` (the result's `command` is the schu-colab command, as everywhere).
+- `wait` timeout exits 124 (as `run --timeout`); `--json` has `timed_out` to tell it from a job that exited 124.
+- Logs: `exit` is read before the log's size, so a size seen together with an exit code is the whole log. The
+  bytes travel base64; a UTF-8 character split at the end of a chunk is held back for the next call (not when the job
+  has ended and the chunk reaches the end). `status` gives `gone` with exit 1; `logs`/`wait`/`kill` of a gone job raise.
+- Run times use the VM clock (`date +%s.%N` printed in the same status call).
+
+**Real check (colab 0.8.0, CPU Standard `sc5`).** `new sc5 --gpu CPU` 9.4 s. `job start` 0.67-0.72 s on a held master
+(6 starts; it is two ssh calls: start, then status). Job `j7` (`for i in $(seq 1 20); ... exit 7`): status running 3.7 s,
+`logs --from 0` gave `1..5`, next 10; status running 7.7 s, `logs --from 6` gave `4..9`, next 18. Ended the master
+(`end_master`; `master_up` False), then `status` reconnected (5.3 s) and showed done exit 7, 20 s; all 20 lines in the
+log; `wait` 0.37 s exit 7. Second drop (`drop2`, 25 s): master ended at 2 s, status after reconnect running 10.4 s;
+`wait --timeout 5` exit 124; `wait` exit 7; log `1..25` complete. `k1` (`sleep 300 & sleep 301`): `kill` 0.84 s, done
+exit 143 killed, `pgrep` found no `sleep 30x` left. `status sc5 nope` gone exit 1; `--cwd /nope` error exit 2;
+`logs --follow` printed `a`, `b` and returned when the job ended. `stop sc5` 6.7 s; `list` then showed only `ltx` (not
+touched).
+
+**Gaps.** Job folders are never cleaned (no `job rm`); they go with the VM. A child that calls `setsid` itself escapes
+`kill`. If `start`'s ssh call drops after the job started, `Session.run` runs it again and gets "already exists" (the job
+runs once; the caller sees an error). `--follow` polls every 1 s (one ssh call each). `cmd` in status is the first
+200 bytes, tabs and newlines as spaces.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (129 passed in 4.4 s; 32 in `tests/test_jobs.py`, 5 of them run
+the snippets with a local `bash` in `tmp_path`, slowest 0.43 s: start + kill).

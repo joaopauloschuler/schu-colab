@@ -37,6 +37,7 @@ from schu_colab.process import CommandResult, StreamResult, find_program, last_l
 
 if TYPE_CHECKING:
     from schu_colab.files import Transfer
+    from schu_colab.jobs import JobStatus, LogChunk
 
 #: Where the master sockets, known_hosts files and lock files live.
 SOCKET_DIR = Path.home() / ".cache" / "schu-colab" / "ssh"
@@ -272,6 +273,38 @@ class Session:
         """Make ``remote_dir`` match ``local_dir`` (``back``: the other way); see :func:`schu_colab.files.sync`."""
         from schu_colab import files
         return files.sync(self, local_dir, remote_dir, delete, protect, exclude, back, sha256)
+
+    # -- detached jobs (see :mod:`schu_colab.jobs`) ----------------------------------------------
+
+    def job_start(self, command: str | Sequence[str], cwd: str | None = None, id: str | None = None) -> JobStatus:
+        """Start ``command`` detached in ``cwd`` (default ``/content``); see :func:`schu_colab.jobs.start`."""
+        from schu_colab import jobs
+        return jobs.start(self, command, cwd, id)
+
+    def job_status(self, id: str) -> JobStatus:
+        """The status of job ``id`` (state ``gone`` when it does not exist)."""
+        from schu_colab import jobs
+        return jobs.status(self, id)
+
+    def jobs(self) -> list[JobStatus]:
+        """Every job on this session, oldest first."""
+        from schu_colab import jobs
+        return jobs.jobs(self)
+
+    def job_logs(self, id: str, offset: int = 0) -> LogChunk:
+        """Job ``id``'s log from byte ``offset``; pass ``next_offset`` back to read only what is new."""
+        from schu_colab import jobs
+        return jobs.logs(self, id, offset)
+
+    def job_wait(self, id: str, timeout: float | None = None) -> JobStatus:
+        """Wait until job ``id`` is done (still ``running`` when ``timeout`` passes first)."""
+        from schu_colab import jobs
+        return jobs.wait(self, id, timeout)
+
+    def job_kill(self, id: str) -> JobStatus:
+        """Kill job ``id``'s whole process group and return its status."""
+        from schu_colab import jobs
+        return jobs.kill(self, id)
 
 
 def end_master(name: str) -> bool:

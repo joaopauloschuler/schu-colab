@@ -47,7 +47,7 @@ def test_no_command_prints_help(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_no_command_json_lists_commands(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["--json"]) == 0
-    assert _json_out(capsys) == {"ok": True, "commands": ["doctor", "list", "new", "pull", "push", "run", "ssh", "status",
+    assert _json_out(capsys) == {"ok": True, "commands": ["doctor", "job", "list", "new", "pull", "push", "run", "ssh", "status",
                                                      "stop", "sync"]}
 
 
