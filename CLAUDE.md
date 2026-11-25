@@ -53,9 +53,11 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 ## Tests
 - Add tests for everything you build. Keep them cheap and mocked: fake
   `run_command`/`find_program` in the module under test instead of running programs.
-- `.venv/bin/python -m pytest -q` runs everything. Keep it fast (seconds now; never over about
-  5 minutes). Mark a test that takes over about 0.4 s `@pytest.mark.slow` once a step needs such
-  a test (and add the marker and its deselection to `tests/conftest.py` then).
+- `.venv/bin/python -m pytest -q` runs everything, and stays under about 60 s (11-21 s at Step 9).
+  Tests that run a real local `bash`, `git` or `rsync` against `tmp_path` may take a few seconds
+  each: they are the only proof of the VM-side scripts, so they stay in the default run. There is
+  no `slow` marker; add one (and its deselection in `tests/conftest.py`) only when the whole run
+  would pass about 60 s.
 - Run tests under a timeout (`timeout 300 ...`), one suite at a time, never `pytest -n`.
 - Report exactly what you ran: files, counts, seconds. "Tests pass" without numbers is not a
   report. Test time stays proportional to the change; `.md`-only changes need no test run.
@@ -78,6 +80,10 @@ python3 -m venv .venv
 - Never commit `.venv/`, `__pycache__/`, build output or anything from a Colab VM.
 
 ## Docs
+- `AGENTS.md` is the one-page guide for agents that use schu-colab (`schu-colab guide` prints the
+  shipped copy `src/schu_colab/data/AGENTS.md`). When you change a command it names, edit the
+  shipped copy and copy it to `AGENTS.md`; `tests/test_guide.py` checks they are equal and that
+  every `schu-colab ...` line in it parses.
 - Docs describe only what exists. Plans go to `tasklist.md`, history to `HANDOFF.md` and commit
   messages. No "untested" sections, no "it used to be".
 - Write to the user in plain technical language: lead with the result, name the thing (module,

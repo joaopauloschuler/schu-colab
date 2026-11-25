@@ -22,7 +22,7 @@ COLAB_INSTALL_FIX = "pip install google-colab-cli   (then run `colab sessions` o
 SIGN_IN_FIX = "colab sessions   (in a terminal; finish the Google sign-in it opens in the browser)"
 VERSION_SECONDS = 30.0
 SESSIONS_SECONDS = 90.0
-_SESSION_LINE = re.compile(r"\s*\[[^\]]+\]\s")
+_SESSION_LINE = re.compile(r"\s*\[(?P<name>[^\]]+)\]\s")
 _VERSION = re.compile(r"Version:\s*(\S+)")
 
 
@@ -57,7 +57,8 @@ def check_signed_in() -> Check:
     result = run_command([path, "sessions"], SESSIONS_SECONDS)
     if not result.ok:
         return Check("signed in", False, f"`colab sessions` failed: {last_line(result.output)}", SIGN_IN_FIX)
-    count = sum(1 for line in result.output.splitlines() if _SESSION_LINE.match(line))
+    count = sum(1 for line in result.output.splitlines()
+                if (match := _SESSION_LINE.match(line)) and match["name"] != "colab")
     return Check("signed in", True, f"`colab sessions` works ({count} session{'' if count == 1 else 's'} listed)")
 
 

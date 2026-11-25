@@ -21,5 +21,6 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 8 — cost ledger.** A local append-only ledger (`new`/`stop`/`seen`/`job` events),
   `schu-colab cost [NAME] [--since DATE]` with the `colab usage` balance, hours and units so far in
   `list`, and `schu_colab.cost()`.
-- [ ] **Step 9 — agent guide and end-to-end run.** A one-page `AGENTS.md`, a `guide` command,
-  and an end-to-end run on an L4.
+- [~] **Step 9 — agent guide and end-to-end run.** A one-page `AGENTS.md`, a `guide` command,
+  and an end-to-end run on an L4. Partial: Colab had no L4 (4 x HTTP 503 over 17 min), so the run
+  was on CPU High-RAM; the GPU parts (gpu-webgl doing work, a GPU ComfyUI, the L4 rate) are not checked.

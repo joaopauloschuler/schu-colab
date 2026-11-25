@@ -60,6 +60,14 @@ def test_all_checks_pass(fake: FakeColab) -> None:
     assert "2 sessions listed" in checks["signed in"].detail
 
 
+def test_the_no_sessions_notice_is_not_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeColab(sessions=CommandResult(0, "[colab] No active sessions found on server.\n"))
+    monkeypatch.setattr(doctor, "find_program", fake.find_program)
+    monkeypatch.setattr(doctor, "run_command", fake.run_command)
+    _make_key(doctor.KEY)
+    assert "0 sessions listed" in _by_name(doctor.run_checks())["signed in"].detail
+
+
 def test_doctor_only_runs_version_and_sessions(fake: FakeColab) -> None:
     doctor.run_checks()
     assert fake.calls == [["/usr/bin/colab", "version"], ["/usr/bin/colab", "sessions"]]

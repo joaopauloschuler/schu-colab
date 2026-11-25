@@ -457,3 +457,72 @@ left unmarked as the only proof), the seen throttle, job dedupe, stopped/running
 hours, another VM under the same name, a name reused after stop, `--since` and NAME, `colab usage` parsing, the
 ledger lines from `new`/`list`/`stop`, the `cost` command text and JSON, the API without usage, and jobs; plus a
 `seen` check in `tests/test_ssh.py`).
+
+## Step 9 — AGENTS.md, guide, end-to-end run
+
+**Built.** `AGENTS.md`, a one-page guide for agents in other projects (what it is, install, `doctor`,
+rules, recipes (a) CPU High-RAM script, (b) L4 + ComfyUI served and forwarded, (c) push / detached job /
+follow / pull, (d) stop and cost, the Python API in 11 lines, `--json`). `schu-colab guide` prints the
+shipped copy `src/schu_colab/data/AGENTS.md` (package data). README points to AGENTS.md at the top and
+stays the full reference.
+
+**Files.** New: `AGENTS.md`, `src/schu_colab/data/AGENTS.md`, `src/schu_colab/guide.py`,
+`tests/test_guide.py` (4 tests). Changed: `src/schu_colab/{cli,doctor,sessions}.py`, `pyproject.toml`
+(package-data), `tests/{test_cli,test_doctor,test_cost,test_sessions}.py`, `README.md`, `CLAUDE.md`,
+`tasklist.md`.
+
+**Interfaces.** `schu-colab guide` (`--json`: `{"command": "guide", "ok", "text"}`);
+`schu_colab.guide.guide_text()`. No API change.
+
+**Decisions.**
+- **Test markers: the rule changed, no `slow` marker.** The whole suite is 11-21 s; the tests over
+  0.4 s (setup script 3.2 s and 1.0 s, job start+kill 0.7 s, rsync 0.45 s, two-process append) run real
+  local bash/git/rsync and are the only proof of the VM-side scripts. CLAUDE.md now says: everything runs
+  by default while the run stays under about 60 s; add a `slow` marker and its conftest deselection only
+  past that.
+- `tests/test_guide.py` checks the root and shipped copies are equal, `guide` prints it (text and JSON),
+  README names it, and every `schu-colab ...` line in a bash block of AGENTS.md parses.
+- CLAUDE.md: a Docs rule to edit the shipped AGENTS.md and copy it to the root.
+
+**Fixes found by following AGENTS.md literally.**
+- `doctor` counted Colab's `[colab] No active sessions found on server.` notice as a session ("1 session
+  listed" with none). It now skips the `[colab]` line as `parse_sessions` does (new test).
+- No L4 capacity: `new e2e --gpu L4` failed after 4 tries (HTTP 503) in 16 min 50 s (each try about
+  3.3 min before the 503, plus 30+60+120 s pauses). AGENTS.md now says so and names the CPU fallback.
+- On a CPU session ComfyUI needs `--cpu` (recipe (b) is for an L4); AGENTS.md says so.
+- CPU High-RAM rate: `colab usage` with `e2e` the only session read `Usage rate: 0.26/hr`, not the
+  approximate 0.12. `COST_PER_HOUR[("CPU", "High-RAM")]` is now 0.26 "measured" (comment updated); the
+  rule in AGENTS.md says 0.26. The L4 1.94 stays as it was (not measured here: no L4).
+
+**Real run (colab 0.8.0, 2026-11-25 UTC; fallback `e2e` CPU High-RAM, 54.7 GB RAM; about 3.0 min of
+session, ~0.01 units).**
+
+| step | command | seconds |
+|---|---|---|
+| doctor | `doctor` | 3.9 |
+| new L4 | `new e2e --gpu L4` (failed: 4 x 503, no session made) | 1010 |
+| new CPU | `new e2e --gpu CPU --high-mem` (try 1) | 12.6 |
+| usage | `colab usage`: 0.26/hr, 1 active | ~2 |
+| setup | `setup e2e --preset comfyui --preset gpu-webgl models.yaml` (hf VAE 5 s beside git ComfyUI 39 s; gpu-webgl 0 s, no GPU) | 50.2 (VM 40) |
+| serve | `serve e2e --port 8188 --cwd /content/ComfyUI -- python main.py ... --cpu` | 26.9 |
+| forward | `forward e2e 8188` | 0.4 |
+| curl | `/system_stats` from here: comfyui_version 0.46.0, pytorch 2.14.1+cpu | 0.6 |
+| push | `push e2e ./proj /content/proj` | 2.8 |
+| job start | `job start e2e --cwd /content/proj --id work -- python3 run.py` | 1.7 |
+| logs | `job logs e2e work --follow` (6 steps, 5 s each) | 29.5 |
+| wait | `job wait e2e work` (done, exit 0, 30 s) | 0.9 |
+| pull | `pull e2e /content/proj/out ./out` (`result.txt` came back) | 3.7 |
+| cost | `cost e2e`: 0.04 h, ~0.01 units; jobs 39 s and 30 s | 7.2 |
+| stop | `stop e2e` | 12.4 |
+
+After `stop`: `list` "no sessions", `colab sessions` "No active sessions", no `ControlMaster`/`colab ssh`
+process, nothing listening on 8188 here, no socket or `.forwards.json` in `~/.cache/schu-colab/ssh/`, and
+`colab usage` rate 0.00/hr with 0 active.
+
+**Gaps.** Not checked on a GPU: the L4 rate (1.94 stays from schu-video-generator), gpu-webgl writing
+its files, ComfyUI on CUDA. The Python API block in AGENTS.md was not run live (its names are checked
+against the code only). `~/.cache/schu-colab/ssh/` keeps one `.known_hosts` and `.lock` per session
+name ever used (small, harmless).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (197 passed in 20.7 s; 4 in `tests/test_guide.py`,
+1 new in `tests/test_doctor.py`).

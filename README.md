@@ -4,6 +4,10 @@ An agent-first command line and Python interface to Google Colab, for AI agents.
 on top of Google's `colab` CLI (google-colab-cli), which must be installed and signed in. Linux
 only, Python >= 3.10; PyYAML (for setup recipes) is the one runtime dependency.
 
+**Agents: read [`AGENTS.md`](AGENTS.md) first** (also printed by `schu-colab guide`): the rules
+and short recipes for a CPU session, an L4 with ComfyUI, detached jobs, and stopping. This README is
+the full reference of every command.
+
 ## Install
 
 ```bash

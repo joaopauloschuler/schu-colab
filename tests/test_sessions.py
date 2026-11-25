@@ -83,7 +83,7 @@ def test_parse_cpu_and_uptime() -> None:
     [session] = sessions.parse_sessions(SC2 + " | Uptime: 0:05:00")
     document = session.as_dict()
     assert document["gpu"] is False and document["uptime"] == "0:05:00"
-    assert document["cost_source"] == "approximate"
+    assert (document["units_per_hour"], document["cost_source"]) == (0.26, "measured")
 
 
 def test_unknown_cost_is_none() -> None:

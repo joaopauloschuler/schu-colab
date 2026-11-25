@@ -101,10 +101,10 @@ def test_stopped_session_hours_units_and_jobs() -> None:
 
 
 def test_running_session_counts_to_now_and_approximate_rate() -> None:
-    events = [_new("cpu1", 0, "CPU", "High-RAM", "m-hm-x")]
-    listed = [SessionInfo("cpu1", "m-hm-x", {"Hardware": "CPU", "Shape": "High-RAM", "Variant": "DEFAULT"})]
+    events = [_new("t1", 0, "T4", "High-RAM", "gpu-t4-hm-x")]
+    listed = [SessionInfo("t1", "gpu-t4-hm-x", {"Hardware": "T4", "Shape": "High-RAM", "Variant": "GPU"})]
     [item] = costs.build_report(events, listed, _at(30)).sessions
-    assert (item.state, item.hours, item.units, item.approximate) == ("running", 0.5, 0.06, True)
+    assert (item.state, item.hours, item.units, item.approximate) == ("running", 0.5, 0.95, True)
 
 
 def test_ended_by_colab_counts_to_last_seen() -> None:

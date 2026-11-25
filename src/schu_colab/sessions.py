@@ -39,12 +39,13 @@ _FIELD = re.compile(r"\|\s*(?P<key>[^:|]+?)\s*:\s*(?P<value>[^|]*?)\s*(?=\||$)")
 
 #: Approximate Colab compute units per hour, keyed by (hardware, shape).
 #: Measured: L4 1.94 (schu-video-generator's L4 runs, docs/HOWTO-restyle-with-ltx-on-colab.md there);
-#: CPU Standard 0.08 (measured on the owner's account). The others are "approximate": rates reported
+#: CPU Standard 0.08 and CPU High-RAM 0.26 (`colab usage` with that session the only one, owner's
+#: account). The others are "approximate": rates reported
 #: publicly for Colab Pro, not measured by this project.
 COST_PER_HOUR: dict[tuple[str, str], tuple[float, str]] = {
     ("L4", "Standard"): (1.94, "measured"),
     ("CPU", "Standard"): (0.08, "measured"),
-    ("CPU", "High-RAM"): (0.12, "approximate"),
+    ("CPU", "High-RAM"): (0.26, "measured"),
     ("T4", "Standard"): (1.8, "approximate"),
     ("T4", "High-RAM"): (1.9, "approximate"),
     ("A100", "Standard"): (11.8, "approximate"),
