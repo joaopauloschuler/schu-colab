@@ -1,0 +1,90 @@
+# Conventions for working on schu-colab
+
+> **Who this is for:** agents **developing schu-colab itself** (its code, tests and docs).
+> The project and pip distribution are `schu-colab`; the command is `schu-colab` and the Python
+> package is `schu_colab`.
+
+schu-colab is an agent-first interface to Google Colab. It is a wrapper on top of Google's `colab`
+CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous steps did) and
+`tasklist.md` (the roadmap) before changing code.
+
+## Fixed decisions
+- Linux only. Python >= 3.10.
+- SSH (through `colab ssh --proxy-mode`) is the only route to the VM; no `colab exec` route.
+- No auto-stop of any kind. schu-colab stops a session only when a `stop` command names it.
+- Every command that touches a session takes an explicit session name. Nothing creates or uses a
+  session silently.
+- `--high-mem` is supported wherever a session is created.
+- Standard library only at runtime. pytest is the `test` extra.
+
+## Hard rules learned in schu-video-generator
+- **`colab ssh --proxy-mode -s NAME` creates a missing session** (and it is billed). Before any
+  `colab ssh`, check that `colab sessions` lists NAME; if it does not, raise `SchuColabError`.
+- **Tests never reach the real `colab`, `ssh`, `scp`, `rsync`, `ssh-keygen` or `~/.ssh`.**
+  `tests/conftest.py` refuses those programs and points `schu_colab.doctor.KEY` into `tmp_path`;
+  keep that guard covering every new module (add its key or socket paths there too).
+- **ControlPath under 108 bytes**: a Unix socket path must fit in `sun_path` (108 bytes, the end
+  byte included). Name the socket from a short hash of the session name.
+- **Never touch `~/.ssh/config` or `~/.ssh/known_hosts`.** Run ssh with `-F /dev/null`, options
+  as `-o`, and a known-hosts file of schu-colab's own (`UserKnownHostsFile=`).
+- **An agent that creates a session reports it** (name, machine shape) and leaves stopping it to
+  the main session or the user.
+- Real Colab calls happen only when a step names them. Every other check is mocked.
+
+## Code
+- Small modules, one concern each. Docstrings on public functions; type hints everywhere.
+- `pathlib.Path` for all paths; never build paths with string concatenation.
+- Always pass `encoding="utf-8"` when reading or writing text.
+- Subprocesses go through `schu_colab.process.run_command`: list arguments, never `shell=True`,
+  a timeout on every call, output captured for the error message.
+- Errors the user can cause raise `SchuColabError(message, next_command)` (`schu_colab/errors.py`).
+  The CLI prints `error: ...` and `next: ...` without a traceback, or `{"ok": false, "error": ...,
+  "next": ...}` under `--json`. Every error names the next command to run.
+- Every command returns one JSON-ready dict with an `ok` key; `--json` prints it, otherwise the
+  command's text renderer does. A new command is a module with `add_parser(subparsers, parent)`,
+  listed in `cli.COMMAND_MODULES`.
+- No dead code, no print-debugging left behind. Before adding a routine, `grep -rn` for one that
+  already does it and extend that instead.
+- Names are precise and claim no more than the code checks (a check called "signed in" must
+  really prove the sign-in works).
+- Comments only for what the code cannot say; no history in comments (that goes in commit
+  messages and `HANDOFF.md`).
+
+## Tests
+- Add tests for everything you build. Keep them cheap and mocked: fake
+  `run_command`/`find_program` in the module under test instead of running programs.
+- `.venv/bin/python -m pytest -q` runs everything. Keep it fast (seconds now; never over about
+  5 minutes). Mark a test that takes over about 0.4 s `@pytest.mark.slow` once a step needs such
+  a test (and add the marker and its deselection to `tests/conftest.py` then).
+- Run tests under a timeout (`timeout 300 ...`), one suite at a time, never `pytest -n`.
+- Report exactly what you ran: files, counts, seconds. "Tests pass" without numbers is not a
+  report. Test time stays proportional to the change; `.md`-only changes need no test run.
+
+## Development setup
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -e '.[test]'
+.venv/bin/python -m pytest -q
+```
+
+## Git
+- Work on the current branch (`dev`); do not switch. **Never push. Never add remotes.**
+- One commit per step (more are fine, but the step ends with everything committed and the tree
+  clean). Message: `Step N: <summary>`, a short body, then exactly these trailer lines:
+
+      Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+      Claude-Session: <the session URL the caller gives you>
+
+- Never commit `.venv/`, `__pycache__/`, build output or anything from a Colab VM.
+
+## Docs
+- Docs describe only what exists. Plans go to `tasklist.md`, history to `HANDOFF.md` and commit
+  messages. No "untested" sections, no "it used to be".
+- Write to the user in plain technical language: lead with the result, name the thing (module,
+  function, command), quantify with units, say what you did not do, never "should work".
+
+## Handoff
+At the end of your step, append to `HANDOFF.md` a section `## Step N — <title>` with: what was
+built, files touched, public interfaces added or changed, decisions and deviations (and why),
+known gaps for later steps, how to test. Tick your step in `tasklist.md` (`[x]` done, `[~]`
+partial with a note) in the same commit.

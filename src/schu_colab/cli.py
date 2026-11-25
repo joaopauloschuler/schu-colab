@@ -1,0 +1,81 @@
+"""The ``schu-colab`` command: argparse subcommands, ``--json`` output and error printing."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any, NoReturn
+
+from schu_colab import __version__, doctor
+from schu_colab.errors import SchuColabError
+
+#: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
+COMMAND_MODULES = (doctor,)
+
+
+class _Parser(argparse.ArgumentParser):
+    """An argparse parser whose usage errors become :class:`SchuColabError` (so ``--json`` covers them)."""
+
+    def error(self, message: str) -> NoReturn:
+        raise SchuColabError(message, f"{self.prog} --help")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The ``schu-colab`` parser with every subcommand."""
+    # The parent parser lets ``--json`` follow the subcommand too; SUPPRESS keeps the global value.
+    parent = _Parser(add_help=False)
+    parent.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="print one JSON document instead of text")
+    parser = _Parser(prog="schu-colab", description=(
+        "An agent-first interface to Google Colab, on top of Google's colab CLI. "
+        "Every command can print one JSON document (--json); every error ends with the next command to run."))
+    parser.add_argument("--json", action="store_true", help="print one JSON document instead of text")
+    parser.add_argument("--version", action="store_true", help="print the version and exit")
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND", parser_class=_Parser)
+    for module in COMMAND_MODULES:
+        module.add_parser(subparsers, parent)
+    parser.set_defaults(command_names=sorted(subparsers.choices))
+    return parser
+
+
+def _print_json(document: dict[str, Any]) -> None:
+    print(json.dumps(document, indent=2, ensure_ascii=False))
+
+
+def _run(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.version:
+        if args.json:
+            _print_json({"ok": True, "version": __version__})
+        else:
+            print(f"schu-colab {__version__}")
+        return 0
+    if args.command is None:
+        if args.json:
+            _print_json({"ok": True, "commands": args.command_names})
+        else:
+            parser.print_help()
+        return 0
+    result = args.handler(args)
+    if args.json:
+        _print_json(result)
+    else:
+        print(args.render(result))
+    return 0 if result["ok"] else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run ``schu-colab``; return the exit code (0 ok, 1 a failed check, 2 an error)."""
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        return _run(argv)
+    except SchuColabError as error:
+        if "--json" in argv:
+            _print_json({"ok": False, "error": error.message, "next": error.next_command})
+        else:
+            print(f"error: {error.message}\nnext: {error.next_command}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
