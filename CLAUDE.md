@@ -10,7 +10,6 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 
 ## Fixed decisions
 - Linux only. Python >= 3.10.
-- SSH (through `colab ssh --proxy-mode`) is the only route to the VM; no `colab exec` route.
 - No auto-stop of any kind. schu-colab stops a session only when a `stop` command names it.
 - Every command that touches a session takes an explicit session name. Nothing creates or uses a
   session silently.
@@ -20,9 +19,12 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 ## Hard rules learned in schu-video-generator
 - **`colab ssh --proxy-mode -s NAME` creates a missing session** (and it is billed). Before any
   `colab ssh`, check that `colab sessions` lists NAME; if it does not, raise `SchuColabError`.
+- **SSH traffic does not count as kernel activity**: Colab can end a session used only over SSH.
+  The keepalive's `colab exec` ping (`keepalive.py`) keeps the kernel active.
 - **Tests never reach the real `colab`, `ssh`, `scp`, `rsync`, `ssh-keygen` or `~/.ssh`.**
-  `tests/conftest.py` refuses those programs and points `schu_colab.doctor.KEY` into `tmp_path`;
-  keep that guard covering every new module (add its key or socket paths there too).
+  `tests/conftest.py` refuses those programs and points `schu_colab.doctor.KEY`, the SSH sockets, the
+  ledger and the keepalive and colab-history folders into `tmp_path`; keep that guard covering every
+  new module (add its key, socket or state paths there too).
 - **ControlPath under 108 bytes**: a Unix socket path must fit in `sun_path` (108 bytes, the end
   byte included). Name the socket from a short hash of the session name.
 - **Never touch `~/.ssh/config` or `~/.ssh/known_hosts`.** Run ssh with `-F /dev/null`, options

@@ -41,7 +41,18 @@ def _rsh_inside(args: Any, folder: Path | None) -> bool:
     return program.is_relative_to(folder)
 
 
+def _is_keepalive_child(args: Any) -> bool:
+    """Whether ``args`` starts a real keepalive loop (``python -m schu_colab keepalive ...``), which calls the real ``colab``."""
+    if isinstance(args, (str, bytes, os.PathLike)):
+        words = os.fsdecode(args).split()
+    else:
+        words = [os.fsdecode(word) for word in args]
+    return "schu_colab" in words and "keepalive" in words
+
+
 def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
+    if _is_keepalive_child(args):
+        raise AssertionError("a test started a real keepalive process; fake schu_colab.keepalive.start_detached instead")
     name = _program_name(args)
     if name == "rsync" and _rsh_inside(args, tmp_path):
         return
@@ -51,7 +62,8 @@ def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Refuse the guarded programs at every way to start a process; point the SSH key, sockets and cost ledger at ``tmp_path``."""
+    """Refuse the guarded programs at every way to start a process; point the SSH key, sockets, cost ledger,
+    keepalive state and colab history folder at ``tmp_path``."""
     real_popen = subprocess.Popen
 
     def guarded_popen(args: Any, *rest: Any, **kwargs: Any) -> subprocess.Popen:
@@ -67,6 +79,8 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr("schu_colab.doctor.KEY", tmp_path / "ssh-key" / "colab_ed25519")
     monkeypatch.setattr("schu_colab.ssh.SOCKET_DIR", tmp_path / "ssh-sockets")
     monkeypatch.setattr("schu_colab.ledger.LEDGER", tmp_path / "ledger" / "ledger.jsonl")
+    monkeypatch.setattr("schu_colab.keepalive.KEEPALIVE_DIR", tmp_path / "keepalive")
+    monkeypatch.setattr("schu_colab.keepalive.HISTORY_DIR", tmp_path / "colab-history")
 
 
 def _guard_path_first(real: Any) -> Any:

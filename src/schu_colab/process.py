@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import IO
 
 
@@ -49,6 +50,16 @@ def run_command(args: list[str], timeout_seconds: float) -> CommandResult:
     if code == 124:
         text += f"\n(timed out after {timeout_seconds:.0f} s)"
     return CommandResult(code, text)
+
+
+def start_detached(args: list[str], stderr_log: Path) -> int:
+    """Start ``args`` in a session of its own (no input, stdout discarded, stderr appended to
+    ``stderr_log``) and return its pid without waiting: it outlives this process."""
+    stderr_log.parent.mkdir(parents=True, exist_ok=True)
+    with stderr_log.open("ab") as err:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err,
+                                   start_new_session=True, close_fds=True)
+    return process.pid
 
 
 @dataclass(frozen=True)

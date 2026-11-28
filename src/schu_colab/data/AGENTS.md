@@ -25,6 +25,10 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
 - **An L4 is not always free.** `new` retries an HTTP 503 four times, which can take 17 minutes,
   then fails; retry later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
+- **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
+  GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
+  most `--hours`, default 8). **It keeps the session billing** (an L4 for 8 h is about 15.5 units):
+  end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - Every error prints `next:` with the command to run next.
 
@@ -65,10 +69,18 @@ schu-colab pull gpu1 /content/proj/out ./out
 
 A job survives a dropped connection; `job status`, `job list`, `job kill` work on it.
 
-(d) Stop and check the cost:
+(d) Keep an L4 between experiments, then end the keepalive:
 
 ```bash
-schu-colab stop gpu1                                # also ends its SSH master and forwards
+schu-colab keepalive gpu1 --hours 4                  # background; prints the rate and the most units it can cost
+schu-colab keepalive gpu1 --status                   # last line: ok rtt=..., skip-recent, gone, ...
+schu-colab keepalive gpu1 --stop                     # the session keeps running until `stop gpu1`
+```
+
+(e) Stop and check the cost:
+
+```bash
+schu-colab stop gpu1                                # also ends its keepalive, SSH master and forwards
 schu-colab cost gpu1                                # hours, units, account balance
 schu-colab list                                     # "no sessions" when nothing is left
 ```
@@ -76,7 +88,7 @@ schu-colab list                                     # "no sessions" when nothing
 ## Python API
 
 ```python
-from schu_colab import Session, cost, load_recipe, new_session, preset, stop_session
+from schu_colab import Session, cost, load_recipe, new_session, preset, start_keepalive, stop_keepalive, stop_session
 
 new_session("gpu1", "L4")
 with Session("gpu1") as s:
@@ -85,7 +97,8 @@ with Session("gpu1") as s:
     s.job_start("python3 run.py", cwd="/content/proj", id="work")
     print(s.job_wait("work").exit_code, s.run("nvidia-smi -L").stdout)
     s.pull("/content/proj/out", "out")
-stop_session("gpu1")
+start_keepalive("gpu1", hours=2)        # between experiments; stop_keepalive("gpu1") ends it
+stop_session("gpu1")                    # also ends the keepalive
 print(cost("gpu1").total_units)
 ```
 

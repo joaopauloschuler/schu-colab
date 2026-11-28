@@ -526,3 +526,66 @@ name ever used (small, harmless).
 
 **Test.** `timeout 300 .venv/bin/python -m pytest -q` (197 passed in 20.7 s; 4 in `tests/test_guide.py`,
 1 new in `tests/test_doctor.py`).
+
+## Step 10 — keepalive
+
+**Built.** `schu-colab keepalive NAME [--every 7m] [--hours 8]` starts a detached local process
+(`python -m schu_colab keepalive NAME --foreground ...`) that keeps the session's kernel active;
+`--status`, `--stop` and `--foreground` (the loop in this terminal). Each round, on a fixed grid from
+the start: `colab sessions` (NAME not listed: `gone`, the loop ends); skip when the colab CLI's
+history file `~/.config/colab-cli/history/NAME.jsonl` changed within `--every` and after the
+keepalive's own last exec + 2 s (`skip-recent`); else one `colab exec -s NAME --timeout 30 -f
+<hash>.py` (cut at 60 s here) printing `schu-colab-keepalive A+1` for a random A (`ok rtt=Ns`,
+`wrong-answer`, `no-answer: ...`). It ends after `--hours`, when NAME is gone, on SIGTERM (`--stop`,
+`stop NAME`) or Ctrl-C, with a `stop ...` log line. `stop NAME` ends the keepalive before anything else
+(also when Colab no longer lists NAME). `list` shows `keepalive on`.
+
+**Why.** Ported from schu-video-generator Step 416 (`tools/colab/keepalive.py`): Colab ended two L4
+sessions used only over SSH there; Google's `colab` README says sessions stay alive while the kernel is
+active, and SSH does not touch the kernel. `colab exec -s NAME` does not create a missing session
+(`colab_cli/common.py` `get_session` exits), but the round still checks `colab sessions` first.
+
+**Files.** `src/schu_colab/keepalive.py` (new), `process.py` (`start_detached`), `sessions.py`
+(`_colab` is now public `colab_program`; `stop_session` stops the keepalive and returns
+`keepalive_stopped`; `with_hours` adds `keepalive`; `format_session` prints it), `cli.py`,
+`__init__.py`, `tests/test_keepalive.py` (new, 14 tests), `tests/test_process.py` (1 new),
+`tests/test_cli.py`, `tests/conftest.py` (`KEEPALIVE_DIR`, `HISTORY_DIR` into `tmp_path`), README,
+AGENTS.md (both copies; recipe (d), old (d) is now (e)), CLAUDE.md.
+
+**Public interfaces.** `start_keepalive(name, every=420, hours=8) -> dict`, `stop_keepalive(name) -> bool`,
+`keepalive_status(name) -> KeepaliveStatus`, `KeepaliveStatus`; `sessions.colab_program()`;
+`process.start_detached(args, stderr_log) -> pid`. `stop --json` has `keepalive_stopped`; `list --json`
+sessions have `keepalive`.
+
+**Decisions and deviations from schu-video-generator.**
+- A `schu-colab` command that runs in the background, not a script run by hand in a terminal, so an
+  agent can start it and `stop NAME` can end it.
+- No lock and no "last call" stamp: schu-colab has no per-session colab lock, and its own SSH calls
+  do not touch the kernel, so only the colab CLI history file (other `colab exec`/`repl`) counts as recent.
+- The ping is `print(MARK, A + 1)` in a file written next to the state, not a VM script with `--env`.
+- `--every` at least 30 s; `--hours` above 0 (no unlimited run). A second `start` with the same
+  settings returns the running keepalive; with other settings it is an error.
+- `stop` signals only a pid whose `/proc/PID/cmdline` holds `keepalive`, NAME and `--foreground`.
+
+**Known gaps.** No real Colab run in this step (a T4 session of another agent was in use). Whether one
+`colab exec` every 7 min really stops Colab from ending an idle L4 is not proven anywhere:
+schu-video-generator ran only short rounds (`ok rtt=25.1s`, `ok rtt=13.0s`, and `no-answer` when an
+exec hung) and never its 8-hour idle test. The 7 min default is schu-video-generator's choice, not a
+measured Colab idle limit. The state and log files in `~/.cache/schu-colab/keepalive/` stay after the
+keepalive ends (`--status` reads the last line from them).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (212 passed in 5.1 s). By hand, outside pytest,
+with a fake `colab` script first on PATH and HOME in a scratch folder: `keepalive fake1 --every 30s
+--hours 1` started pid N and returned; `list` showed `keepalive on`; the log had `start`, `ok rtt=0.0s`;
+`stop fake1 --json` gave `"keepalive_stopped": true` and the log ended `stop (SIGTERM)`; no process left.
+
+**Review fixes (same step).** `keepalive_running` is False for a name schu-colab cannot use (`colab
+sessions` lists `[?]` for an assignment missing from the colab CLI's local store; `list`/`status`
+crashed on it). `_read_state` validates every field (pid a positive int, settings finite) and gives
+None otherwise; parent and child write through per-pid temp files. `stop_keepalive` ignores a process
+that ended between check and kill; `stop_session` warns and goes on to `colab stop` when the kill
+raises any other `OSError`. `process_is_keepalive` needs NAME right after `keepalive`. `--every`/
+`--hours` must be finite. The child gets the settings as `repr` (exact). A round that overruns skips
+the missed slots instead of running them back to back. SIGKILL goes to the process group when the
+keepalive leads one. `tests/conftest.py` refuses any `python -m schu_colab keepalive ...` child. 23
+new tests; `pytest -q` 235 passed in 8.3 s.

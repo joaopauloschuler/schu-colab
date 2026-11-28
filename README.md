@@ -31,7 +31,7 @@ schu-colab --json doctor   # the same report as one JSON document
 schu-colab new NAME --gpu L4|G4|T4|A100|H100|CPU [--high-mem] [--reuse]
 schu-colab list            # name, hardware, shape, units/h (~ approximate), hours and units so far; ⚠ marks GPU sessions
 schu-colab status NAME
-schu-colab stop NAME       # stops exactly NAME, then checks `colab sessions` no longer lists it
+schu-colab stop NAME       # ends NAME's keepalive and SSH master, stops exactly NAME, checks `colab sessions` no longer lists it
 ```
 
 `new` is the only command that creates a session. It refuses a NAME that already exists unless
@@ -39,6 +39,44 @@ schu-colab stop NAME       # stops exactly NAME, then checks `colab sessions` no
 capacity (HTTP 503). `--high-mem` is ignored for L4, which has one shape. The same functions are in
 Python: `schu_colab.new_session`, `list_sessions`, `session_status`, `stop_session` (sessions
 come back as `SessionInfo`).
+
+## Keepalive
+
+```bash
+schu-colab keepalive NAME [--every 7m] [--hours 8]   # start a background process here
+schu-colab keepalive NAME --status                   # running, pid, settings, end time, last log line
+schu-colab keepalive NAME --stop                     # end it; the session keeps running (and billing)
+schu-colab keepalive NAME --foreground [--every 7m] [--hours 8]   # the same loop in this terminal
+```
+
+Colab keeps a session while its kernel is active. Work over SSH (everything schu-colab does)
+does not touch the kernel, and Colab has ended L4 sessions used only over SSH (seen in
+schu-video-generator). The keepalive is a local process that, every `--every` (at least 30 s;
+`--hours` must be a finite number above 0),
+runs `colab sessions` and then one `colab exec` that prints `A + 1` for a random `A` and checks the
+answer. It skips the exec when the colab CLI's history file for NAME
+(`~/.config/colab-cli/history/NAME.jsonl`) changed within `--every`, that is, when another
+`colab exec` or `colab repl` finished in that time (the CLI writes the line when an execution ends,
+so one still running does not count). A round that runs past its slot skips the slots it missed.
+
+**It keeps a billed session billing**: an L4 kept alive for the default 8 hours is about 15.5
+units. Start it only for a session you are going to use again soon, and stop it when you are done.
+`start` prints the session's rate and the most units the run can cost.
+
+The keepalive ends after `--hours`, when `colab sessions` no longer lists NAME (`gone`), on
+`--stop`, on `schu-colab stop NAME`, or on SIGTERM; it never creates or stops a session. One line per
+round goes to `~/.cache/schu-colab/keepalive/<hash>.log`: `ok rtt=Ns`, `skip-recent (Ns ago)`,
+`wrong-answer`, `no-answer: ...`, `sessions-failed: ...`, `gone`, then a `stop ...` line. Its pid and
+settings are in `<hash>.json` next to it. `list` shows `keepalive on` for a session with a running
+keepalive (`"keepalive": true` under `--json`). `--stop` sends SIGTERM only when the pid's command line
+is `... keepalive NAME --foreground ...`, and after 5 s SIGKILLs its process group (an in-flight
+`colab exec` included). A missing or malformed state file means no keepalive; `stop NAME` always
+goes on to `colab stop`. Starting a second keepalive for NAME returns the running one, or is an
+error when `--every`/`--hours` differ.
+
+In Python: `schu_colab.start_keepalive(name, every=420, hours=8)`, `stop_keepalive(name) -> bool`,
+`keepalive_status(name) -> KeepaliveStatus` (`running`, `pid`, `every_seconds`, `hours`, `started`,
+`ends`, `log`, `last`).
 
 ## Cost
 
@@ -76,7 +114,8 @@ several words are quoted one by one. `--json` prints `{exit, stdout, stderr, sec
 run in parallel.
 
 The connection is `ssh -F /dev/null` through `colab ssh --proxy-mode`, with one held master per
-session (it ends after 20 minutes idle, or when `stop` names the session). It is opened only after
+session (it ends after 20 minutes idle, or when `stop` names the session; the keepalive does not keep
+it up, as it uses `colab exec`, not SSH). It is opened only after
 `colab sessions` lists NAME, because `colab ssh` creates a missing session. The key is
 `~/.ssh/colab_ed25519` (created with `ssh-keygen` when missing); the socket and a per-session
 known_hosts file are in `~/.cache/schu-colab/ssh/`. `~/.ssh/config` and `~/.ssh/known_hosts` are

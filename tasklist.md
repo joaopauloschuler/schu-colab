@@ -24,3 +24,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [~] **Step 9 — agent guide and end-to-end run.** A one-page `AGENTS.md`, a `guide` command,
   and an end-to-end run on an L4. Partial: Colab had no L4 (4 x HTTP 503 over 17 min), so the run
   was on CPU High-RAM; the GPU parts (gpu-webgl doing work, a GPU ComfyUI, the L4 rate) are not checked.
+- [x] **Step 10 — keepalive.** `schu-colab keepalive NAME [--every 7m] [--hours 8]`, `--status`,
+  `--stop`, `--foreground`: a local background process with one tiny `colab exec` per idle round so
+  Colab does not end a session used only over SSH; `stop NAME` ends it; `list` shows it. Not run on
+  a real session yet.
