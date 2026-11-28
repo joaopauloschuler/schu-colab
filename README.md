@@ -245,13 +245,18 @@ while `apt`, `pip` and `git` run; then the `run` lines run in order (none after 
 goes to `/content/hf/<repo>/<file>` and `dest` (a folder) gets a symlink to it; the item fails
 unless `https://huggingface.co/api/models/<repo>` says `"gated": false`, and downloads run with
 every token variable removed (`hf download`, xet transfer). A `url` item is downloaded with `curl`
-(fails on an HTTP error, follows redirects, retries, resumes) to a hidden file in `dest`, checked with
+(fails on an HTTP error, follows redirects, retries, gives up after 120 s under 1 KiB/s) to a hidden
+file in `dest`; a partial file from an earlier run is resumed, and downloaded again from the start
+when the resume fails or gives the wrong file (`--force` starts from the start). It is checked with
 `sha256sum` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked into
-`dest` (`tar -xf`; `python3 -m zipfile -e`, which keeps no file modes; `gunzip` to
-`dest/<name without .gz>`) and deleted, or with `extract: none` moved to `dest/<name>`. `extract`
-defaults to `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst` (needs `zstd` on
-the VM), `zip` for `.zip`, `gz` for another `.gz`, else `none`. `url` must start with `https://`,
-`dest` must be an absolute folder.
+`dest` (`tar -xf`; `unzip -q -o`, or `python3 -m zipfile -e` without `unzip`, which keeps no file
+modes; `gunzip` to `dest/<name without .gz>`) and deleted, or with `extract: none` moved to
+`dest/<name>`. `extract` defaults to `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
+`.tar.zst`, `zip` for `.zip`, `gz` for another `.gz`, else `none`. A zstd tar needs `zstd`, which Colab
+does not have: without it the item fails, and since `apt` runs beside the downloads, `apt: [zstd]` in
+the same setup may come too late, so run the setup again (the checked download is kept). `url` must
+start with `https://`, `dest` must be an absolute folder. A `tar` or `zip` item counts as done while
+its marker exists and `dest` is not empty.
 
 Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT`; `setup` prints those lines
 as they come (`job logs --from`) and ends with a table of each item's start offset and seconds. A

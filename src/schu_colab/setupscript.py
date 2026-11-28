@@ -9,17 +9,21 @@ Every item logs ``### HH:MM:SS +Ns VERB WHAT`` lines (:func:`parse_timings` read
 ``start``, ``done WHAT in Ns``, ``FAILED WHAT in Ns (exit N)``, ``skip WHAT (done before)`` and
 ``blocked WHAT (an earlier item failed)``; the last line is ``SETUP DONE in Ns`` or ``SETUP FAILED
 in Ns (N failed)`` (exit 1). A finished item writes its marker ``MARKERS/<item_key>``; with a marker
-(and, for ``git``, ``hf`` and ``url``, the clone, file or ``dest`` still there) it is skipped unless ``force``.
+(and, for ``git``, ``hf`` and ``url``, its check path still there, a folder not empty) it is skipped
+unless ``force``.
 
 An ``hf`` item first asks ``https://huggingface.co/api/models/<repo>`` and fails unless ``gated``
 is ``false``; downloads run with every token variable removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``).
 
-A ``url`` item downloads with ``curl`` (fail on an HTTP error, follow redirects, retry, resume) to
-``DEST/.schu-colab-<item_key>.download``, checks it with ``sha256sum`` (a mismatch prints both
-hashes, deletes the file and fails the item), then unpacks it into ``DEST`` (``tar -xf``,
-``python3 -m zipfile -e``, ``gunzip`` to ``DEST/<name without .gz>``) and deletes it, or with
-``extract: none`` renames it to ``DEST/<name>``. A verified download whose unpack failed is kept
-and used by the next run without downloading again.
+A ``url`` item downloads with ``curl`` (:data:`CURL`: fail on an HTTP error, follow redirects,
+retry, give up on a stalled transfer) to ``DEST/.schu-colab-<item_key>.download``. A partial file
+from an earlier run is resumed (``-C -``); when that fails or gives the wrong file, it is deleted
+and downloaded again from the start (``force`` deletes it first). The file is checked with
+``sha256sum`` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked
+into ``DEST`` (``tar -xf``; ``unzip -q -o``, or ``python3 -m zipfile -e`` without ``unzip``;
+``gunzip`` to ``DEST/<name without .gz>``) and deleted, or with ``extract: none`` renamed to
+``DEST/<name>``. A zstd tar fails the item when the VM has no ``zstd``. A verified download whose
+unpack failed is kept and used by the next run without downloading again.
 """
 
 from __future__ import annotations
@@ -36,6 +40,10 @@ from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, UrlItem, descr
 MARKERS = "/content/.schu-colab/setup"
 HF_DIR = "/content/hf"
 HF_API = "https://huggingface.co/api/models"
+#: The curl call of a ``url`` item: no stall longer than 120 s under 1 KiB/s, 5 retries of transient errors.
+CURL = "curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 120 --retry 5 --retry-delay 5"
+#: The first four bytes of a zstd frame, as ``od -An -tx1`` prints them without spaces.
+ZSTD_MAGIC = "28b52ffd"
 #: The pip spec installed when ``hf`` or the xet transfer is missing.
 HF_TOOL = "huggingface_hub[hf_xet]"
 #: requirements.txt lines left out so Colab's torch is kept.
@@ -64,7 +72,7 @@ FAILS=$(mktemp)
 mkdir -p "$M" "$H" || exit 4
 stamp() {{ echo "### $(date -u +%H:%M:%S) +$(( $(date +%s) - T0 ))s $*"; }}
 took() {{ echo "$(( $(date +%s) - $1 ))s"; }}
-have() {{ [ "$FORCE" = 0 ] && [ -e "$M/$1" ] && {{ [ -z "$2" ] || [ -e "$2" ]; }}; }}
+have() {{ [ "$FORCE" = 0 ] && [ -e "$M/$1" ] && {{ [ -z "$2" ] || {{ [ -e "$2" ] && {{ [ ! -d "$2" ] || [ -n "$(ls -A "$2")" ]; }}; }}; }}; }}
 item() {{  # KEY WHAT CHECK FUNCTION
   if have "$1" "$3"; then stamp "skip $2 (done before)"; return 0; fi
   local s rc; s=$(date +%s)
@@ -131,11 +139,13 @@ def merged_items(recipes: Sequence[Recipe], only: Sequence[str] = ()) -> list[It
 def _git_body(item: GitItem) -> list[str]:
     dest = shlex.quote(item.dest)
     url = shlex.quote(item.url)
-    lines = [f"local d={dest} t",
+    lines = [f"local d={dest} t rc",
              # cloned beside and moved in: the background downloads may put files into the folder at any time
              'if [ ! -d "$d/.git" ]; then',
-             f'  mkdir -p "$d" && t=$(mktemp -d "$(dirname "$d")/.clone.XXXXXX") && git clone -q --no-checkout {url} "$t/c" '
-             '&& mv "$t/c/.git" "$d/.git" && rm -rf "$t" && git -C "$d" reset -q --hard || return',
+             '  mkdir -p "$d" && t=$(mktemp -d "$(dirname "$d")/.clone.XXXXXX") || return',
+             f'  {{ git clone -q --no-checkout {url} "$t/c" && mv "$t/c/.git" "$d/.git"; }} '
+             '|| { rc=$?; rm -rf "$t"; rmdir "$d" 2>/dev/null; return $rc; }',
+             '  rm -rf "$t"; git -C "$d" reset -q --hard || return',
              "fi"]
     if item.ref:
         ref = shlex.quote(item.ref)
@@ -174,7 +184,8 @@ def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
 
 
 def url_check(item: UrlItem) -> str:
-    """The path that proves ``item`` is still there: ``dest`` for an unpacked archive, else the file in it."""
+    """The path a skip of ``item`` needs: ``dest`` for ``tar`` and ``zip`` (the script's ``have`` also
+    needs that folder not empty), else the file in ``dest`` (``<name>``, or ``<name without .gz>``)."""
     name = url_name(item.url)
     if item.extract == "none":
         return f"{item.dest.rstrip('/')}/{name}"
@@ -187,23 +198,36 @@ def _url_body(item: UrlItem, key: str) -> list[str]:
     dest = item.dest.rstrip("/") or "/"
     name = url_name(item.url)
     part = shlex.quote(f"{dest}/.schu-colab-{key}.download")
-    unpack = {"tar": 'tar -xf "$f" -C "$d" && rm -f "$f"',
-              "zip": 'python3 -m zipfile -e "$f" "$d" && rm -f "$f"',
-              "gz": f'{{ gunzip -c "$f" > {shlex.quote(url_check(item))} && rm -f "$f"; }} '
-                    f'|| {{ rm -f {shlex.quote(url_check(item))}; return 1; }}',
-              "none": f'mv -f "$f" {shlex.quote(url_check(item))}'}[item.extract]
+    zstd = shlex.quote(f"{name} is zstd-compressed and this VM has no zstd: add apt: [zstd] to a recipe and run "
+                       "setup again (apt runs beside the downloads, so the run that installs zstd can still fail "
+                       "here; the checked download is kept for the next run)")
+    unpack = {"tar": [f'if [ "$(head -c 4 "$f" | od -An -tx1 | tr -d " \\n")" = {ZSTD_MAGIC} ] '
+                      f'&& ! command -v zstd >/dev/null; then echo {zstd}; return 1; fi',
+                      'tar -xf "$f" -C "$d" && rm -f "$f"'],
+              "zip": ['if command -v unzip >/dev/null; then unzip -q -o "$f" -d "$d"; '
+                      'else python3 -m zipfile -e "$f" "$d"; fi && rm -f "$f"'],
+              "gz": [f'{{ gunzip -c "$f" > {shlex.quote(url_check(item))} && rm -f "$f"; }} '
+                     f'|| {{ rm -f {shlex.quote(url_check(item))}; return 1; }}'],
+              "none": [f'mv -f "$f" {shlex.quote(url_check(item))}']}[item.extract]
+    url = shlex.quote(item.url)
     return [
         f"local d={shlex.quote(dest)} f={part} want={shlex.quote(item.sha256)} got=",
         'mkdir -p "$d" || return',
+        '[ "$FORCE" = 0 ] || rm -f "$f"',
         # a verified download left by a failed unpack is used again; a partial one is resumed
         '[ -f "$f" ] && got=$(sha256sum "$f" | cut -d " " -f 1)',
+        'if [ "$got" != "$want" ] && [ -f "$f" ]; then',
+        f'  fetch -C - -o "$f" {url} && got=$(sha256sum "$f" | cut -d " " -f 1)',
+        '  [ "$got" = "$want" ] || { echo "the partial download did not resume to the right file; '
+        'downloading from the start"; rm -f "$f"; }',
+        "fi",
         'if [ "$got" != "$want" ]; then',
-        f'  curl -fsSL --retry 5 --retry-delay 5 -C - -o "$f" {shlex.quote(item.url)} || return',
+        f'  fetch -o "$f" {url} || return',
         '  got=$(sha256sum "$f" | cut -d " " -f 1) || return',
         "fi",
         f'if [ "$got" != "$want" ]; then echo {shlex.quote(f"sha256 mismatch for {name}:")} "expected $want, got $got '
         '(download removed)"; rm -f "$f"; return 1; fi',
-        unpack,
+        *unpack,
     ]
 
 
@@ -241,6 +265,8 @@ def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: boo
             assert isinstance(item.entry, HfItem)
             lines.append(_function(f"hf_{index}", _hf_body(item.entry, hf_dir, hf_api)))
             downloads.append(_item_line(item, f"hf_{index}", hf_check(item.entry, hf_dir)))
+    if by_section["url"]:
+        lines.append(f'fetch() {{ {CURL} "$@"; }}')
     for index, item in enumerate(by_section["url"]):
         assert isinstance(item.entry, UrlItem)
         lines.append(_function(f"url_{index}", _url_body(item.entry, item.key)))

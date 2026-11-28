@@ -621,16 +621,14 @@ accepted, stored lower case); `extract` is `tar|zip|gz|none`, by default `tar` f
   is deleted (`tar`, `zip`, `gz`) or renamed to `DEST/<name>` (`none`). On a checksum mismatch it is
   deleted, the item prints `sha256 mismatch for NAME: expected X, got Y (download removed)` and fails
   (no marker; the other downloads go on; `run` lines blocked; `SETUP FAILED`, exit 1). When `curl`
-  fails, the partial file stays and the next run resumes it (`-C -`). When the unpack fails, the
+  fails, the partial file stays and the next run resumes it (`-C -`; review fix C covers a failed resume). When the unpack fails, the
   verified file stays and the next run hashes it and unpacks it without downloading again.
-- **zip uses `python3 -m zipfile -e`, not `unzip`.** python3 is on every Colab VM and the script needs
-  it already (the `hf` gate); whether `unzip` is on the Colab image was not checked in this step (no
-  real Colab call). zipfile also keeps members inside `dest`. Cost: Unix file modes in a zip are not
-  restored (an executable from a zip loses its `x` bit); a tool shipped as a tar keeps them.
-- `tar -xf` detects the compression itself; `.tar.zst` needs the `zstd` program on the VM (add
-  `apt: [zstd]`), which was not checked on Colab. `gz` writes `DEST/<name without .gz>` with
+- zip: first `python3 -m zipfile -e` only; the live check showed it drops the exec bit, so review
+  fix A uses `unzip -q -o` when present (see below).
+- `tar -xf` detects the compression itself; a zstd tar needs the `zstd` program, which Colab lacks
+  (review fix B). `gz` writes `DEST/<name without .gz>` with
   `gunzip -c` and removes a half-written output on failure.
-- Skip check: the marker and `dest` for `tar`/`zip`; the marker and `DEST/<name>` (or
+- Skip check: the marker and a non-empty `dest` for `tar`/`zip`; the marker and `DEST/<name>` (or
   `DEST/<name without .gz>`) for `none`/`gz`, so a deleted file is fetched again. `--force` runs the
   item again (download, check, unpack over what is there).
 - `curl --retry 5` retries only what curl calls transient (timeouts, HTTP 408/429/5xx), not a 404.
@@ -644,17 +642,57 @@ accepted, stored lower case); `extract` is `tar|zip|gz|none`, by default `tar` f
   `ftp://` argument. `tests/conftest.py` is unchanged: the new code keeps no local state paths, and
   `curl` is started only by the test's `bash`.
 
-**Known gaps.** No real Colab run: `curl`, `sha256sum`, `tar` and python3 zipfile on the Colab image,
-a real https download, redirects and resume over HTTP were not tried (resume was tried with
-`file://` only). The `url` items download one after another after the `hf` items, not in parallel.
+**Known gaps.** Live, only the first version ran (below). Not tried on Colab: resume over HTTP, the
+fallback download from the start, the zstd message, unzip keeping modes, the stall timeout. The `url` items download one after another after the `hf` items, not in parallel.
 `recipes/example.yaml` has only a commented `url` example (no file with a verified hash to fetch).
-A live check on a CPU session `sc-test` was asked for later in the step. It was not run: the
-permission system refused `schu-colab new sc-test --gpu CPU`, so no session was created. The prepared
-recipe used `https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz` (1950645 bytes,
-sha256 `478c9ca129fd2e3443fe27314b455e211e0d8c60bc8ff7df703873deeee580c2`),
-`https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip` (123084 bytes, sha256
-`6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255`), both downloaded and hashed here on
-2026-11-28, and `ninja-mac.zip` of the same release given the linux zip's hash as the wrong checksum.
+**Test.** `timeout 300 .venv/bin/python -m pytest -q` (first commit: 265 passed in 41.2 s; after the
+review fixes see the end of this section).
 
-**Test.** `timeout 300 .venv/bin/python -m pytest -q`: 265 passed in 41.2 s (load average 5 from
-other jobs on this machine; `tests/test_setup_url.py` alone: 30 passed in 0.8 s).
+**Live check (main session, `sc-test`, CPU Standard, 0.08 units/h), on the first commit c79b454.**
+A recipe with `https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz` (1950645
+bytes, sha256 `478c9ca1...580c2`) and `https://github.com/ninja-build/ninja/releases/download/v1.12.1/
+ninja-linux.zip` (123084 bytes, sha256 `6f988056...30255`), both hashed locally first:
+
+| run | result | VM s | here s |
+|---|---|---|---|
+| 1 | both done | 1 | 6.7 |
+| 2 | 3 skipped | 0 | 1.7 |
+| `ninja-mac.zip` with the linux hash | `sha256 mismatch ... expected 6f98..., got 89a287444b5b3e98f88a945afa50ce937b8ffd1dcc59c555ad9b1baf855298c9 (download removed)`, exit 1, `/content/live11/bad` empty, no marker | | |
+
+On the VM `/usr/bin/unzip`, `/usr/bin/curl` and `/usr/bin/sha256sum` exist; `zstd` does not. `ninja`
+came out `-rw-r--r--` (python3 zipfile dropped the exec bit), which led to fix A below. The fixes below
+were not run live; the main session reruns the check after this round.
+
+**Review fixes (same step).**
+- A. zip: `unzip -q -o` when `unzip` is on the VM (keeps the modes stored in the zip; Colab has it),
+  else `python3 -m zipfile -e`. Tested: exec bit kept with unzip (asserted only when this machine has
+  `unzip`); the fallback under a PATH without `unzip`.
+- B. A tar whose first 4 bytes are the zstd magic fails before `tar` when `command -v zstd` fails, with
+  a message naming the cure: `apt: [zstd]` and run setup again. I did not make `url` items wait for
+  `apt`: they start before it, so the run that installs zstd can still fail here; the message says so,
+  and the checked download is kept, so the second run only unpacks. Documented in the `recipes`
+  docstring and the README.
+- C. A partial file that `curl -C -` cannot resume (exit 33, no byte ranges) or that resumes to the
+  wrong hash is deleted and downloaded once more from the start, with the log line `the partial
+  download did not resume to the right file; downloading from the start`. With `--force` the partial
+  file is deleted first. Tests: a wrong prefix over `file://`, a curl stand-in that exits 33 on `-C`,
+  and `--force` (no `-C` call).
+- D. A failed `git` clone removes its `$(dirname dest)/.clone.XXXXXX` and `rmdir`s `dest` (only an
+  empty one), keeping git's exit code. Test: a missing local repo under `custom_nodes/` leaves it empty.
+- E. `have` in the script: a check path that is a folder must also be non-empty. That covers the `url`
+  `tar`/`zip` check (`dest`); `git` (`dest/.git`) and `hf` (a file) are not changed by it. `url_check`'s
+  docstring says exactly that.
+- F. A URL whose text or percent-decoded file name holds a control character (below 32, or 127; NUL
+  included) is a parse error. Tests: `%0A`, `%00`, a raw `\x01`.
+- G. curl runs as `setupscript.CURL`: `--connect-timeout 30 --speed-limit 1024 --speed-time 120` (a
+  transfer under 1 KiB/s for 2 min is a timeout, which `--retry 5` retries). The values are the ones the
+  reviewer proposed; 120 s leaves room for a slow mirror's first bytes.
+- H. The test wrapper runs the real curl as `curl -q ...` (no `~/.curlrc`; the shipped script is
+  unchanged), matches schemes case-insensitively and refuses every `scheme://` argument except
+  `file://`. It does not catch a bare host name without a scheme; the script never passes one.
+- I. New tests: a `none` and a `gz` item run again after their file is deleted; a `tar` item runs again
+  when `dest` is emptied; the checked download is reused after a failed unpack (the zstd case: the
+  second run makes no curl call).
+- `tests/test_setup_url.py` now has 37 tests. The script tests take 0.5-3.3 s each on this loaded machine
+  (load average about 5); the first one runs the script three times.
+- Test after the fixes: `timeout 300 .venv/bin/python -m pytest -q`: 272 passed in 28.9 s (load average 3.8).

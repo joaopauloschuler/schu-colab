@@ -19,6 +19,7 @@ it. A relative path is under ``/content``. A ``url`` item needs an ``https://`` 
 file name, an absolute ``dest`` folder and the file's ``sha256``; ``extract`` (``tar``, ``zip``, ``gz``
 or ``none``) defaults from the file name: ``.tar``, ``.tar.gz``, ``.tgz``, ``.tar.bz2``, ``.tar.xz``
 and ``.tar.zst`` are ``tar``, ``.zip`` is ``zip``, any other ``.gz`` is ``gz``, the rest ``none``.
+A zstd tar needs ``zstd`` on the VM (Colab has none; ``apt: [zstd]`` and a second ``setup`` run).
 A JSON file is valid YAML, so ``.json`` recipes load too.
 Each entry is one *item*: :func:`item_key` hashes it, and the VM keeps a marker per finished item,
 so a re-run skips what is done (see :mod:`schu_colab.setupscript`).
@@ -182,6 +183,8 @@ def _url(value: Any, source: str, where: str) -> UrlItem:
     name = url_name(url)
     if name in ("", ".", "..") or "/" in name or "\\" in name:
         raise _fail(source, f"{where}.url {url!r} must end in a file name")
+    if any(ord(char) < 32 or ord(char) == 127 for char in url + name):
+        raise _fail(source, f"{where}.url {url!r} must not hold control characters (also not %-encoded ones)")
     dest = _text(data["dest"], source, f"{where}.dest")
     if not dest.startswith("/") or ".." in dest.split("/"):
         raise _fail(source, f"{where}.dest {dest!r} must be an absolute folder path like /content/data")
