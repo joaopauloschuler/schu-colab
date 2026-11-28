@@ -114,7 +114,8 @@ def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (),
 
 def gather(paths: Sequence[str | Path], preset_names: Sequence[str], nodes: Sequence[str] = ()) -> list[Recipe]:
     """The presets (in the order given) and then the recipe files; ``nodes`` go to the presets that take
-    ``--nodes`` (``comfyui``). An unknown preset name is an error before anything else is read."""
+    ``--nodes`` (:func:`schu_colab.presets.taking`). An unknown preset name is an error before anything else
+    is read."""
     for name in preset_names:
         presets.registered(name)
     takers = presets.taking(presets.NODES)
@@ -170,7 +171,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest, type}; "
                     "type model or dataset, default model; no file: the whole repo; dest is a folder that gets a "
                     "link named like the file or repo; ungated only, no token), url ({url, dest, sha256, extract}; https only, sha256 required, extract "
-                    "tar, zip, gz or none, default from the file name) and run, and an optional description; see "
+                    "tar, zip, gz or none, default from the file name) and run, an optional description and apt_recommends "
+                    "(true: install the recipe's apt packages with --install-recommends; default false, "
+                    "--no-install-recommends); see "
                     "recipes/example.yaml. `schu-colab presets` lists the presets, what each installs and its options.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")

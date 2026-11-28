@@ -961,3 +961,45 @@ error and its next command, gather with comfyui+nodes, gpu-webgl and a recipe fi
 one apt batch of 7), `test_marker_keys_of_the_other_presets_are_the_ones_of_06bf312`; in
 `tests/test_presets.py` the lazarus listing entry in JSON and text, the three-name "no preset" error,
 and `--nodes` refused with lazarus.
+
+**Review fixes (after the Step 14 review).**
+- R1 `lazarus` now installs recommended packages, as the literal `apt-get -y install fpc fpc-source
+  lazarus git-lfs subversion zip unzip` does. New recipe key `apt_recommends: true` (`Recipe.apt_recommends`,
+  default false; anything but a bool is an error). Its packages go to a second batch `apt_install_recommends`
+  (`apt-get install -y -qq --install-recommends`, explicit so an image that turns recommends off still gets
+  them) after the same single `apt-get update` (`apt_update`, once per script); the others keep
+  `--no-install-recommends`. Keys: `item_key(section, item, recommends=False)`; a plain package keeps its key
+  (pinned tests unchanged); with recommends it hashes `{"package": NAME, "recommends": true}`. A package one
+  recipe asks for with recommends and another without is one item with recommends (`merged_items`), and its
+  success also writes the plain key, so a later plain setup skips it; a plain marker never counts for one with
+  recommends. Labels: `apt NAME (with recommends)` (listing and log), batch line `apt with recommends ...`.
+- Found live: apt adds no recommends to a package already installed, so the first try on `sc-test` (where
+  Step 14 had installed the 7 without them) ran `--install-recommends` in 4 s and installed nothing
+  (`gdb` still missing). `apt-get -s --reinstall --install-recommends` lists only the 7, `--fix-policy` 304
+  packages system-wide. So `apt_install_recommends` records which asked packages were installed before
+  (`dpkg-query`); for those it runs `setupscript.RECOMMENDS` (`python3 -c`): the recommended packages not
+  installed of those packages and of the automatically installed (`apt-mark showauto`) packages they depend
+  on, each as its first alternative with an apt candidate, and installs them with `--install-recommends`.
+  Manually installed image packages (`libc6` and so on) are not walked. On a fresh VM nothing is installed
+  before and this step does nothing.
+- R2 `tests/test_guide.py` checks every `--preset` of a `schu-colab setup` line with `presets.registered`
+  (checked: a misspelled `comfyiu` in AGENTS.md fails it).
+- R3 real-bash tests with fake `apt-get`, `dpkg-query`, `apt-mark`, `apt-cache`: one update and two installs
+  for a mixed setup; a failed batch writes no marker and exits 1, the next run writes them, the third calls no
+  `apt-get`; the recommends of packages installed before.
+- R4 `setupscript._vm_path` is gone; `files.remote_path(path, one_spelling=False)` does both (`one_spelling`
+  drops the trailing slash and a leading `//`); setupscript imports it from `files` (no cycle: `files` imports
+  only `ssh`, `process`, `errors`).
+- R5 `machine_setup.gather`'s docstring names no preset.
+- Live (`sc-test`, 2026-11-28 22:56-23:02 UTC): with the fix, `setup sc-test --preset lazarus --force` (the
+  4 s try had written the new markers) took 70 s on the VM (71.5 s here); the log named 21 missing
+  recommended packages (`debhelper gdb krb5-locales lazarus-doc-3.0 libc-devtools libforms-dev libgail-common
+  libgd-dev libgl-dev libgmp-dev libgraphviz-dev libgtk2.0-bin libmad0-dev libmodplug-dev librsvg2-common
+  libsasl2-modules libsdl-mixer1.2-dev libvlc-dev libxxf86dga-dev libxxf86vm-dev xdg-user-dirs`; a dry run
+  `apt-get -s` of them counted 134 packages with their own recommends). `df -k /` used 1603296 KiB before,
+  2020632 KiB after (+417336 KiB, 408 MiB). After: `which gdb` `/usr/bin/gdb`; `dpkg -s` libgl-dev
+  1.7.0-1build1 and lazarus-doc-3.0 3.0+dfsg1-8build3 `install ok installed`; all 13 packages the review
+  named are installed. Second run: 7 skipped, VM 0 s, 1.4 s here; `lazbuild hello.lpi` still builds.
+  Not measured: a fresh VM with the preset (only `--install-recommends`, no extra step).
+- Tests: `timeout 300 .venv/bin/python -m pytest -q`: 319 passed in 22.9 s (6 new in `tests/test_setup.py`;
+  the lazarus expectations in `tests/test_setup.py` and `tests/test_presets.py` now carry the recommends).

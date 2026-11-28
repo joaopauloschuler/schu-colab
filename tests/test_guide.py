@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from schu_colab import cli
+from schu_colab import cli, presets
 from schu_colab.guide import guide_text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,3 +44,6 @@ def test_every_command_line_in_the_guide_parses() -> None:
         own, _ = cli.split_command(shlex.split(line)[1:])
         args, extra = parser.parse_known_args(own)
         assert not extra or getattr(args, "positional_tail", None), line
+        if args.command == "setup":
+            for name in args.preset or []:
+                presets.registered(name)  # --preset has no argparse choices: a misspelled name raises here

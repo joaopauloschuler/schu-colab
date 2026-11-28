@@ -11,7 +11,9 @@
   writes nothing and succeeds.
 - **lazarus**: Free Pascal (``fpc``, ``fpc-source``) and the Lazarus IDE and ``lazbuild``
   (``lazarus``), plus ``git-lfs``, ``subversion``, ``zip`` and ``unzip``, from Ubuntu's apt packages
-  through the recipe ``apt`` section (one ``apt-get update`` and one non-interactive install).
+  with their recommended packages (``apt_recommends``): one ``apt-get update`` and one non-interactive
+  ``apt-get install -y -qq --install-recommends``, as ``apt-get -y install`` does on Ubuntu (``gdb``,
+  ``lazarus-doc-3.0`` and the ``-dev`` libraries Lazarus recommends come with it).
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
@@ -74,7 +76,8 @@ GPU_WEBGL_DESCRIPTION = (f"The NVIDIA Vulkan ICD and EGL vendor files pointing a
 #: The apt packages of the lazarus preset, in install order.
 LAZARUS_APT = ("fpc", "fpc-source", "lazarus", "git-lfs", "subversion", "zip", "unzip")
 LAZARUS_DESCRIPTION = ("Free Pascal (fpc, fpc-source), Lazarus with lazbuild (lazarus), git-lfs, subversion, zip and "
-                       "unzip, installed from Ubuntu's apt packages.")
+                       "unzip, installed from Ubuntu's apt packages with their recommended packages (gdb, the Lazarus "
+                       "docs and -dev libraries), as apt-get -y install does.")
 
 
 def node_item(spec: str) -> GitItem:
@@ -100,8 +103,9 @@ def gpu_webgl() -> Recipe:
 
 
 def lazarus() -> Recipe:
-    """Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages."""
-    return Recipe("lazarus", apt=LAZARUS_APT, source="preset lazarus", description=LAZARUS_DESCRIPTION)
+    """Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages, with their recommends."""
+    return Recipe("lazarus", apt=LAZARUS_APT, source="preset lazarus", description=LAZARUS_DESCRIPTION,
+                  apt_recommends=True)
 
 
 @dataclass(frozen=True)

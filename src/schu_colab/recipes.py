@@ -4,6 +4,7 @@ The format (every key is optional; any other key is an error)::
 
     description: Tools and one VAE.     # one line on what the recipe is for (never part of an item)
     apt: [ffmpeg]                       # Debian packages (apt-get install --no-install-recommends)
+    apt_recommends: true                # install this recipe's apt packages with their recommended ones
     pip: ["huggingface_hub[hf_xet]"]    # one pip argument per entry (a requirement spec)
     git:                                # clones; ref (a branch, tag or commit) is checked out
       - {url: https://github.com/comfyanonymous/ComfyUI, dest: /content/ComfyUI, ref: master,
@@ -26,6 +27,8 @@ file name, an absolute ``dest`` folder and the file's ``sha256``; ``extract`` (`
 or ``none``) defaults from the file name: ``.tar``, ``.tar.gz``, ``.tgz``, ``.tar.bz2``, ``.tar.xz``
 and ``.tar.zst`` are ``tar``, ``.zip`` is ``zip``, any other ``.gz`` is ``gz``, the rest ``none``.
 A zstd tar needs ``zstd`` on the VM (Colab has none; ``apt: [zstd]`` and a second ``setup`` run).
+``apt_recommends`` (default false) installs the recipe's ``apt`` packages with ``--install-recommends``;
+a package one recipe asks for with recommends and another without is installed once, with them.
 A JSON file is valid YAML, so ``.json`` recipes load too.
 Each entry is one *item*: :func:`item_key` hashes it, and the VM keeps a marker per finished item,
 so a re-run skips what is done (see :mod:`schu_colab.setupscript`).
@@ -48,7 +51,7 @@ from schu_colab.errors import SchuColabError
 #: The sections of a recipe, in the order they appear in the file.
 SECTIONS = ("apt", "pip", "git", "hf", "url", "run")
 #: The top-level keys of a recipe file: an optional ``description`` and the sections.
-RECIPE_KEYS = ("description", *SECTIONS)
+RECIPE_KEYS = ("description", *SECTIONS, "apt_recommends")
 GIT_KEYS = {"url": True, "dest": True, "ref": False, "requirements": False}
 HF_KEYS = {"repo": True, "file": False, "dest": False, "type": False}
 #: The Hugging Face repo types an ``hf`` item can name; the first is the default.
@@ -98,8 +101,9 @@ class UrlItem:
 
 @dataclass(frozen=True)
 class Recipe:
-    """A parsed recipe: its ``name`` (the file's stem or the preset's name), its six sections and a
-    ``description`` (what it is for; not part of any :func:`item_key`)."""
+    """A parsed recipe: its ``name`` (the file's stem or the preset's name), its six sections, a
+    ``description`` (what it is for; not part of any :func:`item_key`) and ``apt_recommends`` (its ``apt``
+    packages are installed with their recommended packages)."""
 
     name: str
     apt: tuple[str, ...] = ()
@@ -110,10 +114,12 @@ class Recipe:
     run: tuple[str, ...] = ()
     source: str = field(default="", compare=False)
     description: str = field(default="", compare=False)
+    apt_recommends: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {"name": self.name, "description": self.description, **{section: [asdict(item) if not isinstance(item, str) else item
-                                                for item in getattr(self, section)] for section in SECTIONS}}
+                                                for item in getattr(self, section)] for section in SECTIONS},
+                "apt_recommends": self.apt_recommends}
 
 
 def _fail(source: str, message: str) -> SchuColabError:
@@ -239,6 +245,9 @@ def parse_recipe(data: Any, name: str, source: str = "recipe") -> Recipe:
     if unknown:
         raise _fail(source, f"unknown key {unknown[0]!r} (known: {', '.join(RECIPE_KEYS)})")
     description = _text(data["description"], source, "description").strip() if "description" in data else ""
+    apt_recommends = data.get("apt_recommends", False)
+    if not isinstance(apt_recommends, bool):
+        raise _fail(source, f"apt_recommends must be true or false, not {apt_recommends!r}")
     return Recipe(
         name,
         apt=_strings(data.get("apt", []), source, "apt"),
@@ -252,6 +261,7 @@ def parse_recipe(data: Any, name: str, source: str = "recipe") -> Recipe:
         run=_strings(data.get("run", []), source, "run"),
         source=source,
         description=description,
+        apt_recommends=apt_recommends,
     )
 
 
@@ -269,21 +279,27 @@ def load_recipe(path: str | Path) -> Recipe:
     return parse_recipe(data, path.stem, str(path))
 
 
-def item_key(section: str, item: str | GitItem | HfItem | UrlItem) -> str:
+def item_key(section: str, item: str | GitItem | HfItem | UrlItem, recommends: bool = False) -> str:
     """The marker name of one item: a short SHA-256 of its section and fields. An ``hf`` item of
     ``type`` ``model`` leaves ``type`` out, so a model file keeps the key it had before ``hf`` items
-    had a type, and its marker on a VM still counts."""
+    had a type, and its marker on a VM still counts. ``recommends`` (an ``apt`` package installed with
+    its recommended packages) gives another key than the plain package, so a package installed without
+    them is installed again."""
     fields: Any = item if isinstance(item, str) else asdict(item)
     if isinstance(item, HfItem) and item.type == "model":
         del fields["type"]
+    if recommends:
+        fields = {"package": fields, "recommends": True}
     text = json.dumps([section, fields], sort_keys=True, ensure_ascii=False)
     return f"{section}-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
 
 
-def describe(section: str, item: str | GitItem | HfItem | UrlItem) -> str:
+def describe(section: str, item: str | GitItem | HfItem | UrlItem, recommends: bool = False) -> str:
     """A short label for one item (``hf unsloth/X/vae/a.safetensors``, ``hf dataset o/d`` for a whole
-    dataset repo), as the log and the summary show it.
+    dataset repo, ``apt fpc (with recommends)``), as the log and the summary show it.
     A ``run`` line whose first line is a ``# comment`` is labelled by that comment."""
+    if recommends:
+        return f"{describe(section, item)} (with recommends)"
     if isinstance(item, GitItem):
         return f"git {item.url.rstrip('/').removesuffix('.git').rsplit('/', 1)[-1]}"
     if isinstance(item, HfItem):

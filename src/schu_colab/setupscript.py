@@ -3,7 +3,14 @@
 Order: the ``hf`` CLI first (``huggingface_hub[hf_xet]`` when ``hf`` or the xet transfer is
 missing), then the ``hf`` and then the ``url`` downloads start in one background subshell while
 ``apt``, ``pip`` and ``git`` run; then the script waits for the downloads and runs the ``run`` lines
-in order (not after an earlier failure). ``apt`` and ``pip`` install every package not done before in one call.
+in order (not after an earlier failure). ``apt`` and ``pip`` install every package not done before in one call;
+``apt`` makes two calls when some packages come from a recipe with ``apt_recommends`` (those are installed
+with ``--install-recommends``, the others with ``--no-install-recommends``), after one ``apt-get update``.
+apt adds no recommends to a package already installed, so for such packages installed before (without
+them) a third call installs the recommends they and their automatically installed dependencies lack
+(:data:`RECOMMENDS`).
+A package installed with recommends also writes the marker of the plain package, so a later setup that
+asks for it without recommends skips it; the plain marker alone does not count for one with recommends.
 
 Every item logs ``### HH:MM:SS +Ns VERB WHAT`` lines (:func:`parse_timings` reads them back):
 ``start``, ``done WHAT in Ns``, ``FAILED WHAT in Ns (exit N)``, ``skip WHAT (done before)`` and
@@ -37,7 +44,6 @@ unpack failed is kept and used by the next run without downloading again.
 
 from __future__ import annotations
 
-import posixpath
 import re
 import shlex
 from collections.abc import Sequence
@@ -45,8 +51,8 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from schu_colab.errors import SchuColabError
+from schu_colab.files import remote_path
 from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, UrlItem, describe, item_key, url_name
-from schu_colab.ssh import DEFAULT_CWD
 
 #: Where the item markers and the Hugging Face downloads live on the VM.
 MARKERS = "/content/.schu-colab/setup"
@@ -95,7 +101,7 @@ item() {{  # KEY WHAT CHECK FUNCTION
   else printf '%s\n' "$2" >> "$FAILS"; stamp "FAILED $2 in $(took $s) (exit $rc)"; fi
   return $rc
 }}
-batch() {{  # SECTION FUNCTION, on the arrays todo (words) and keys (markers)
+batch() {{  # WHAT FUNCTION, on the arrays todo (words) and keys (markers)
   [ ${{#todo[@]}} -gt 0 ] || return 0
   local s rc k what="$1 ${{todo[*]}}"; s=$(date +%s)
   stamp "start $what"
@@ -103,10 +109,12 @@ batch() {{  # SECTION FUNCTION, on the arrays todo (words) and keys (markers)
   if [ $rc = 0 ]; then for k in "${{keys[@]}}"; do printf '%s\n' "$what" > "$M/$k"; done; stamp "done $what in $(took $s)"
   else printf '%s\n' "$what" >> "$FAILS"; stamp "FAILED $what in $(took $s) (exit $rc)"; fi
 }}
-want() {{  # KEY WHAT WORD: queue WORD for batch unless done before
-  if have "$1" ""; then stamp "skip $2 (done before)"; else todo+=("$3"); keys+=("$1"); fi
+want() {{  # KEY WHAT WORD [MORE KEYS]: queue WORD for batch unless done before; success writes KEY and MORE KEYS
+  if have "$1" ""; then stamp "skip $2 (done before)"; else todo+=("$3"); keys+=("$1" "${{@:4}}"); fi
 }}
-apt_install() {{ export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq --no-install-recommends "$@"; }}
+APT_UPDATED=
+apt_update() {{ export DEBIAN_FRONTEND=noninteractive; [ -n "$APT_UPDATED" ] || {{ apt-get update -qq && APT_UPDATED=1; }}; }}
+apt_install() {{ apt_update && apt-get install -y -qq --no-install-recommends "$@"; }}
 pip_install() {{ pip install -q "$@"; }}
 requirements() {{  # DIR: pip install DIR/requirements.txt without the torch lines
   [ -f "$1/requirements.txt" ] || return 0
@@ -116,6 +124,53 @@ requirements() {{  # DIR: pip install DIR/requirements.txt without the torch lin
 }}
 """
 
+#: Run as ``python3 -c RECOMMENDS PACKAGE...`` on the VM: print, one per line, the recommended packages not
+#: installed of the PACKAGEs and of the automatically installed packages they depend on (``apt-mark
+#: showauto``), each recommendation as its first alternative that apt can install.
+RECOMMENDS = r"""import re, subprocess, sys
+def query(*args):
+    return subprocess.run(args, capture_output=True, text=True, check=True).stdout
+def groups(field):
+    return [[re.split(r"[\s(:]", alt.strip(), maxsplit=1)[0] for alt in group.split("|")]
+            for group in field.split(",") if group.strip()]
+info, provided = {}, set()
+form = "${db:Status-Status}\t${Package}\t${Pre-Depends}, ${Depends}\t${Recommends}\t${Provides}\n"
+for line in query("dpkg-query", "-W", "-f", form).splitlines():
+    status, name, depends, recommends, provides = (line.split("\t") + [""] * 5)[:5]
+    if status == "installed":
+        info[name] = (groups(depends), groups(recommends))
+        provided.update(group[0] for group in groups(provides))
+roots, auto = set(sys.argv[1:]), set(query("apt-mark", "showauto").split())
+todo, seen = list(roots), set()
+while todo:
+    name = todo.pop()
+    if name in seen or name not in info or (name not in roots and name not in auto):
+        continue
+    seen.add(name)
+    todo += [next((alt for alt in group if alt in info), "") for group in info[name][0]]
+wanted = [group for name in sorted(seen) for group in info[name][1]
+          if not any(alt in info or alt in provided for alt in group)]
+names = sorted({alt for group in wanted for alt in group})
+policy = query("apt-cache", "policy", *names) if names else ""
+real = set(re.findall(r"^(\S+):\n\s+Installed: [^\n]*\n\s+Candidate: (?!\(none\))", policy, re.M))
+print("\n".join(sorted({next((alt for alt in group if alt in real), "") for group in wanted} - {""})))
+"""
+
+#: The ``apt`` install of packages with their recommends. apt adds no recommends to a package already
+#: installed, so for the asked packages that were installed before, :data:`RECOMMENDS` names the
+#: missing ones and they are installed too.
+APT_RECOMMENDS = r"""apt_install_recommends() {  # PACKAGES
+  apt_update || return
+  local before more
+  before=$(dpkg-query -W -f '${db:Status-Status} ${Package}\n' "$@" 2>/dev/null | sed -n 's/^installed //p')
+  apt-get install -y -qq --install-recommends "$@" || return
+  [ -n "$before" ] || return 0
+  more=$(python3 -c "$RECOMMENDS" $before) || return
+  [ -n "$more" ] || return 0
+  echo "recommended packages missing beside packages installed before without them:" $more
+  apt-get install -y -qq --install-recommends $more
+}"""
+
 TAIL = """n=$(wc -l < "$FAILS")
 if [ "$n" -gt 0 ]; then stamp "SETUP FAILED in $(took $T0) ($n failed)"; exit 1; fi
 stamp "SETUP DONE in $(took $T0)"
@@ -124,17 +179,21 @@ stamp "SETUP DONE in $(took $T0)"
 
 @dataclass(frozen=True)
 class Item:
-    """One item to apply: its ``section``, the entry itself, its marker ``key`` and its ``label``."""
+    """One item to apply: its ``section``, the entry itself, its marker ``key`` and its ``label``; an ``apt``
+    package with ``recommends`` is installed with its recommended packages."""
 
     section: str
     entry: str | GitItem | HfItem | UrlItem
     key: str
     label: str
+    recommends: bool = False
 
 
 def merged_items(recipes: Sequence[Recipe], only: Sequence[str] = ()) -> list[Item]:
     """Every item of ``recipes``, section by section (each section in recipe order), each one once;
-    ``only`` keeps those sections."""
+    ``only`` keeps those sections. An ``apt`` package that any recipe with ``apt_recommends`` names is one
+    item with recommends, wherever it first appears."""
+    recommended = {package for recipe in recipes if recipe.apt_recommends for package in recipe.apt}
     items: list[Item] = []
     seen: set[str] = set()
     for section in SECTIONS:
@@ -142,10 +201,11 @@ def merged_items(recipes: Sequence[Recipe], only: Sequence[str] = ()) -> list[It
             continue
         for recipe in recipes:
             for entry in getattr(recipe, section):
-                key = item_key(section, entry)
+                recommends = section == "apt" and entry in recommended
+                key = item_key(section, entry, recommends)
                 if key not in seen:
                     seen.add(key)
-                    items.append(Item(section, entry, key, describe(section, entry)))
+                    items.append(Item(section, entry, key, describe(section, entry, recommends), recommends))
     return items
 
 
@@ -189,26 +249,20 @@ def hf_check(item: HfItem, hf_dir: str = HF_DIR) -> str:
     return f"{item.dest.rstrip('/')}/{(item.file or item.repo).rsplit('/', 1)[-1]}"
 
 
-def _vm_path(path: str) -> str:
-    """``path`` as one spelling: relative to the job's folder (:data:`schu_colab.ssh.DEFAULT_CWD`), without
-    ``.``, ``..``, doubled or trailing slashes."""
-    normal = posixpath.normpath(posixpath.join(DEFAULT_CWD, path))
-    return "/" + normal.lstrip("/")
-
-
 def check_hf_links(items: Sequence[Item], hf_dir: str = HF_DIR) -> None:
     """Raise :class:`SchuColabError` when two ``hf`` items among ``items`` would make the same link in their
     ``dest`` point at different downloads (the later one would replace the earlier, and both keep markers).
-    Links and targets are compared as :func:`_vm_path` spells them, so ``/content/m``, ``/content//m``,
+    Links and targets are compared as :func:`schu_colab.files.remote_path` with ``one_spelling`` spells them, so ``/content/m``, ``/content//m``,
     ``/content/./m`` and the relative ``m`` are one folder, and ``a/f.bin`` and ``./a/f.bin`` one file."""
     links: dict[str, Item] = {}
     for item in items:
         if not isinstance(item.entry, HfItem) or not item.entry.dest:
             continue
-        link = _vm_path(hf_check(item.entry, hf_dir))
+        link = remote_path(hf_check(item.entry, hf_dir), one_spelling=True)
         other = links.setdefault(link, item)
         assert isinstance(other.entry, HfItem)
-        if _vm_path(hf_path(other.entry, hf_dir)) != _vm_path(hf_path(item.entry, hf_dir)):
+        if remote_path(hf_path(other.entry, hf_dir), one_spelling=True) != remote_path(hf_path(item.entry, hf_dir),
+                                                                                   one_spelling=True):
             raise SchuColabError(f"the hf items {other.label!r} and {item.label!r} would both be linked as {link}; "
                                  "give one of them another dest", "schu-colab setup --help")
 
@@ -304,12 +358,15 @@ def _item_line(item: Item, function: str, check: str = "") -> str:
     return f"item {item.key} {shlex.quote(item.label)} {shlex.quote(check)} {function}"
 
 
-def _batch(section: str, items: Sequence[Item], function: str) -> list[str]:
+def _batch(what: str, items: Sequence[Item], function: str) -> list[str]:
     if not items:
         return []
-    return ["todo=(); keys=()",
-            *(f"want {item.key} {shlex.quote(item.label)} {shlex.quote(str(item.entry))}" for item in items),
-            f"batch {section} {function}"]
+    lines = ["todo=(); keys=()"]
+    for item in items:
+        # a package installed with recommends also counts as installed without them
+        plain = f" {item_key(item.section, item.entry)}" if item.recommends else ""
+        lines.append(f"want {item.key} {shlex.quote(item.label)} {shlex.quote(str(item.entry))}{plain}")
+    return [*lines, f"batch {shlex.quote(what)} {function}"]
 
 
 def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
@@ -340,7 +397,11 @@ def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: boo
         downloads.append(_item_line(item, f"url_{index}", url_check(item.entry)))
     if downloads:
         lines.append("( " + "\n  ".join(downloads) + "\n) &\nDOWNLOADS=$!")
-    lines += _batch("apt", by_section["apt"], "apt_install")
+    lines += _batch("apt", [item for item in by_section["apt"] if not item.recommends], "apt_install")
+    recommended = [item for item in by_section["apt"] if item.recommends]
+    if recommended:
+        lines += [f"RECOMMENDS={shlex.quote(RECOMMENDS)}", APT_RECOMMENDS,
+                  *_batch("apt with recommends", recommended, "apt_install_recommends")]
     lines += _batch("pip", by_section["pip"], "pip_install")
     for index, item in enumerate(by_section["git"]):
         assert isinstance(item.entry, GitItem)

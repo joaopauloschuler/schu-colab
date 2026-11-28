@@ -147,9 +147,14 @@ def rsh(session: Session) -> str:
     return " ".join(rsh_word(word) for word in session.ssh_args("-o", "ControlMaster=no"))
 
 
-def remote_path(path: str) -> str:
-    """``path`` on the VM: a relative one is under :data:`schu_colab.ssh.DEFAULT_CWD`."""
-    return posixpath.normpath(posixpath.join(DEFAULT_CWD, path)) + ("/" if path.endswith("/") else "")
+def remote_path(path: str, one_spelling: bool = False) -> str:
+    """``path`` on the VM: a relative one is under :data:`schu_colab.ssh.DEFAULT_CWD`, without ``.``, ``..``
+    or doubled slashes; a trailing slash is kept (rsync reads it). ``one_spelling`` drops the trailing slash
+    and a leading ``//`` too, so two spellings of one path compare equal."""
+    normal = posixpath.normpath(posixpath.join(DEFAULT_CWD, path))
+    if one_spelling:
+        return "/" + normal.lstrip("/")
+    return normal + ("/" if path.endswith("/") else "")
 
 
 def _rsync() -> str:

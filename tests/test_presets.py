@@ -45,7 +45,7 @@ def test_presets_json_lists_name_description_options_and_items(capsys: pytest.Ca
     assert webgl == {"name": "gpu-webgl", "description": presets.GPU_WEBGL_DESCRIPTION, "options": [],
                      "items": [{"section": "run", "label": "run NVIDIA Vulkan and EGL vendor files"}]}
     assert lazarus == {"name": "lazarus", "description": presets.LAZARUS_DESCRIPTION, "options": [],
-                       "items": [{"section": "apt", "label": f"apt {package}"}
+                       "items": [{"section": "apt", "label": f"apt {package} (with recommends)"}
                                  for package in ("fpc", "fpc-source", "lazarus", "git-lfs", "subversion", "zip", "unzip")]}
 
 
@@ -61,7 +61,7 @@ def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str
                                       "    run NVIDIA Vulkan and EGL vendor files",
                                       "  use: schu-colab setup NAME --preset gpu-webgl"]
     assert blocks[2].splitlines() == ["lazarus", f"  {presets.LAZARUS_DESCRIPTION}", "  installs:",
-                                      *(f"    apt {package}" for package in presets.LAZARUS_APT),
+                                      *(f"    apt {package} (with recommends)" for package in presets.LAZARUS_APT),
                                       "  use: schu-colab setup NAME --preset lazarus"]
 
 

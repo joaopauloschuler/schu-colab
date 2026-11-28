@@ -229,6 +229,7 @@ A recipe is a short YAML file (every key optional, any other key an error; see `
 ```yaml
 description: Tools and one VAE.   # optional, one line on what the recipe is for
 apt: [ffmpeg]
+apt_recommends: false   # optional; true installs this recipe's apt packages with their recommended ones
 pip: ["huggingface_hub[hf_xet]"]
 git:
   - {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
@@ -243,7 +244,17 @@ run:
 
 `setup` sends one bash script and runs it as the detached job `setup-<recipe names>` (presets
 first, then the files; an identical item appears once). The `hf` and `url` downloads run in the background
-while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). A
+while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). `apt`
+runs one `apt-get update` and one `apt-get install -y -qq --no-install-recommends` of every package
+not done before (`DEBIAN_FRONTEND=noninteractive`); the packages of a recipe with `apt_recommends:
+true` go to a second `apt-get install -y -qq --install-recommends`. A package that one recipe asks
+for with recommends and another without is installed once, with them; installed with recommends it
+also counts as done for a later setup that asks for it without them, but a package installed
+without them is installed again when a recipe asks for it with them (the log and `schu-colab
+presets` label it `apt NAME (with recommends)`). apt adds no recommends to a package that is already
+installed, so for asked packages that were installed before, `setup` also installs the recommended
+packages they and the automatically installed packages they depend on lack (the log line
+`recommended packages missing beside packages installed before without them: ...` names them). A
 `git` item with `requirements: true` installs `DEST/requirements.txt` without its torch,
 torchvision and torchaudio lines, so pip does not reinstall them (pip can still change torch if
 another requirement demands it); a folder that already holds files gets the clone around them. An `hf` item
@@ -289,11 +300,17 @@ redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/cont
 `--nodes` in its `custom_nodes/`, each with its requirements), `gpu-webgl` (the NVIDIA Vulkan and
 EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL on the GPU; nothing
 to do without `nvidia-smi`) and `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
-`git-lfs`, `subversion`, `zip` and `unzip`, through the `apt` section: one `apt-get update`, one
-`apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive`). As of
+`git-lfs`, `subversion`, `zip` and `unzip` with their recommended packages, as `apt-get -y install`
+does on Ubuntu; the preset runs exactly `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq &&
+apt-get install -y -qq --install-recommends fpc fpc-source lazarus git-lfs subversion zip unzip`, so
+`gdb`, `lazarus-doc-3.0` and the `-dev` libraries Lazarus recommends come too). As of
 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus and `lazbuild` 3.0,
-git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00; the install took 55 s and used 1.42 GiB of
-disk (`df` used 111 MiB before, 1.53 GiB after); the same command again skips all 7 packages in 0 s.
+git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00. Without the recommends the 7 packages took
+55 s and 1.42 GiB of disk (`df` used 111 MiB before, 1.53 GiB after). On that same VM the preset with
+recommends then took 70 s and 408 MiB more (1.93 GiB used): apt adds no recommends to a package that
+is already installed, so `setup` also installed the 21 recommended packages missing beside it (`gdb`,
+`lazarus-doc-3.0`, `libgl-dev`, `libgmp-dev`, `libvlc-dev`, ...), with their own recommends. The same
+command again skips all 7 packages in 0 s. A fresh VM with recommends was not measured.
 On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
 options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use). Presets
 combine with each other and with recipe files in one `setup` command.
