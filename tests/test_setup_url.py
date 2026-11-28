@@ -92,8 +92,8 @@ CURL = """#!/bin/bash
 shopt -s nocasematch
 echo "curl $*" >> {log}
 for a in "$@"; do case "$a" in file://*) ;; *://*) echo "a test tried a URL other than file://: $a"; exit 99;; esac; done
-if [ -n "${{CURL_NO_RESUME:-}}" ]; then
-  for a in "$@"; do [ "$a" = -C ] && {{ echo "curl: (33) HTTP server doesn't seem to support byte ranges"; exit 33; }}; done
+if [ -n "${{CURL_RESUME_EXIT:-}}" ]; then
+  for a in "$@"; do [ "$a" = -C ] && {{ echo "curl: ($CURL_RESUME_EXIT) the resume failed"; exit "$CURL_RESUME_EXIT"; }}; done
 fi
 exec {curl} -q "$@"
 """
@@ -255,16 +255,30 @@ def test_a_partial_download_is_resumed_or_downloaded_again(vm: dict[str, Any]) -
 
     (Path(item.dest) / "model.bin").unlink()
     _partial(item).write_bytes(b"weights ")  # a right prefix, but a server without byte ranges
-    refused = _apply(vm, recipe, CURL_NO_RESUME="1")
+    refused = _apply(vm, recipe, CURL_RESUME_EXIT="33")
     assert refused.returncode == 0, refused.stdout + refused.stderr
-    assert "(33)" in refused.stdout and "downloading from the start" in refused.stdout
+    assert "cannot resume the partial download (curl exit 33); downloading from the start" in refused.stdout
 
     _partial(item).write_bytes(b"weights ")
     calls = len(_curl_calls(vm))
-    forced = _apply(vm, recipe, force=True, CURL_NO_RESUME="1")
+    forced = _apply(vm, recipe, force=True, CURL_RESUME_EXIT="33")
     assert forced.returncode == 0 and _states(forced) == {"url model.bin": "done"}
     assert "downloading from the start" not in forced.stdout
     assert [call for call in _curl_calls(vm)[calls:] if " -C " in call] == []
+
+
+def test_a_resume_that_fails_for_another_reason_keeps_the_partial_file(vm: dict[str, Any]) -> None:
+    item = _item(vm, "model.bin", "none")
+    _partial(item).parent.mkdir(parents=True)
+    _partial(item).write_bytes(b"weights ")
+    result = _apply(vm, Recipe("t", url=(item,)), CURL_RESUME_EXIT="7")  # 7: could not connect
+    assert result.returncode == 1 and _states(result) == {"url model.bin": "failed"}
+    assert "the download stopped (curl exit 7); the partial file is kept" in result.stdout
+    assert "did not resume to the right file" not in result.stdout and "from the start" not in result.stdout
+    assert _partial(item).read_bytes() == b"weights " and not (Path(item.dest) / "model.bin").exists()
+    assert [call for call in _curl_calls(vm) if " -C " not in call] == []  # no download from the start
+    again = _apply(vm, Recipe("t", url=(item,)))
+    assert again.returncode == 0 and (Path(item.dest) / "model.bin").read_bytes() == b"weights " * 1000
 
 
 def test_a_failed_clone_leaves_no_folders_behind(vm: dict[str, Any]) -> None:

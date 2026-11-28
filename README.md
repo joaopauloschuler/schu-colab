@@ -247,11 +247,14 @@ unless `https://huggingface.co/api/models/<repo>` says `"gated": false`, and dow
 every token variable removed (`hf download`, xet transfer). A `url` item is downloaded with `curl`
 (fails on an HTTP error, follows redirects, retries, gives up after 120 s under 1 KiB/s) to a hidden
 file in `dest`; a partial file from an earlier run is resumed, and downloaded again from the start
-when the resume fails or gives the wrong file (`--force` starts from the start). It is checked with
+when the server cannot resume (curl exit 33 or 36) or the resumed file has the wrong hash; any other
+curl failure (a network outage, say) fails the item and keeps the partial file for the next run
+(`--force` starts from the start). It is checked with
 `sha256sum` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked into
 `dest` (`tar -xf`; `unzip -q -o`, or `python3 -m zipfile -e` without `unzip`, which keeps no file
 modes; `gunzip` to `dest/<name without .gz>`) and deleted, or with `extract: none` moved to
-`dest/<name>`. `extract` defaults to `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
+`dest/<name>`. `unzip` exits non-zero on warnings too (for example an absolute member path it
+strips), and the item then fails. `extract` defaults to `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
 `.tar.zst`, `zip` for `.zip`, `gz` for another `.gz`, else `none`. A zstd tar needs `zstd`, which Colab
 does not have: without it the item fails, and since `apt` runs beside the downloads, `apt: [zstd]` in
 the same setup may come too late, so run the setup again (the checked download is kept). `url` must

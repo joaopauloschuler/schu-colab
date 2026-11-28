@@ -17,12 +17,14 @@ is ``false``; downloads run with every token variable removed (``HF_HUB_DISABLE_
 
 A ``url`` item downloads with ``curl`` (:data:`CURL`: fail on an HTTP error, follow redirects,
 retry, give up on a stalled transfer) to ``DEST/.schu-colab-<item_key>.download``. A partial file
-from an earlier run is resumed (``-C -``); when that fails or gives the wrong file, it is deleted
-and downloaded again from the start (``force`` deletes it first). The file is checked with
-``sha256sum`` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked
-into ``DEST`` (``tar -xf``; ``unzip -q -o``, or ``python3 -m zipfile -e`` without ``unzip``;
-``gunzip`` to ``DEST/<name without .gz>``) and deleted, or with ``extract: none`` renamed to
-``DEST/<name>``. A zstd tar fails the item when the VM has no ``zstd``. A verified download whose
+from an earlier run is resumed (``-C -``); when the server cannot resume (curl exit 33 or 36) or the
+resumed file has the wrong hash, it is deleted and downloaded again from the start; any other curl
+failure fails the item and keeps the partial file for the next run (``force`` deletes it first). The
+file is checked with ``sha256sum`` (a mismatch prints both hashes, deletes the file and fails the
+item), then unpacked into ``DEST`` (``tar -xf``; ``unzip -q -o``, or ``python3 -m zipfile -e``
+without ``unzip``; ``gunzip`` to ``DEST/<name without .gz>``) and deleted, or with ``extract: none`` renamed to
+``DEST/<name>``. ``unzip`` exits non-zero on warnings too (for example an absolute member path it
+strips), and the item then fails. A zstd tar fails the item when the VM has no ``zstd``. A verified download whose
 unpack failed is kept and used by the next run without downloading again.
 """
 
@@ -211,15 +213,22 @@ def _url_body(item: UrlItem, key: str) -> list[str]:
               "none": [f'mv -f "$f" {shlex.quote(url_check(item))}']}[item.extract]
     url = shlex.quote(item.url)
     return [
-        f"local d={shlex.quote(dest)} f={part} want={shlex.quote(item.sha256)} got=",
+        f"local d={shlex.quote(dest)} f={part} want={shlex.quote(item.sha256)} got= rc",
         'mkdir -p "$d" || return',
         '[ "$FORCE" = 0 ] || rm -f "$f"',
         # a verified download left by a failed unpack is used again; a partial one is resumed
         '[ -f "$f" ] && got=$(sha256sum "$f" | cut -d " " -f 1)',
         'if [ "$got" != "$want" ] && [ -f "$f" ]; then',
-        f'  fetch -C - -o "$f" {url} && got=$(sha256sum "$f" | cut -d " " -f 1)',
-        '  [ "$got" = "$want" ] || { echo "the partial download did not resume to the right file; '
+        f'  fetch -C - -o "$f" {url}; rc=$?',
+        # 33 and 36: the server cannot resume; any other failure keeps the partial file for the next run
+        '  if [ $rc = 33 ] || [ $rc = 36 ]; then echo "the server cannot resume the partial download (curl exit $rc); '
+        'downloading from the start"; rm -f "$f"',
+        '  elif [ $rc != 0 ]; then echo "the download stopped (curl exit $rc); the partial file is kept and the next '
+        'run resumes it"; return $rc',
+        '  else got=$(sha256sum "$f" | cut -d " " -f 1)',
+        '    [ "$got" = "$want" ] || { echo "the partial download did not resume to the right file; '
         'downloading from the start"; rm -f "$f"; }',
+        "  fi",
         "fi",
         'if [ "$got" != "$want" ]; then',
         f'  fetch -o "$f" {url} || return',
