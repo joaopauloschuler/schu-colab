@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -148,9 +149,24 @@ def test_sigterm_ends_the_loop_and_restores_the_handler(fake: FakeColab) -> None
     assert lines[-1].endswith("ltx stop (SIGTERM)")
 
 
+def _started(child: subprocess.Popen, words: list[str]) -> subprocess.Popen:
+    """``child`` once its ``/proc/PID/cmdline`` holds ``words`` (``Popen`` returns before the kernel fills it)."""
+    expected = "\0".join(words).encode("utf-8")
+    cmdline = Path(f"/proc/{child.pid}/cmdline")
+    deadline = time.monotonic() + 5
+    while expected not in cmdline.read_bytes():
+        if time.monotonic() > deadline:
+            child.kill()
+            child.wait()
+            raise AssertionError(f"process {child.pid} has no command line with {words} after 5 s")
+        time.sleep(0.01)
+    return child
+
+
 def _sleeper(name: str) -> subprocess.Popen:
     """A harmless local process whose command line looks like ``schu-colab keepalive NAME --foreground``."""
-    return subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "keepalive", name, "--foreground"])
+    words = ["keepalive", name, "--foreground"]
+    return _started(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *words]), words)
 
 
 def test_start_runs_a_detached_process_and_reports_the_rate(fake: FakeColab, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -334,8 +350,8 @@ def test_a_failing_colab_stop_still_ends_the_keepalive(fake: FakeColab, monkeypa
 
 
 def test_the_name_must_follow_the_keepalive_word() -> None:
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", "keepalive", "ltx",
-                              "--foreground", "--hours", "8"])
+    words = ["keepalive", "ltx", "--foreground", "--hours", "8"]
+    child = _started(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *words]), words)
     try:
         assert keepalive.process_is_keepalive(child.pid, "ltx") is True
         assert keepalive.process_is_keepalive(child.pid, "8") is False

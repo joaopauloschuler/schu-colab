@@ -1,22 +1,24 @@
 """Recipes shipped with schu-colab (``schu-colab setup NAME --preset P``).
 
 - **comfyui**: ComfyUI in ``/content/ComfyUI`` and the custom nodes named by ``nodes`` in its
-  ``custom_nodes/``, each with its ``requirements.txt`` installed without the torch lines (Colab's
-  torch is kept). Models come from a recipe of your own (``hf`` items with ``dest:
+  ``custom_nodes/``, each with its ``requirements.txt`` installed without the torch, torchvision and
+  torchaudio lines, so pip does not reinstall them (pip can still change torch when another
+  requirement demands it). Models come from a recipe of your own (``hf`` items with ``dest:
   /content/ComfyUI/models/<kind>/``) given in the same ``setup`` command.
-- **gpu-webgl**: the NVIDIA Vulkan and EGL vendor files Colab leaves out, so Chromium (Playwright,
-  ``--use-angle=vulkan``) renders WebGL on the GPU. The libraries stay in ``/usr/lib64-nvidia``,
+- **gpu-webgl**: the NVIDIA Vulkan and EGL vendor files Colab leaves out, so Chromium (Playwright)
+  started with ``--use-angle=vulkan`` can render WebGL on the GPU. The libraries stay in ``/usr/lib64-nvidia``,
   which is on ``LD_LIBRARY_PATH`` in a Colab SSH shell. Without ``nvidia-smi`` (a CPU VM) it
   writes nothing and succeeds.
 
-Each preset has a description (``Recipe.description``) and the ``setup`` options it takes
-(:data:`OPTIONS`); ``schu-colab presets`` lists both.
+:data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
+it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
+all read it. Each preset has a description (``Recipe.description``).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from schu_colab.errors import SchuColabError
@@ -60,9 +62,11 @@ NODES = Option("--nodes", "OWNER/REPO[@REF],...",
                "/content/ComfyUI/custom_nodes/ with their requirements; comma-separated, repeatable")
 
 COMFYUI_DESCRIPTION = (f"ComfyUI cloned from {COMFYUI_URL} into {COMFYUI_DIR} with its requirements.txt installed "
-                       "without the torch lines (Colab's torch is kept), plus the custom nodes given by --nodes.")
-GPU_WEBGL_DESCRIPTION = (f"The NVIDIA Vulkan ICD and EGL vendor files pointing at {NVIDIA_LIBS}, so Chromium renders "
-                         "WebGL on the GPU; on a VM without nvidia-smi it writes nothing and succeeds.")
+                       "without the torch, torchvision and torchaudio lines so pip does not reinstall them (pip can "
+                       "still change torch if another requirement demands it), plus the custom nodes given by --nodes.")
+GPU_WEBGL_DESCRIPTION = (f"The NVIDIA Vulkan ICD and EGL vendor files pointing at {NVIDIA_LIBS}, so Chromium started "
+                         "with --use-angle=vulkan can render WebGL on the GPU; on a VM without nvidia-smi it writes "
+                         "nothing and succeeds.")
 
 
 def node_item(spec: str) -> GitItem:
@@ -77,7 +81,7 @@ def node_item(spec: str) -> GitItem:
 
 
 def comfyui(nodes: Sequence[str] = ()) -> Recipe:
-    """ComfyUI and the custom ``nodes``, each with its requirements (torch kept)."""
+    """ComfyUI and the custom ``nodes``, each with its requirements without the torch lines."""
     return Recipe("comfyui", git=(GitItem(COMFYUI_URL, COMFYUI_DIR, None, True), *map(node_item, nodes)),
                   source="preset comfyui", description=COMFYUI_DESCRIPTION)
 
@@ -87,14 +91,23 @@ def gpu_webgl() -> Recipe:
     return Recipe("gpu-webgl", run=(GPU_WEBGL,), source="preset gpu-webgl", description=GPU_WEBGL_DESCRIPTION)
 
 
-#: Every preset and the ``setup`` options it takes besides ``--preset``.
-OPTIONS: dict[str, tuple[Option, ...]] = {"comfyui": (NODES,), "gpu-webgl": ()}
-PRESETS = tuple(OPTIONS)
+@dataclass(frozen=True)
+class Preset:
+    """A registered preset: its ``build`` function and the ``setup`` options it takes besides ``--preset``.
+    ``build`` takes the ``--nodes`` values when :data:`NODES` is among ``options``, else no argument."""
+
+    build: Callable[..., Recipe]
+    options: tuple[Option, ...] = ()
+
+
+#: Every preset, by name, in listing order.
+REGISTRY: dict[str, Preset] = {"comfyui": Preset(comfyui, (NODES,)), "gpu-webgl": Preset(gpu_webgl)}
+PRESETS = tuple(REGISTRY)
 
 
 def taking(option: Option) -> list[str]:
     """The presets that take ``option``."""
-    return [name for name, options in OPTIONS.items() if option in options]
+    return [name for name, found in REGISTRY.items() if option in found.options]
 
 
 def nodes_error() -> SchuColabError:
@@ -104,12 +117,20 @@ def nodes_error() -> SchuColabError:
                           f"schu-colab setup NAME --preset {names[0]} --nodes ...")
 
 
+def registered(name: str) -> Preset:
+    """The :data:`REGISTRY` entry of ``name``; an unknown name raises :class:`SchuColabError` naming the known
+    presets (``next: schu-colab presets``)."""
+    found = REGISTRY.get(name)
+    if found is None:
+        raise SchuColabError(f"no preset {name!r} (presets: {', '.join(PRESETS)})", "schu-colab presets")
+    return found
+
+
 def preset(name: str, nodes: Sequence[str] = ()) -> Recipe:
     """The preset ``name`` (one of :data:`PRESETS`); ``nodes`` only for a preset that takes :data:`NODES`."""
-    if name not in OPTIONS:
-        raise SchuColabError(f"no preset {name!r} (presets: {', '.join(PRESETS)})", "schu-colab presets")
-    if nodes and NODES not in OPTIONS[name]:
-        raise nodes_error()
-    if name == "comfyui":
-        return comfyui(nodes)
-    return gpu_webgl()
+    found = registered(name)
+    if NODES not in found.options:
+        if nodes:
+            raise nodes_error()
+        return found.build()
+    return found.build(nodes)

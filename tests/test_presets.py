@@ -25,7 +25,9 @@ def _no_process(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_every_preset_has_a_description_and_is_listed() -> None:
     listed = presets_command.list_presets()
     assert [found["name"] for found in listed] == list(presets.PRESETS)
+    assert presets.PRESETS == tuple(presets.REGISTRY)
     for name in presets.PRESETS:
+        assert presets.preset(name).name == name, f"preset {name} builds another preset"
         assert presets.preset(name).description.strip(), f"preset {name} has no description"
     assert all(found["description"] and found["items"] for found in listed)
 
@@ -64,14 +66,33 @@ def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.startswith("gpu-webgl\n")
 
 
-def test_an_unknown_preset_names_the_known_ones(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["presets", "lazarus"]) == 2
+KNOWN = "comfyui, gpu-webgl"
+
+
+@pytest.mark.parametrize("name", ["nope", ""])
+def test_an_unknown_preset_names_the_known_ones(capsys: pytest.CaptureFixture[str], name: str) -> None:
+    assert cli.main(["presets", name]) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "error: no preset 'lazarus' (presets: comfyui, gpu-webgl)\nnext: schu-colab presets\n"
-    assert cli.main(["presets", "lazarus", "--json"]) == 2
-    assert json.loads(capsys.readouterr().out) == {"ok": False, "error": "no preset 'lazarus' (presets: comfyui, "
-                                                   "gpu-webgl)", "next": "schu-colab presets"}
+    assert captured.err == f"error: no preset {name!r} (presets: {KNOWN})\nnext: schu-colab presets\n"
+    assert cli.main(["presets", name, "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error": f"no preset {name!r} (presets: {KNOWN})",
+                                                   "next": "schu-colab presets"}
+
+
+def test_setup_with_an_unknown_preset_names_the_known_ones_before_any_session_call(
+        capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_session(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("setup made a Session for an unknown preset")
+
+    monkeypatch.setattr("schu_colab.ssh.Session", no_session)
+    error = f"no preset 'nope' (presets: {KNOWN})"
+    for words in (["setup", "s", "--preset", "nope"], ["setup", "s", "--preset", "comfyui", "--preset", "nope",
+                                                       "--nodes", "a/b"], ["setup", "s", "--preset", "nope", "--nodes", "a/b"]):
+        assert cli.main(words) == 2
+        assert capsys.readouterr().err == f"error: {error}\nnext: schu-colab presets\n"
+        assert cli.main(["--json", *words]) == 2
+        assert json.loads(capsys.readouterr().out) == {"ok": False, "error": error, "next": "schu-colab presets"}
 
 
 def test_the_no_preset_error_of_setup_points_to_presets() -> None:

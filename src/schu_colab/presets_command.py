@@ -18,13 +18,13 @@ def describe_preset(name: str) -> dict[str, Any]:
     An unknown ``name`` raises :class:`SchuColabError` (``next: schu-colab presets``)."""
     recipe = presets.preset(name)
     return {"name": name, "description": recipe.description,
-            "options": [option.as_dict() for option in presets.OPTIONS[name]],
+            "options": [option.as_dict() for option in presets.registered(name).options],
             "items": [{"section": item.section, "label": item.label} for item in merged_items([recipe])]}
 
 
 def list_presets(name: str | None = None) -> list[dict[str, Any]]:
     """Every preset, or only ``name``, as :func:`describe_preset` gives them."""
-    return [describe_preset(each) for each in ([name] if name else presets.PRESETS)]
+    return [describe_preset(each) for each in (presets.PRESETS if name is None else [name])]
 
 
 def format_presets(result: dict[str, Any]) -> str:

@@ -243,18 +243,20 @@ run:
 `setup` sends one bash script and runs it as the detached job `setup-<recipe names>` (presets
 first, then the files; an identical item appears once). The `hf` and `url` downloads run in the background
 while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). A
-`git` item with `requirements: true` installs `DEST/requirements.txt` without its torch lines
-(Colab's torch is kept); a folder that already holds files gets the clone around them. An `hf` item
+`git` item with `requirements: true` installs `DEST/requirements.txt` without its torch,
+torchvision and torchaudio lines, so pip does not reinstall them (pip can still change torch if
+another requirement demands it); a folder that already holds files gets the clone around them. An `hf` item
 has `type: model` (the default) or `type: dataset`, and downloads one `file` or, without `file`, the
 whole repo. A model goes to `/content/hf/<repo>/`, a dataset to `/content/hf/datasets/<repo>/` (so a
 model and a dataset of the same name never meet; `datasets` is refused as a model owner). `dest` is
 always a folder that gets one symlink: named like the file and pointing at it, or for a whole repo
 named like the repo (the part after `/`) and pointing at its folder (`{repo: o/d, type: dataset,
-dest: /content/data/}` gives `/content/data/d`). An old link there is replaced; a real folder of
-that name (ComfyUI's own `models/vae/` for a repo `o/vae` with `dest: /content/ComfyUI/models`) fails
-the item. Two `hf` items whose links would have the same path but point at different downloads (a
+dest: /content/data/}` gives `/content/data/d`). An old link there is replaced; a real file or
+folder of that name (a model copied there by hand, or ComfyUI's own `models/vae/` for a repo `o/vae`
+with `dest: /content/ComfyUI/models`) is kept and fails the item. Two `hf` items whose links would have the same path but point at different downloads (a
 model and a dataset `o/d`, the repos `a/x` and `b/x`, or two files of one name, in one `dest`) are an
-error before anything runs. The item fails unless
+error before anything runs; `/content/m`, `/content//m`, `/content/./m` and the relative `m` (jobs run
+in `/content`) count as one `dest`. The item fails unless
 `https://huggingface.co/api/models/<repo>` (`/api/datasets/<repo>`) says `"gated": false`, and
 downloads run with every token variable removed (`hf download`, `--repo-type dataset` for a
 dataset, xet transfer); whole repos download before single files. A `url` item is downloaded with `curl`
@@ -284,11 +286,12 @@ folder in it, so delete that too to fetch the repo again);
 the last log lines. A recipe's `description` is not part of any item, so adding or changing it
 redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the
 `--nodes` in its `custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and
-EGL vendor files, so Chromium renders WebGL on the GPU; nothing to do without `nvidia-smi`).
+EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL on the GPU; nothing
+to do without `nvidia-smi`).
 `schu-colab presets` lists each preset's name, description, the `setup` options it takes (`--nodes`
 for `comfyui` only), the items it installs and the `setup` line that uses it; `schu-colab presets
-PRESET` shows one, `--json` gives `{"ok": true, "presets": [{"name", "description", "options",
-"items"}]}`. It needs no session and runs nothing. In Python:
+PRESET` shows one, `--json` gives `{"command": "presets", "ok": true, "presets": [{"name", "description",
+"options", "items"}]}`. It needs no session and runs nothing. In Python:
 `Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")])` returns a `SetupReport`.
 
 Every command accepts `--json` and prints one JSON document. Every error ends with the next

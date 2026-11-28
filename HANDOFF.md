@@ -870,3 +870,38 @@ files 3 of 3 together). New: `tests/test_presets.py` (listing in text and JSON, 
 unknown name in text and JSON, the changed `next:`, `--nodes` against `OPTIONS`, `setup --help`
 naming `presets`, every preset has a description and is listed); in `tests/test_setup.py` the
 `description` parse, its two error cases and the item keys; `tests/test_cli.py` lists `presets`.
+
+**Review fixes (Step 14 Part 0, own commit).**
+- F1. One registry: `presets.REGISTRY: dict[str, Preset]`, `Preset(build, options=())`. `PRESETS =
+  tuple(REGISTRY)`; `preset()`, `taking()`, the listing and `setup`'s checks all read it. `OPTIONS` is
+  gone (use `REGISTRY[name].options`). New `presets.registered(name) -> Preset` gives the entry or the
+  "no preset" error. `preset()` calls `build(nodes)` when the preset takes `NODES`, else `build()`, so
+  no name is special-cased. The listing test asserts `preset(name).name == name` for every preset.
+- F2. `setup --preset` has no argparse `choices` any more (metavar `P`, the help names the presets).
+  `gather` checks every name with `registered` first, and `_run_setup` calls `gather` before it makes
+  the `Session`, so `setup s --preset nope` (also with `--nodes`) prints `error: no preset 'nope'
+  (presets: ...)` / `next: schu-colab presets` (and the same under `--json`, exit 2) without a session
+  object or any process. CLI test with `schu_colab.ssh.Session` replaced by a function that fails.
+- F3. `check_hf_links` compares links and targets after `setupscript._vm_path` (joined to
+  `ssh.DEFAULT_CWD` = `/content`, `posixpath.normpath`, a leading `//` made `/`). `item_key` and the
+  generated script are unchanged; the pinned-key test is untouched. Tests: `/content//m`,
+  `/content/./m`, `m`, `./m/`, `/content/x/../m`, `//content/m` against `/content/m` are refused;
+  `a/f.bin`, `./a/f.bin`, `a//f.bin` of one repo in three spellings of one dest are accepted.
+- F4. `_hf_body`: before `ln`, `if [ -e L ] && [ ! -L L ]` fails the item with `cannot link L: a real
+  file or folder of that name is in the way; move or delete it, or give the item another dest`; then
+  `ln -sfnT P L || return`, so any other `ln` failure shows only ln's own message. A broken old link
+  is still replaced. Real-bash tests: a hand-copied file at the link path is kept (content and
+  not-a-link checked), the item fails, no marker; a fake `ln` that fails with "Permission denied"
+  shows that text and not "in the way".
+- F6. `presets ""` is the unknown-preset error (`is not None`). README's JSON shape has `"command"`.
+- F7. comfyui's description, module docstring, `comfyui()`/`GitItem` docstrings, the `TORCH_LINES`
+  comment and README now say the torch, torchvision and torchaudio lines are left out so pip does not
+  reinstall them (pip can still change torch if another requirement demands it); gpu-webgl says
+  Chromium started with `--use-angle=vulkan` can render WebGL on the GPU.
+- F8. `tests/test_keepalive.py`: `_started(child, words)` polls `/proc/PID/cmdline` (10 ms steps, up to
+  5 s) until it holds the words; `_sleeper` and the `Popen` in `test_the_name_must_follow_the_keepalive_word`
+  use it. `tests/test_keepalive.py` 40 times in a loop (each under `timeout 300`): 0 failures of 40,
+  37 passed each time, 0.67-1.47 s per run.
+- Known gap: an `hf` link and a `url` item's unpacked files in the same `dest` can still collide
+  (`check_hf_links` looks at `hf` items only).
+- Test: `timeout 300 .venv/bin/python -m pytest -q`: 311 passed in 26.4 s.

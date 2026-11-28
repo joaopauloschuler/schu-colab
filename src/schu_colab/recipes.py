@@ -65,7 +65,7 @@ NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 @dataclass(frozen=True)
 class GitItem:
-    """A git clone: ``url`` into ``dest``, ``ref`` checked out, ``requirements`` installed (torch kept)."""
+    """A git clone: ``url`` into ``dest``, ``ref`` checked out, ``requirements`` installed without the torch lines."""
 
     url: str
     dest: str

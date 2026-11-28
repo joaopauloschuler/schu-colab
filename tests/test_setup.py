@@ -145,7 +145,8 @@ def test_hf_lines_for_models_and_datasets_files_and_whole_repos(item: HfItem, ga
     assert setupscript.hf_check(item) == check
     assert f"item {item_key('hf', item)} {shlex.quote(describe('hf', item))} {check} hf_0" in script
     if item.dest:
-        assert f"ln -sfnT {setupscript.hf_path(item)} {check} || {{ echo 'cannot link {check}: " in script
+        assert f"if [ -e {check} ] && [ ! -L {check} ]; then echo 'cannot link {check}: a real file or" in script
+        assert f"ln -sfnT {setupscript.hf_path(item)} {check} || return" in script
     if item.file is None:
         assert f"ls -A {setupscript.hf_path(item)} 2>/dev/null | grep -qvx .cache" in script
 
@@ -164,9 +165,19 @@ def test_two_hf_items_with_one_link_and_two_targets_are_an_error(first: HfItem, 
     setupscript.setup_script(recipes, ["apt"])  # no hf item is applied: nothing to refuse
 
 
+@pytest.mark.parametrize("dest", ["/content//m", "/content/./m", "m", "./m/", "/content/x/../m", "//content/m"])
+def test_spellings_of_one_dest_folder_are_one_link(dest: str) -> None:
+    with pytest.raises(SchuColabError, match="would both be linked as /content/m/f.bin;"):
+        setupscript.setup_script([Recipe("a", hf=(HfItem("o/m", "f.bin", "/content/m"),)),
+                                  Recipe("b", hf=(HfItem("p/n", "f.bin", dest),))])
+
+
 def test_the_same_link_and_target_twice_is_not_an_error() -> None:
     setupscript.setup_script([Recipe("a", hf=(HfItem("o/m", "f.bin", "/content/m/"),
                                               HfItem("o/m", "f.bin", "/content/m"), HfItem("o/m", "f.bin")))])
+    setupscript.setup_script([Recipe("a", hf=(HfItem("o/m", "a/f.bin", "/content/m"),)),
+                              Recipe("b", hf=(HfItem("o/m", "./a/f.bin", "m/"),)),
+                              Recipe("c", hf=(HfItem("o/m", "a//f.bin", "/content/./m"),))])
 
 
 # -- presets ----------------------------------------------------------------------------------------
@@ -368,8 +379,8 @@ def test_a_real_folder_where_the_link_goes_fails_the_item_and_a_stale_link_is_re
                                   {"repo": "o/open", "file": "vae/v.safetensors", "dest": str(models)}]}, "t")
     blocked = _apply(vm, recipe)
     assert blocked.returncode == 1 and _states(blocked)["hf o/whole"] == "failed"
-    assert (f"cannot link {models / 'whole'}: a real folder of that name is in the way; move or delete it, or give "
-            "the item another dest") in blocked.stdout
+    assert (f"cannot link {models / 'whole'}: a real file or folder of that name is in the way; move or delete it, "
+            "or give the item another dest") in blocked.stdout
     assert sorted(path.name for path in (models / "whole").iterdir()) == ["own.txt"]  # nothing nested
     assert not (vm["root"] / "markers" / item_key("hf", recipe.hf[0])).exists()
 
@@ -384,6 +395,31 @@ def test_a_real_folder_where_the_link_goes_fails_the_item_and_a_stale_link_is_re
     assert (models / "whole").is_symlink() and (models / "whole").resolve() == hf / "o" / "whole"
     assert (models / "v.safetensors").resolve() == hf / "o" / "open" / "vae" / "v.safetensors"
     assert not (hf / "o" / "whole" / "whole").exists()
+
+
+def test_a_real_file_where_the_link_goes_is_kept_and_fails_the_item(vm: dict[str, Path]) -> None:
+    models = vm["root"] / "models"
+    models.mkdir()
+    (models / "v.safetensors").write_text("copied by hand\n", encoding="utf-8")
+    recipe = parse_recipe({"hf": [{"repo": "o/open", "file": "vae/v.safetensors", "dest": str(models)}]}, "t")
+    result = _apply(vm, recipe)
+    assert result.returncode == 1 and _states(result)["hf o/open/vae/v.safetensors"] == "failed"
+    assert (f"cannot link {models / 'v.safetensors'}: a real file or folder of that name is in the way; move or "
+            "delete it, or give the item another dest") in result.stdout
+    assert not (models / "v.safetensors").is_symlink()
+    assert (models / "v.safetensors").read_text(encoding="utf-8") == "copied by hand\n"
+    assert not (vm["root"] / "markers" / item_key("hf", recipe.hf[0])).exists()
+
+
+def test_another_ln_failure_shows_lns_own_error_only(vm: dict[str, Path]) -> None:
+    models = vm["root"] / "models"
+    models.mkdir()
+    (vm["bin"] / "ln").write_text("#!/bin/bash\necho \"ln: failed to create symbolic link: Permission denied\" >&2\n"
+                                  "exit 1\n", encoding="utf-8")
+    (vm["bin"] / "ln").chmod(0o755)
+    result = _apply(vm, parse_recipe({"hf": [{"repo": "o/open", "file": "f.bin", "dest": str(models)}]}, "t"))
+    assert result.returncode == 1 and _states(result)["hf o/open/f.bin"] == "failed"
+    assert "Permission denied" in result.stderr and "in the way" not in result.stdout + result.stderr
 
 
 def _states(result: subprocess.CompletedProcess[str]) -> dict[str, str]:

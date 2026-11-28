@@ -17,7 +17,8 @@ for a dataset) and fails unless ``gated`` is ``false``; downloads run with every
 removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``), into ``HF_DIR/<repo>`` (``HF_DIR/datasets/<repo>``),
 one file or, without ``file``, the whole repo; whole repos download before single files, so an emptied
 repo folder is filled again by its whole-repo item, not first by a file item of that repo. The link in
-``dest`` is made with ``ln -sfnT``: an old link is replaced, a real folder of that name fails the item.
+``dest`` is made with ``ln -sfnT``: an old link is replaced; a real file or folder of that name fails the item
+and is kept.
 Two ``hf`` items whose links in ``dest`` would have the same path but different targets are an error
 before any script is made (:func:`check_hf_links`).
 
@@ -36,6 +37,7 @@ unpack failed is kept and used by the next run without downloading again.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 from collections.abc import Sequence
@@ -44,6 +46,7 @@ from typing import Any
 
 from schu_colab.errors import SchuColabError
 from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, UrlItem, describe, item_key, url_name
+from schu_colab.ssh import DEFAULT_CWD
 
 #: Where the item markers and the Hugging Face downloads live on the VM.
 MARKERS = "/content/.schu-colab/setup"
@@ -56,7 +59,7 @@ CURL = "curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 120 --re
 ZSTD_MAGIC = "28b52ffd"
 #: The pip spec installed when ``hf`` or the xet transfer is missing.
 HF_TOOL = "huggingface_hub[hf_xet]"
-#: requirements.txt lines left out so Colab's torch is kept.
+#: requirements.txt lines left out so pip does not reinstall Colab's torch, torchvision and torchaudio.
 TORCH_LINES = r"^\s*(torch|torchvision|torchaudio)\s*([<>=~!;\[]|$)"
 
 #: Run as ``python3 -c GATE URL REPO``: exit 0 only when the repo's API answer says ``"gated": false``.
@@ -186,17 +189,26 @@ def hf_check(item: HfItem, hf_dir: str = HF_DIR) -> str:
     return f"{item.dest.rstrip('/')}/{(item.file or item.repo).rsplit('/', 1)[-1]}"
 
 
+def _vm_path(path: str) -> str:
+    """``path`` as one spelling: relative to the job's folder (:data:`schu_colab.ssh.DEFAULT_CWD`), without
+    ``.``, ``..``, doubled or trailing slashes."""
+    normal = posixpath.normpath(posixpath.join(DEFAULT_CWD, path))
+    return "/" + normal.lstrip("/")
+
+
 def check_hf_links(items: Sequence[Item], hf_dir: str = HF_DIR) -> None:
     """Raise :class:`SchuColabError` when two ``hf`` items among ``items`` would make the same link in their
-    ``dest`` point at different downloads (the later one would replace the earlier, and both keep markers)."""
+    ``dest`` point at different downloads (the later one would replace the earlier, and both keep markers).
+    Links and targets are compared as :func:`_vm_path` spells them, so ``/content/m``, ``/content//m``,
+    ``/content/./m`` and the relative ``m`` are one folder, and ``a/f.bin`` and ``./a/f.bin`` one file."""
     links: dict[str, Item] = {}
     for item in items:
         if not isinstance(item.entry, HfItem) or not item.entry.dest:
             continue
-        link = hf_check(item.entry, hf_dir)
+        link = _vm_path(hf_check(item.entry, hf_dir))
         other = links.setdefault(link, item)
         assert isinstance(other.entry, HfItem)
-        if hf_path(other.entry, hf_dir) != hf_path(item.entry, hf_dir):
+        if _vm_path(hf_path(other.entry, hf_dir)) != _vm_path(hf_path(item.entry, hf_dir)):
             raise SchuColabError(f"the hf items {other.label!r} and {item.label!r} would both be linked as {link}; "
                                  "give one of them another dest", "schu-colab setup --help")
 
@@ -218,13 +230,14 @@ def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
         wrote,
     ]
     if item.dest:
-        link = hf_check(item, hf_dir)
-        # -T: a real folder at the link path fails the item instead of getting the link inside it
+        link = shlex.quote(hf_check(item, hf_dir))
         lines.append(f"mkdir -p {shlex.quote(item.dest)} || return")
-        lines.append(f"ln -sfnT {path} {shlex.quote(link)} || {{ echo "
-                     + shlex.quote(f"cannot link {link}: a real folder of that name is in the way; move or delete "
-                                   "it, or give the item another dest")
-                     + "; return 1; }")
+        lines.append(f"if [ -e {link} ] && [ ! -L {link} ]; then echo "
+                     + shlex.quote(f"cannot link {hf_check(item, hf_dir)}: a real file or folder of that name is in "
+                                   "the way; move or delete it, or give the item another dest")
+                     + "; return 1; fi")
+        # -T: never a link inside a folder that appeared after the check
+        lines.append(f"ln -sfnT {path} {link} || return")
     return lines
 
 

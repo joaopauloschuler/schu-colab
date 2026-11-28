@@ -114,7 +114,9 @@ def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (),
 
 def gather(paths: Sequence[str | Path], preset_names: Sequence[str], nodes: Sequence[str] = ()) -> list[Recipe]:
     """The presets (in the order given) and then the recipe files; ``nodes`` go to the presets that take
-    ``--nodes`` (``comfyui``)."""
+    ``--nodes`` (``comfyui``). An unknown preset name is an error before anything else is read."""
+    for name in preset_names:
+        presets.registered(name)
     takers = presets.taking(presets.NODES)
     if nodes and not set(preset_names) & set(takers):
         raise presets.nodes_error()
@@ -148,9 +150,9 @@ def _print_now(line: str) -> None:
 
 def _run_setup(args: argparse.Namespace) -> dict[str, Any]:
     from schu_colab.ssh import Session
-    session = Session(args.name)
     recipes = gather(args.recipes, args.preset or [], [word for group in args.nodes or [] for word in group.split(",")
                                                        if word])
+    session = Session(args.name)
     report = setup(session, recipes, args.only or (), args.force, session.say if args.json else _print_now)
     return {"command": "setup", "ok": report.ok, **report.as_dict()}
 
@@ -172,8 +174,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "recipes/example.yaml. `schu-colab presets` lists the presets, what each installs and its options.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")
-    parser.add_argument("--preset", action="append", choices=presets.PRESETS,
-                        help="a recipe shipped with schu-colab (repeatable; `schu-colab presets` lists them)")
+    parser.add_argument("--preset", action="append", metavar="P",
+                        help=f"a recipe shipped with schu-colab: {', '.join(presets.PRESETS)} (repeatable; "
+                             "`schu-colab presets` lists them)")
     parser.add_argument(presets.NODES.flag, action="append", metavar=presets.NODES.value,
                         help=f"{presets.NODES.description} (with --preset {' or '.join(presets.taking(presets.NODES))})")
     parser.add_argument("--only", action="append", choices=SECTIONS, metavar="SECTION",
