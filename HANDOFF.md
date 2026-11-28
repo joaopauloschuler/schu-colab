@@ -589,3 +589,65 @@ raises any other `OSError`. `process_is_keepalive` needs NAME right after `keepa
 the missed slots instead of running them back to back. SIGKILL goes to the process group when the
 keepalive leads one. `tests/conftest.py` refuses any `python -m schu_colab keepalive ...` child. 23
 new tests; `pytest -q` 235 passed in 8.3 s.
+
+## Step 11 — url recipe section
+
+**Built.** A recipe section `url`: items `{url, dest, sha256, extract}`. Each is downloaded on the VM
+with `curl -fsSL --retry 5 --retry-delay 5 -C -`, checked with `sha256sum`, unpacked into `dest` and
+marked done. The `url` items run in the same background subshell as the `hf` items (after them, one
+at a time), beside `apt`/`pip`/`git`; the script waits for that subshell (`wait "$DOWNLOADS"`) before
+the `run` lines. `--only url` works through `SECTIONS`; the timing table has one row `url <file name>`
+per item.
+
+**Files.** `src/schu_colab/{recipes,setupscript,machine_setup,__init__}.py`, `tests/test_setup_url.py`
+(new, 30 tests), `recipes/example.yaml`, `README.md`, `AGENTS.md` and `src/schu_colab/data/AGENTS.md`,
+`tasklist.md`.
+
+**Interfaces.** `schu_colab.UrlItem(url, dest, sha256, extract)` (all four required) and
+`Recipe.url`. In `recipes`: `SECTIONS` is `("apt", "pip", "git", "hf", "url", "run")`, `URL_KEYS`,
+`EXTRACTS`, `TAR_SUFFIXES`, `url_name(url)` (the percent-decoded last path segment),
+`default_extract(name)`; `item_key`/`describe` take a `UrlItem` (`url data.tar.gz`). In `setupscript`:
+`url_check(item)` (the path that must exist for a skip). `setup_script` has no new parameter.
+
+**Rules, checked by `parse_recipe`.** `url` starts with `https://`, has no white space and ends in a
+file name; `dest` starts with `/` and has no `..`; `sha256` is required, 64 hex characters (upper case
+accepted, stored lower case); `extract` is `tar|zip|gz|none`, by default `tar` for `.tar`, `.tar.gz`,
+`.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst`, `zip` for `.zip`, `gz` for another `.gz`, else `none`
+(case-insensitive). A `UrlItem` built in Python is used as it is (no checks).
+
+**Decisions.**
+- **Where the archive lives:** `DEST/.schu-colab-<item_key>.download`, so `extract: none` is a rename
+  on the same file system and there is never a second copy in another folder. After a good unpack it
+  is deleted (`tar`, `zip`, `gz`) or renamed to `DEST/<name>` (`none`). On a checksum mismatch it is
+  deleted, the item prints `sha256 mismatch for NAME: expected X, got Y (download removed)` and fails
+  (no marker; the other downloads go on; `run` lines blocked; `SETUP FAILED`, exit 1). When `curl`
+  fails, the partial file stays and the next run resumes it (`-C -`). When the unpack fails, the
+  verified file stays and the next run hashes it and unpacks it without downloading again.
+- **zip uses `python3 -m zipfile -e`, not `unzip`.** python3 is on every Colab VM and the script needs
+  it already (the `hf` gate); whether `unzip` is on the Colab image was not checked in this step (no
+  real Colab call). zipfile also keeps members inside `dest`. Cost: Unix file modes in a zip are not
+  restored (an executable from a zip loses its `x` bit); a tool shipped as a tar keeps them.
+- `tar -xf` detects the compression itself; `.tar.zst` needs the `zstd` program on the VM (add
+  `apt: [zstd]`), which was not checked on Colab. `gz` writes `DEST/<name without .gz>` with
+  `gunzip -c` and removes a half-written output on failure.
+- Skip check: the marker and `dest` for `tar`/`zip`; the marker and `DEST/<name>` (or
+  `DEST/<name without .gz>`) for `none`/`gz`, so a deleted file is fetched again. `--force` runs the
+  item again (download, check, unpack over what is there).
+- `curl --retry 5` retries only what curl calls transient (timeouts, HTTP 408/429/5xx), not a 404.
+- **Deviation, Step 7 fix:** `git` items now always clone `--no-checkout` beside `dest`, move `.git`
+  in and `reset --hard`. The old code checked "folder empty?" and then ran `git clone DEST`; a
+  background `hf` link (or now a `url` unpack) could create the folder between the two, and `git
+  clone` failed with exit 128. Seen once in 13 runs of `test_script_installs_then_skips_then_forces`
+  on a loaded machine; after the fix 12 runs of `tests/test_setup.py tests/test_setup_url.py` passed.
+- Tests build `UrlItem` directly with `file://` URLs (the `https://` rule stays in the parser), and
+  run the real `curl` through a wrapper first on `PATH` that exits 99 on any `http://`, `https://` or
+  `ftp://` argument. `tests/conftest.py` is unchanged: the new code keeps no local state paths, and
+  `curl` is started only by the test's `bash`.
+
+**Known gaps.** No real Colab run: `curl`, `sha256sum`, `tar` and python3 zipfile on the Colab image,
+a real https download, redirects and resume over HTTP were not tried (resume was tried with
+`file://` only). The `url` items download one after another after the `hf` items, not in parallel.
+`recipes/example.yaml` has only a commented `url` example (no file with a verified hash to fetch).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q`: 265 passed in 41.2 s (load average 5 from
+other jobs on this machine; `tests/test_setup_url.py` alone: 30 passed in 0.8 s).

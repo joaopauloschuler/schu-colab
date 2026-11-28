@@ -6,5 +6,6 @@ pip: ["huggingface_hub[hf_xet]"]
 git: []   # e.g. {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
 hf:
   - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
+url: []   # e.g. {url: https://example.org/data.tar.gz, dest: /content/data, sha256: <sha256sum of the file>}
 run:
   - ls -laL /content/ComfyUI/models/vae

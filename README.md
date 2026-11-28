@@ -231,23 +231,33 @@ git:
   - {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
 hf:   # ungated Hugging Face files, no token
   - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
+url:  # https archives, sha256 required; extract: tar|zip|gz|none (default from the file name)
+  - {url: https://example.org/data.tar.gz, dest: /content/data, sha256: <64 hex>}
 run:
   - ls -laL /content/ComfyUI/models/vae
 ```
 
 `setup` sends one bash script and runs it as the detached job `setup-<recipe names>` (presets
-first, then the files; an identical item appears once). The `hf` downloads run in the background
+first, then the files; an identical item appears once). The `hf` and `url` downloads run in the background
 while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). A
 `git` item with `requirements: true` installs `DEST/requirements.txt` without its torch lines
 (Colab's torch is kept); a folder that already holds files gets the clone around them. An `hf` file
 goes to `/content/hf/<repo>/<file>` and `dest` (a folder) gets a symlink to it; the item fails
 unless `https://huggingface.co/api/models/<repo>` says `"gated": false`, and downloads run with
-every token variable removed (`hf download`, xet transfer).
+every token variable removed (`hf download`, xet transfer). A `url` item is downloaded with `curl`
+(fails on an HTTP error, follows redirects, retries, resumes) to a hidden file in `dest`, checked with
+`sha256sum` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked into
+`dest` (`tar -xf`; `python3 -m zipfile -e`, which keeps no file modes; `gunzip` to
+`dest/<name without .gz>`) and deleted, or with `extract: none` moved to `dest/<name>`. `extract`
+defaults to `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`, `.tar.zst` (needs `zstd` on
+the VM), `zip` for `.zip`, `gz` for another `.gz`, else `none`. `url` must start with `https://`,
+`dest` must be an absolute folder.
 
 Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT`; `setup` prints those lines
 as they come (`job logs --from`) and ends with a table of each item's start offset and seconds. A
 finished item leaves a marker in `/content/.schu-colab/setup/` (a hash of the item), so the same
-command again skips what is done (a `git` or `hf` item also needs its clone or file still there);
+command again skips what is done (a `git`, `hf` or `url` item also needs its clone, file or unpacked
+`dest` still there);
 `--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
 the last log lines. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the `--nodes` in its
 `custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and EGL vendor

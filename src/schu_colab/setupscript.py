@@ -1,18 +1,25 @@
 """The bash script that applies recipes on the VM, and the timing lines it logs.
 
 Order: the ``hf`` CLI first (``huggingface_hub[hf_xet]`` when ``hf`` or the xet transfer is
-missing), then the ``hf`` downloads start in the background while ``apt``, ``pip`` and ``git``
-run; then the script waits for the downloads and runs the ``run`` lines in order (not after an
-earlier failure). ``apt`` and ``pip`` install every package not done before in one call.
+missing), then the ``hf`` and then the ``url`` downloads start in one background subshell while
+``apt``, ``pip`` and ``git`` run; then the script waits for the downloads and runs the ``run`` lines
+in order (not after an earlier failure). ``apt`` and ``pip`` install every package not done before in one call.
 
 Every item logs ``### HH:MM:SS +Ns VERB WHAT`` lines (:func:`parse_timings` reads them back):
 ``start``, ``done WHAT in Ns``, ``FAILED WHAT in Ns (exit N)``, ``skip WHAT (done before)`` and
 ``blocked WHAT (an earlier item failed)``; the last line is ``SETUP DONE in Ns`` or ``SETUP FAILED
 in Ns (N failed)`` (exit 1). A finished item writes its marker ``MARKERS/<item_key>``; with a marker
-(and, for ``git`` and ``hf``, the clone or file still there) it is skipped unless ``force``.
+(and, for ``git``, ``hf`` and ``url``, the clone, file or ``dest`` still there) it is skipped unless ``force``.
 
 An ``hf`` item first asks ``https://huggingface.co/api/models/<repo>`` and fails unless ``gated``
 is ``false``; downloads run with every token variable removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``).
+
+A ``url`` item downloads with ``curl`` (fail on an HTTP error, follow redirects, retry, resume) to
+``DEST/.schu-colab-<item_key>.download``, checks it with ``sha256sum`` (a mismatch prints both
+hashes, deletes the file and fails the item), then unpacks it into ``DEST`` (``tar -xf``,
+``python3 -m zipfile -e``, ``gunzip`` to ``DEST/<name without .gz>``) and deletes it, or with
+``extract: none`` renames it to ``DEST/<name>``. A verified download whose unpack failed is kept
+and used by the next run without downloading again.
 """
 
 from __future__ import annotations
@@ -23,7 +30,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, describe, item_key
+from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, UrlItem, describe, item_key, url_name
 
 #: Where the item markers and the Hugging Face downloads live on the VM.
 MARKERS = "/content/.schu-colab/setup"
@@ -99,7 +106,7 @@ class Item:
     """One item to apply: its ``section``, the entry itself, its marker ``key`` and its ``label``."""
 
     section: str
-    entry: str | GitItem | HfItem
+    entry: str | GitItem | HfItem | UrlItem
     key: str
     label: str
 
@@ -125,11 +132,11 @@ def _git_body(item: GitItem) -> list[str]:
     dest = shlex.quote(item.dest)
     url = shlex.quote(item.url)
     lines = [f"local d={dest} t",
-             # a folder that already holds files (an hf link made first) gets the clone's .git and its files
-             'if [ ! -d "$d/.git" ] && [ -n "$(ls -A "$d" 2>/dev/null)" ]; then',
-             f'  t=$(mktemp -d "$(dirname "$d")/.clone.XXXXXX") && git clone -q --no-checkout {url} "$t/c" && mv "$t/c/.git" "$d/.git" '
-             '&& rm -rf "$t" && git -C "$d" reset -q --hard || return',
-             f'elif [ ! -d "$d/.git" ]; then git clone -q {url} "$d" || return; fi']
+             # cloned beside and moved in: the background downloads may put files into the folder at any time
+             'if [ ! -d "$d/.git" ]; then',
+             f'  mkdir -p "$d" && t=$(mktemp -d "$(dirname "$d")/.clone.XXXXXX") && git clone -q --no-checkout {url} "$t/c" '
+             '&& mv "$t/c/.git" "$d/.git" && rm -rf "$t" && git -C "$d" reset -q --hard || return',
+             "fi"]
     if item.ref:
         ref = shlex.quote(item.ref)
         lines.append(f'if git -C "$d" fetch -q origin {ref}; then git -C "$d" checkout -q FETCH_HEAD; '
@@ -166,6 +173,40 @@ def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
     return lines
 
 
+def url_check(item: UrlItem) -> str:
+    """The path that proves ``item`` is still there: ``dest`` for an unpacked archive, else the file in it."""
+    name = url_name(item.url)
+    if item.extract == "none":
+        return f"{item.dest.rstrip('/')}/{name}"
+    if item.extract == "gz":
+        return f"{item.dest.rstrip('/')}/{name[:-3] if name.lower().endswith('.gz') else name}"
+    return item.dest
+
+
+def _url_body(item: UrlItem, key: str) -> list[str]:
+    dest = item.dest.rstrip("/") or "/"
+    name = url_name(item.url)
+    part = shlex.quote(f"{dest}/.schu-colab-{key}.download")
+    unpack = {"tar": 'tar -xf "$f" -C "$d" && rm -f "$f"',
+              "zip": 'python3 -m zipfile -e "$f" "$d" && rm -f "$f"',
+              "gz": f'{{ gunzip -c "$f" > {shlex.quote(url_check(item))} && rm -f "$f"; }} '
+                    f'|| {{ rm -f {shlex.quote(url_check(item))}; return 1; }}',
+              "none": f'mv -f "$f" {shlex.quote(url_check(item))}'}[item.extract]
+    return [
+        f"local d={shlex.quote(dest)} f={part} want={shlex.quote(item.sha256)} got=",
+        'mkdir -p "$d" || return',
+        # a verified download left by a failed unpack is used again; a partial one is resumed
+        '[ -f "$f" ] && got=$(sha256sum "$f" | cut -d " " -f 1)',
+        'if [ "$got" != "$want" ]; then',
+        f'  curl -fsSL --retry 5 --retry-delay 5 -C - -o "$f" {shlex.quote(item.url)} || return',
+        '  got=$(sha256sum "$f" | cut -d " " -f 1) || return',
+        "fi",
+        f'if [ "$got" != "$want" ]; then echo {shlex.quote(f"sha256 mismatch for {name}:")} "expected $want, got $got '
+        '(download removed)"; rm -f "$f"; return 1; fi',
+        unpack,
+    ]
+
+
 def _function(name: str, body: Sequence[str]) -> str:
     return "\n".join([f"{name}() {{", *(f"  {line}" for line in body), "}"])
 
@@ -190,25 +231,30 @@ def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: boo
     head = HEAD.format(markers=shlex.quote(markers), hf_dir=shlex.quote(hf_dir), force=int(force),
                        torch=shlex.quote(TORCH_LINES))
     lines = [head]
+    downloads = []
     if by_section["hf"]:
         lines += [f"GATE={shlex.quote(GATE)}",
                   _function("hf_tool", [f"command -v hf >/dev/null && python3 -c 'import hf_xet' 2>/dev/null && return 0",
                                         f"pip install -q -U {shlex.quote(HF_TOOL)} || command -v hf >/dev/null"]),
                   's=$(date +%s); stamp "start hf tool"; hf_tool; stamp "done hf tool in $(took $s)"']
-        downloads = []
         for index, item in enumerate(by_section["hf"]):
             assert isinstance(item.entry, HfItem)
             lines.append(_function(f"hf_{index}", _hf_body(item.entry, hf_dir, hf_api)))
             downloads.append(_item_line(item, f"hf_{index}", hf_check(item.entry, hf_dir)))
-        lines.append("( " + "\n  ".join(downloads) + "\n) &\nHF_PID=$!")
+    for index, item in enumerate(by_section["url"]):
+        assert isinstance(item.entry, UrlItem)
+        lines.append(_function(f"url_{index}", _url_body(item.entry, item.key)))
+        downloads.append(_item_line(item, f"url_{index}", url_check(item.entry)))
+    if downloads:
+        lines.append("( " + "\n  ".join(downloads) + "\n) &\nDOWNLOADS=$!")
     lines += _batch("apt", by_section["apt"], "apt_install")
     lines += _batch("pip", by_section["pip"], "pip_install")
     for index, item in enumerate(by_section["git"]):
         assert isinstance(item.entry, GitItem)
         lines.append(_function(f"git_{index}", _git_body(item.entry)))
         lines.append(_item_line(item, f"git_{index}", f"{item.entry.dest}/.git"))
-    if by_section["hf"]:
-        lines.append('stamp "waiting for the hf downloads"; wait "$HF_PID"')
+    if downloads:
+        lines.append('stamp "waiting for the downloads"; wait "$DOWNLOADS"')
     for index, item in enumerate(by_section["run"]):
         lines.append(_function(f"run_{index}", [f"bash -c {shlex.quote(str(item.entry))}"]))
         lines.append(f'if [ -s "$FAILS" ]; then stamp {shlex.quote(f"blocked {item.label} (an earlier item failed)")}; '

@@ -156,15 +156,16 @@ def _run_setup(args: argparse.Namespace) -> dict[str, Any]:
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab setup``."""
     parser = subparsers.add_parser(
-        "setup", parents=[parent], help="install from recipe files and presets (apt/pip/git/hf/run), idempotent",
+        "setup", parents=[parent], help="install from recipe files and presets (apt/pip/git/hf/url/run), idempotent",
         usage="schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [--nodes OWNER/REPO[@REF],...] "
               "[--only SECTION]... [--force] [--json]",
         description="Apply the presets and then the RECIPE files to the session NAME as one detached job "
-                    "(setup-<names>): apt, pip and git while the Hugging Face downloads run beside them, then the "
+                    "(setup-<names>): apt, pip and git while the Hugging Face and url downloads run beside them, then the "
                     "run lines. Prints the job's ### timing lines as they come and a summary at the end. Items done "
                     "before are skipped (markers in /content/.schu-colab/setup); --force runs them again. A recipe "
                     "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest}; "
-                    "ungated only, no token) and run; see recipes/example.yaml.")
+                    "ungated only, no token), url ({url, dest, sha256, extract}; https only, sha256 required, extract "
+                    "tar, zip, gz or none, default from the file name) and run; see recipes/example.yaml.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")
     parser.add_argument("--preset", action="append", choices=presets.PRESETS,

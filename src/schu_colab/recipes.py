@@ -9,11 +9,17 @@ The format (every key is optional; any other key is an error)::
          requirements: true}            # requirements: pip install DEST/requirements.txt, torch lines left out
     hf:                                 # ungated Hugging Face files, downloaded without a token
       - {repo: unsloth/LTX-2.3-GGUF, file: vae/x.safetensors, dest: /content/ComfyUI/models/vae/}
+    url:                                # https archives, checked with sha256 and unpacked into dest
+      - {url: https://example.org/data.tar.gz, dest: /content/data, sha256: <64 hex>, extract: tar}
     run:                                # shell lines, in order, after everything above
       - nvidia-smi                      # (a first line "# text" labels a multi-line entry)
 
 An ``hf`` file goes to ``/content/hf/<repo>/<file>``; ``dest`` is a folder that gets a symlink to
-it. A relative path is under ``/content``. A JSON file is valid YAML, so ``.json`` recipes load too.
+it. A relative path is under ``/content``. A ``url`` item needs an ``https://`` URL that ends in a
+file name, an absolute ``dest`` folder and the file's ``sha256``; ``extract`` (``tar``, ``zip``, ``gz``
+or ``none``) defaults from the file name: ``.tar``, ``.tar.gz``, ``.tgz``, ``.tar.bz2``, ``.tar.xz``
+and ``.tar.zst`` are ``tar``, ``.zip`` is ``zip``, any other ``.gz`` is ``gz``, the rest ``none``.
+A JSON file is valid YAML, so ``.json`` recipes load too.
 Each entry is one *item*: :func:`item_key` hashes it, and the VM keeps a marker per finished item,
 so a re-run skips what is done (see :mod:`schu_colab.setupscript`).
 """
@@ -26,15 +32,21 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 import yaml
 
 from schu_colab.errors import SchuColabError
 
 #: The sections of a recipe, in the order they appear in the file.
-SECTIONS = ("apt", "pip", "git", "hf", "run")
+SECTIONS = ("apt", "pip", "git", "hf", "url", "run")
 GIT_KEYS = {"url": True, "dest": True, "ref": False, "requirements": False}
 HF_KEYS = {"repo": True, "file": True, "dest": False}
+URL_KEYS = {"url": True, "dest": True, "sha256": True, "extract": False}
+#: How a ``url`` item is unpacked: ``tar -xf``, unzip, ``gunzip``, or the file placed as it is.
+EXTRACTS = ("tar", "zip", "gz", "none")
+TAR_SUFFIXES = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar.zst")
+SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 REPO_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
 APT_PATTERN = re.compile(r"[a-z0-9][a-z0-9+.:=~-]*")
 NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -60,14 +72,27 @@ class HfItem:
 
 
 @dataclass(frozen=True)
+class UrlItem:
+    """One archive: ``url`` downloaded, checked against ``sha256`` (lower-case hex) and unpacked into
+    the folder ``dest`` as ``extract`` (``tar``, ``zip``, ``gz`` or ``none``). :func:`parse_recipe`
+    checks the fields; an item built here directly is used as it is."""
+
+    url: str
+    dest: str
+    sha256: str
+    extract: str
+
+
+@dataclass(frozen=True)
 class Recipe:
-    """A parsed recipe: its ``name`` (the file's stem or the preset's name) and its five sections."""
+    """A parsed recipe: its ``name`` (the file's stem or the preset's name) and its six sections."""
 
     name: str
     apt: tuple[str, ...] = ()
     pip: tuple[str, ...] = ()
     git: tuple[GitItem, ...] = ()
     hf: tuple[HfItem, ...] = ()
+    url: tuple[UrlItem, ...] = ()
     run: tuple[str, ...] = ()
     source: str = field(default="", compare=False)
 
@@ -132,6 +157,43 @@ def _hf(value: Any, source: str, where: str) -> HfItem:
     return HfItem(repo, file, None if dest is None else _text(dest, source, f"{where}.dest"))
 
 
+def url_name(url: str) -> str:
+    """The file name at the end of ``url``'s path (``data.tar.gz``), percent-decoded; empty when there is none."""
+    return unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+
+
+def default_extract(name: str) -> str:
+    """The ``extract`` of a file called ``name`` when the recipe gives none."""
+    lower = name.lower()
+    if lower.endswith(TAR_SUFFIXES):
+        return "tar"
+    if lower.endswith(".zip"):
+        return "zip"
+    if lower.endswith(".gz"):
+        return "gz"
+    return "none"
+
+
+def _url(value: Any, source: str, where: str) -> UrlItem:
+    data = _mapping(value, URL_KEYS, source, where)
+    url = _text(data["url"], source, f"{where}.url")
+    if not url.startswith("https://") or any(char.isspace() for char in url):
+        raise _fail(source, f"{where}.url {url!r} must be an https:// URL without spaces")
+    name = url_name(url)
+    if name in ("", ".", "..") or "/" in name or "\\" in name:
+        raise _fail(source, f"{where}.url {url!r} must end in a file name")
+    dest = _text(data["dest"], source, f"{where}.dest")
+    if not dest.startswith("/") or ".." in dest.split("/"):
+        raise _fail(source, f"{where}.dest {dest!r} must be an absolute folder path like /content/data")
+    sha256 = data["sha256"]
+    if not isinstance(sha256, str) or not SHA256_PATTERN.fullmatch(sha256):
+        raise _fail(source, f"{where}.sha256 must be the file's SHA-256 as 64 hex characters (sha256sum FILE)")
+    extract = data.get("extract", default_extract(name))
+    if extract not in EXTRACTS:
+        raise _fail(source, f"{where}.extract {extract!r} is not one of {', '.join(EXTRACTS)}")
+    return UrlItem(url, dest, sha256.lower(), extract)
+
+
 def _list(value: Any, source: str, section: str) -> list[Any]:
     if not isinstance(value, list):
         raise _fail(source, f"{section} must be a list, not {type(value).__name__}")
@@ -158,6 +220,8 @@ def parse_recipe(data: Any, name: str, source: str = "recipe") -> Recipe:
                                                                                         source, "git"))),
         hf=tuple(_hf(item, source, f"hf[{index}]") for index, item in enumerate(_list(data.get("hf", []),
                                                                                      source, "hf"))),
+        url=tuple(_url(item, source, f"url[{index}]") for index, item in enumerate(_list(data.get("url", []),
+                                                                                       source, "url"))),
         run=_strings(data.get("run", []), source, "run"),
         source=source,
     )
@@ -177,20 +241,22 @@ def load_recipe(path: str | Path) -> Recipe:
     return parse_recipe(data, path.stem, str(path))
 
 
-def item_key(section: str, item: str | GitItem | HfItem) -> str:
+def item_key(section: str, item: str | GitItem | HfItem | UrlItem) -> str:
     """The marker name of one item: a short SHA-256 of its section and fields."""
     fields = item if isinstance(item, str) else asdict(item)
     text = json.dumps([section, fields], sort_keys=True, ensure_ascii=False)
     return f"{section}-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
 
 
-def describe(section: str, item: str | GitItem | HfItem) -> str:
+def describe(section: str, item: str | GitItem | HfItem | UrlItem) -> str:
     """A short label for one item (``hf unsloth/X/vae/a.safetensors``), as the log and the summary show it.
     A ``run`` line whose first line is a ``# comment`` is labelled by that comment."""
     if isinstance(item, GitItem):
         return f"git {item.url.rstrip('/').removesuffix('.git').rsplit('/', 1)[-1]}"
     if isinstance(item, HfItem):
         return f"hf {item.repo}/{item.file}"
+    if isinstance(item, UrlItem):
+        return f"url {url_name(item.url)}"
     first = item.strip().splitlines()[0]
     line = first.lstrip("#").strip() if first.startswith("#") else " ".join(item.split())
     return f"{section} {line if len(line) <= 60 else line[:57] + '...'}"

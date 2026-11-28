@@ -28,3 +28,15 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `--stop`, `--foreground`: a local background process with one tiny `colab exec` per idle round so
   Colab does not end a session used only over SSH; `stop NAME` ends it; `list` shows it. Not run on
   a real session yet.
+- [x] **Step 11 — `url` recipe section.** `url` items `{url, dest, sha256, extract}` in a recipe:
+  `https://` only, `sha256` required, downloaded in the background with the `hf` items, verified
+  with `sha256sum`, unpacked into `dest` (`tar`, `zip`, `gz` or `none`; default from the file
+  name), marker only after a verified unpack, run again when `dest` is missing. `--only url`.
+- [ ] **Step 12 — dataset repos in `hf`.** `hf` items take `type: model|dataset` (default
+  `model`) and `file` is optional (a whole repo, for models and datasets). Datasets use the
+  `/api/datasets/` gate check and `--repo-type dataset` and land in `/content/hf/datasets/<repo>/`.
+  An item without `type` keeps its marker key, so installed files are not fetched again.
+- [ ] **Step 13 — `schu-colab presets`.** A `description` on `Recipe` (YAML key `description:`,
+  set on the shipped presets); `schu-colab presets [NAME]` lists name, description, options and
+  what each installs, with `--json`; no session and no Colab call. The "no preset" error of
+  `setup` names `schu-colab presets` as the next command.
