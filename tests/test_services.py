@@ -238,14 +238,15 @@ def test_a_forward_that_fails_after_the_service_is_up_says_it_runs(monkeypatch: 
     monkeypatch.setattr(forwards, "port_free", lambda port, bind: True)
 
     def refused(session: Any, port: int, local: Any, bind: str) -> int:
-        raise SchuColabError("cannot forward 0.0.0.0:8188:127.0.0.1:8188 over the master of sc6: refused", "x")
+        raise SchuColabError("cannot forward 0.0.0.0:8188:127.0.0.1:8188 over the master of sc6: refused",
+                             "schu-colab forward sc6 --list")
 
     monkeypatch.setattr(forwards, "forward", refused)
     with pytest.raises(SchuColabError, match="service svc-8188 answers on port 8188 of sc6 and goes on running, but the "
                                              "forward failed: cannot forward .*`schu-colab job kill sc6 svc-8188` "
                                              "stops the service") as error:
         services.serve(Vm(), "x", 8188, forward=True, bind="0.0.0.0", sleep=clock.sleep, clock=lambda: clock.now)
-    assert error.value.next_command == "schu-colab forward sc6 8188 --bind 0.0.0.0"
+    assert error.value.next_command == "schu-colab forward sc6 --list"
 
 
 def test_serve_with_forward_makes_no_forward_when_the_port_never_answers(

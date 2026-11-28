@@ -333,7 +333,7 @@ def test_apt_with_and_without_recommends_runs_one_update_and_two_installs(apt_vm
     assert run.returncode == 0 and calls == [] and "skip apt zip (done before)" in run.stdout
 
 
-def test_a_package_done_without_recommends_installs_again_with_them(apt_vm: dict[str, Path]) -> None:
+def test_a_package_done_without_recommends_is_installed_again_with_the_recommends_flag(apt_vm: dict[str, Path]) -> None:
     run, calls = _apply_apt(apt_vm, Recipe("old", apt=("fpc", "zip")))
     assert run.returncode == 0 and calls[-1] == "apt-get install -y -qq --no-install-recommends fpc zip"
     run, calls = _apply_apt(apt_vm, presets.lazarus())

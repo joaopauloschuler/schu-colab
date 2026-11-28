@@ -164,7 +164,7 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
                 raise SchuColabError(f"service {name} answers on port {port} of {session.name} and goes on running, "
                                      f"but the forward failed: {error.message}; `schu-colab job kill {session.name} "
                                      f"{name}` stops the service",
-                                     f"schu-colab forward {session.name} {port} --bind {bind}") from None
+                                     error.next_command) from None
             return replace(service, local=local, bind=bind)
         if not service.job.running:
             raise _ended(session, service)

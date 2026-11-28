@@ -973,7 +973,8 @@ and `--nodes` refused with lazarus.
   recipe asks for with recommends and another without is one item with recommends (`merged_items`), and its
   success also writes the plain key, so a later plain setup skips it; a plain marker never counts for one with
   recommends. Labels: `apt NAME (with recommends)` (listing and log), batch line `apt with recommends ...`.
-- Found live: apt adds no recommends to a package already installed, so the first try on `sc-test` (where
+- (The step this entry describes was removed in the Step 15 review fixes.) Found live: apt adds no
+  recommends to a package already installed, so the first try on `sc-test` (where
   Step 14 had installed the 7 without them) ran `--install-recommends` in 4 s and installed nothing
   (`gdb` still missing). `apt-get -s --reinstall --install-recommends` lists only the 7, `--fix-policy` 304
   packages system-wide. So `apt_install_recommends` records which asked packages were installed before
@@ -1112,8 +1113,8 @@ compared the record, the "already forwarded" message and the `serve` fake's sign
 3. `serve(forward=True)` checks first that the bind address exists here (`forwards.check_address_here`,
    `port_free(0, bind)`: the kernel picks a port, released at once), so the error comes before the job
    starts. A forward that fails after the port answers raises `service S answers on port P of NAME and goes
-   on running, but the forward failed: ...; `schu-colab job kill NAME S` stops the service`, next
-   `schu-colab forward NAME P --bind B`.
+   on running, but the forward failed: ...; `schu-colab job kill NAME S` stops the service`, with the
+   next command of the forward's own error (a cancel, a `--local` port).
 4. `check_bind` refuses multicast, `255.255.255.255` and reserved (`240.0.0.0/4`) addresses (`next: ip -4
    addr`); `127.0.0.2` stays accepted as loopback.
 5. `port_free`: `EACCES` raises `listening on port P here needs root (ports below 1024); give a --local port
@@ -1132,3 +1133,16 @@ compared the record, the "already forwarded" message and the `serve` fake's sign
    exists); `Session.forward` and `Session.serve` use it. No import cycle (`forwards` already imported `ssh`).
 
 Test after these fixes: `timeout 300 .venv/bin/python -m pytest -q`: 356 passed in 36.5 s.
+
+**After the second review of `2c3d265`** (verdict: fix later is acceptable; 356 passed in 37.4 s):
+- `services.serve`: the error of a forward that fails after the service is up keeps the forward error's
+  own next command (it was always `forward NAME P --bind B`, which repeats the failure when the port is
+  already forwarded on another bind or is below 1024).
+- `tests/test_setup.py`: `test_a_package_done_without_recommends_is_installed_again_with_the_recommends_flag`
+  (the old name claimed the recommended packages arrive; apt adds none to an installed package).
+- Live, final code, a new CPU Standard session `sc-fresh` (created and stopped by the main session,
+  2026-11-28): `setup sc-fresh --preset lazarus` done in 122 s on the VM (124.4 s here); `df -k /` used
+  86088 KiB before and 1986524 KiB after (1900436 KiB, 1.81 GiB); `zip` and `unzip` were in the image,
+  `git-lfs` and `gdb` were not. Afterwards `gdb`, `lazarus-doc-3.0` and the eleven `-dev` libraries named
+  in the Step 14 review are installed, `fpc -iV` 3.2.2, `lazbuild --version` 3.0; the second run skips all
+  7 in 0 s (1.4 s here). The README quotes these numbers.
