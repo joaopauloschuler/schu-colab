@@ -191,9 +191,9 @@ In Python: `Session(NAME).job_start(command, cwd=None, id=None)`, `.job_status(i
 ## Services and port forwards
 
 ```bash
-schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] -- COMMAND...
+schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] [--forward] [--bind ADDRESS] -- COMMAND...
 schu-colab services NAME               # each service: port, job state, answers now, local forward
-schu-colab forward NAME PORT [--local L]   # 127.0.0.1:L here -> 127.0.0.1:PORT on the VM
+schu-colab forward NAME PORT [--local L] [--bind ADDRESS]   # ADDRESS:L here (default 127.0.0.1) -> 127.0.0.1:PORT on the VM
 schu-colab forward NAME PORT --cancel
 schu-colab forward NAME --list
 ```
@@ -203,17 +203,66 @@ polls (0.5 s growing to 2 s, one ssh call each) until `127.0.0.1:PORT` on the VM
 connection, and prints the time that took. A job that ends first fails with its last 20 log lines;
 a port still silent after `--wait` (default 300 s) fails and leaves the job running (`job logs`,
 `job kill` work on it). Serving the same command again while it runs only waits for the port.
+`--forward` then forwards the port as `forward NAME PORT` does, and `--bind ADDRESS` forwards it
+bound to ADDRESS (it implies `--forward`; see the next section).
 
-`forward` adds `-L 127.0.0.1:L:127.0.0.1:PORT` to the session's held SSH master (`ssh -O forward`).
-L defaults to PORT, or the next free port here when PORT is taken; the local side binds only to
-127.0.0.1. The forward lives as long as the master: `stop` ends it, and the master ends by itself
+`forward` adds `-L 127.0.0.1:L:127.0.0.1:PORT` to the session's held SSH master (`ssh -O forward`;
+`-L ADDRESS:L:127.0.0.1:PORT` with `--bind ADDRESS`). L defaults to PORT, or the next free port on
+that address here when PORT is taken (a closed connection still in TIME-WAIT does not count as
+taken: ssh can listen there). By default the local side binds only to 127.0.0.1. One forward per VM
+port: forwarding it again with the same address returns its local port, and with another address
+is an error that names `forward NAME PORT --cancel`; `--cancel` removes it with the `-L` spec it was
+made with. The forward lives as long as the master: `stop` ends it, and the master ends by itself
 after 20 minutes with no ssh call and no open forwarded connection (a listening forward alone does
-not keep it up). `--list` reads a small record next to the master's known_hosts file.
+not keep it up). `--list` reads a small record next to the master's known_hosts file and shows each
+forward's address (`0.0.0.0:8188 -> VM 127.0.0.1:8188`). The JSON result of `forward` and of `serve
+--forward` has `bind`, `url` (to open on this computer), `lan_urls` (`[{"url", "interface"}]`, for
+other computers) and `warning` (null for a 127.x address).
 
-In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None)` and `.services()`
-return `Service` (`.name`, `.port`, `.answers`, `.job`, `.seconds`, `.local`); `.forward(port,
-local=None)` returns the local port, `.unforward(port)` the local port it removed, `.forwards()` a
-list of `Forward(local, remote)`.
+In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None, forward=False,
+bind="127.0.0.1")` and `.services()` return `Service` (`.name`, `.port`, `.answers`, `.job`,
+`.seconds`, `.local`, `.bind`); `.forward(port, local=None, bind="127.0.0.1")` returns the local
+port, `.unforward(port)` the local port it removed, `.forwards()` a list of `Forward(local, remote,
+bind)`.
+
+## Reaching a forwarded service from another computer on the local network
+
+By default a forward listens on 127.0.0.1, so only this computer opens it. To let another computer
+on the same network open a service on the VM (ComfyUI on port 8188, say) through this computer,
+bind the forward to a network address of this computer:
+
+```bash
+schu-colab forward NAME 8188 --bind 0.0.0.0        # every IPv4 address of this computer
+schu-colab forward NAME 8188 --bind 192.168.1.20   # only this address (one of this computer's, see `ip -4 addr`)
+schu-colab serve NAME --port 8188 --cwd /content/ComfyUI --bind 0.0.0.0 -- python main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch
+```
+
+The other computer opens `http://ADDRESS:8188/`, where ADDRESS is this computer's address on that
+network (`http://192.168.1.20:8188/` in the second line). With `0.0.0.0` the command lists the
+addresses of this computer it can read from the kernel (one per interface; `ip -4 addr` shows them
+all), and this computer itself still opens `http://127.0.0.1:8188/`. `--bind` takes an IPv4 address
+of this computer or `0.0.0.0`; a host name, an IPv6 address or an address this computer does not
+have is an error. No `GatewayPorts` setting is needed (ssh honours an explicit bind address), and
+schu-colab changes no ssh configuration, firewall rule or system setting.
+
+**Warning.** The port is then open to every computer that can reach that address, not only yours.
+schu-colab does not protect the forwarded service: ComfyUI has no login, so anyone who reaches it
+can run workflows and code on the VM and spend your compute units. Use it only on a network you
+trust, and only while you need it. A local firewall may still block the port; schu-colab does not
+check or change that. The command prints this warning (and `--json` carries it in `warning`).
+
+Undo it with `schu-colab forward NAME 8188 --cancel` (or `schu-colab stop NAME`, which ends every
+forward of the session).
+
+A safer way needs no `--bind`: when this computer runs an SSH server, the other computer makes its
+own forward to this computer's 127.0.0.1 forward and opens it locally:
+
+```bash
+ssh -L 8188:127.0.0.1:8188 USER@THIS-COMPUTER    # run on the other computer
+# then open http://127.0.0.1:8188 there
+```
+
+Only someone who can log in to this computer reaches the service that way.
 
 ## Setting up a machine from a recipe
 

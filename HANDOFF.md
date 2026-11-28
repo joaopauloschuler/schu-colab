@@ -1003,3 +1003,90 @@ and `--nodes` refused with lazarus.
   Not measured: a fresh VM with the preset (only `--install-recommends`, no extra step).
 - Tests: `timeout 300 .venv/bin/python -m pytest -q`: 319 passed in 22.9 s (6 new in `tests/test_setup.py`;
   the lazarus expectations in `tests/test_setup.py` and `tests/test_presets.py` now carry the recommends).
+
+## Step 15 — bind address for forwards
+
+**Built.** `schu-colab forward NAME PORT [--local L] [--bind ADDRESS]` and `schu-colab serve ... [--forward]
+[--bind ADDRESS]`: the local end of a forward listens on ADDRESS (default `127.0.0.1`), an IPv4 address of
+this computer or `0.0.0.0`. The `-L` spec is `ADDRESS:L:127.0.0.1:P` on the master (`ssh -O forward` /
+`-O cancel`). A bind that is not loopback prints (and puts in JSON) a warning and the URLs other computers
+open. README has the section "Reaching a forwarded service from another computer on the local network".
+
+**Files.** `src/schu_colab/{forwards,services,ssh}.py`, `tests/{conftest,test_forwards,test_services,test_guard}.py`,
+`README.md`, `src/schu_colab/data/AGENTS.md` and `AGENTS.md`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.**
+- `Forward(local, remote, bind="127.0.0.1")`; `as_dict()` and the record file carry `bind` (a record without it
+  reads as `127.0.0.1`).
+- `forwards.forward(session, port, local=None, bind="127.0.0.1", free=None)` (`free` moved after `bind`; it is
+  keyword-only in practice); `forwards.cancel(session, port) -> Forward` (new; `unforward` returns its
+  `.local`); `check_bind(address) -> str`; `is_loopback(bind)`; `port_free(port, bind="127.0.0.1")`;
+  `local_ipv4() -> [(interface, address)]`; `exposure(name, forward, addresses=None) -> {"bind", "url",
+  "lan_urls", "warning"}`; `format_exposure(found) -> list[str]`; constants `ANY` (`0.0.0.0`), `SIOCGIFADDR`.
+- `services.serve(..., wait=None, forward=False, bind="127.0.0.1", sleep=..., clock=...)`; `Service.bind`
+  (and `"bind"` in `as_dict()`); `format_service` shows the bind.
+- `Session.forward(port, local=None, bind="127.0.0.1")`, `Session.serve(..., forward=False, bind="127.0.0.1")`.
+- JSON: `forward` returns `local`, `remote`, `bind`, `url` (for this computer), `lan_urls` (`[{"url",
+  "interface"}]`), `warning` (null for 127.x); `forward --cancel` and `--list` items carry `bind`; `serve
+  --forward/--bind` adds `local`, `bind`, `url`, `lan_urls`, `warning`.
+
+**Decisions.**
+- `serve` made no forward before this step, so "`--bind` on `serve`" needed one: `serve --forward` forwards
+  the answering port (as `forward NAME PORT`), `serve --bind ADDRESS` does it bound to ADDRESS and implies
+  `--forward`. Without either, `serve` is unchanged (prints `next: schu-colab forward ...`). In Python
+  `bind` other than the default without `forward=True` is an error, raised before the job starts.
+- Validation with `ipaddress`: a host name (`localhost` too), IPv6 (also `[..]`) or garbage is an error with
+  `next: ip -4 addr`; IPv6 is refused outright. An IPv4 address this computer does not have is found by the
+  probe (`EADDRNOTAVAIL`) and is an error before any ssh call.
+- GatewayPorts: not set. `man ssh` says an explicit `bind_address` of `-L` overrides the GatewayPorts
+  default, and the live check confirmed it for a mux `-O forward` (LAN address and `0.0.0.0` both
+  listened; the master runs `-F /dev/null` with no GatewayPorts option). Existing masters are unchanged.
+- One forward per VM port (as before). The same VM port with the same bind returns the existing local port;
+  with another bind it is an error `... already forwarded to 127.0.0.1:8188 here; cancel it first`, `next:
+  schu-colab forward NAME PORT --cancel`. `--cancel` uses the recorded spec. `--bind` with `--cancel` or
+  `--list` is an error. Local ports recorded for other forwards are skipped whatever their bind.
+- The probe binds the address that will be bound and now sets `SO_REUSEADDR`, like ssh's listener. Found
+  live: right after a cancel, a TIME-WAIT socket left on `127.0.0.1:8188` by an earlier curl made a plain
+  bind of `0.0.0.0:8188` fail, and `forward --bind 0.0.0.0` moved to 8189 for nothing. With `SO_REUSEADDR` a
+  TIME-WAIT socket no longer counts as taken; a listening socket still does on Linux (tested). This changes
+  the default probe too, only in that case.
+- `0.0.0.0` URLs: `local_ipv4` reads each interface's IPv4 address with `ioctl(SIOCGIFADDR)` (stdlib, no
+  packet leaves the machine; one address per interface, so the text points at `ip -4 addr` for all). The
+  warning says the port is reachable by every computer that reaches that address, that schu-colab does not
+  protect the service (ComfyUI has no login: workflows, code, compute units), that a local firewall may
+  still block the port, and the cancel command. Nothing claims the firewall allows it.
+- `tests/conftest.py` now refuses a socket bind to any IPv4 address other than loopback and `0.0.0.0`
+  (and to host names); `tests/test_guard.py` checks that.
+
+**Live check (`sc-test`, CPU Standard; this computer has `enp0s3` 10.0.2.15/24, a VirtualBox NAT address;
+2026-11-28 ~23:05-23:15 UTC).** Service: `serve sc-test --port 8188 --name live15 --cwd /content/live15/www --
+python3 -m http.server 8188 --bind 127.0.0.1` answered after 1 s; `/content/live15/www/known.txt` holds
+`live15-known-file`. All curls `--max-time 10` to local addresses.
+1. `forward sc-test 8188`: `127.0.0.1:8188 -> VM 127.0.0.1:8188`; `curl http://127.0.0.1:8188/known.txt`
+   printed `live15-known-file` (exit 0); `curl http://10.0.2.15:8188/known.txt` exit 7 (connection refused);
+   `ss -ltn` `127.0.0.1:8188` only.
+2. `forward sc-test 8188 --bind 10.0.2.15` while (1) existed: exit 2, the cancel error. After `--cancel`:
+   `10.0.2.15:8188 -> VM 127.0.0.1:8188` with the warning; LAN curl exit 0 with the file, 127.0.0.1 curl exit 7;
+   `ss -ltn` `10.0.2.15:8188` only.
+3. `--cancel`, then `--bind 0.0.0.0`: first try picked 8189 (the TIME-WAIT finding above); after the probe
+   fix, the same command gave `0.0.0.0:8188`, both curls exit 0 with the file, `ss -ltn` `0.0.0.0:8188`.
+4. `forward sc-test --list`: `0.0.0.0:8188 -> VM 127.0.0.1:8188`; `services sc-test`: `live15 port 8188
+   running answers forwarded to 0.0.0.0:8188`; `--cancel`: `cancelled 0.0.0.0:8188 -> VM 127.0.0.1:8188`; `ss
+   -ltn` no listener on 8180-8189.
+- `serve ... --bind 10.0.2.15` of the running service: answered after 1.2 s, forwarded `10.0.2.15:8188`, LAN
+  curl exit 0; cancelled. `--bind 192.0.2.1`: `error: 192.0.2.1 is not an address of this computer`, `next:
+  ip -4 addr`; `--bind ::1`: the IPv6 error. GatewayPorts was never needed (no process had it in its args).
+- End: `job kill sc-test live15` (exit 143); `forward sc-test --list` `no forwards`; `ss -ltn` no listener
+  on 8100-8199 (left: the system's 22, 53, 631 and three ephemeral 127.0.0.1 ports, none from this step).
+  Left on `sc-test`: `/content/live15/` and the ended job folder `live15`.
+- Not tested: a second computer. "Another computer" was simulated by curl from this computer to its own
+  LAN address; whether another machine on the network reaches it (routing, NAT of the VirtualBox VM, a
+  firewall) is not checked. The `ssh -L` alternative in README was not run.
+
+**Known gaps.** IPv6 bind addresses are refused. `local_ipv4` lists one address per interface. A forward made
+with an address that later leaves the computer (DHCP change) is not noticed until it is cancelled.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q`: 345 passed in 28.3 s (26 new: 18 in
+`tests/test_forwards.py`, 27 there now, counting the parametrised `-L` specs, the validation cases and the
+TIME-WAIT probe; 4 in `tests/test_services.py`; 4 in `tests/test_guard.py`). The three existing tests that
+compared the record, the "already forwarded" message and the `serve` fake's signature now include the bind.

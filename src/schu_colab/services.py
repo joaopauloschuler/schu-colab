@@ -5,6 +5,8 @@
   TCP connection. One ssh call per poll carries the probe and the job's status. A job that ends
   before its port answers fails with its last log lines; one still starting after ``wait`` seconds
   fails and keeps running.
+  With ``forward`` (the CLI's ``--forward`` or ``--bind``), the answering port is then forwarded here
+  (:func:`schu_colab.forwards.forward`, bound to ``bind``).
 - **services**: every job with a ``port`` file, its state and whether the port answers now.
 
 Reaching a VM port from this computer is :mod:`schu_colab.forwards`.
@@ -45,7 +47,8 @@ PROBE = ("import socket, sys\n"
 @dataclass(frozen=True)
 class Service:
     """A service: its ``name`` (the job id), VM ``port``, whether the port ``answers``, its ``job``,
-    the ``seconds`` from start to the first answer (``serve`` only) and the ``local`` port forwarded to it."""
+    the ``seconds`` from start to the first answer (``serve`` only), and the ``local`` port and ``bind``
+    address forwarded to it (None when it is not forwarded)."""
 
     name: str
     port: int
@@ -53,10 +56,11 @@ class Service:
     job: JobStatus
     seconds: float | None = None
     local: int | None = None
+    bind: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {"name": self.name, "port": self.port, "answers": self.answers, "state": self.job.state,
-                "seconds": self.seconds, "local": self.local, "job": self.job.as_dict()}
+                "seconds": self.seconds, "local": self.local, "bind": self.bind, "job": self.job.as_dict()}
 
 
 def service_name(port: int, name: str | None = None) -> str:
@@ -126,15 +130,20 @@ def _ended(session: Session, service: Service) -> SchuColabError:
 
 
 def serve(session: Session, command: str | Sequence[str], port: int, name: str | None = None,
-          cwd: str | None = None, wait: float | None = None, sleep: Callable[[float], None] = time.sleep,
-          clock: Callable[[], float] = time.monotonic) -> Service:
+          cwd: str | None = None, wait: float | None = None, forward: bool = False, bind: str = forwards.LOCALHOST,
+          sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> Service:
     """Start ``command`` detached as the service ``name`` (default ``svc-<port>``) in ``cwd`` and wait up
-    to ``wait`` seconds (default :data:`WAIT_SECONDS`) until ``127.0.0.1:port`` on the VM answers.
+    to ``wait`` seconds (default :data:`WAIT_SECONDS`) until ``127.0.0.1:port`` on the VM answers; with
+    ``forward``, then forward it here on ``bind`` (default ``127.0.0.1``; see :func:`schu_colab.forwards.forward`).
 
     The same command under a name whose job still runs is not started again. A job that ends first,
-    or a port still silent after ``wait``, raises :class:`SchuColabError` (the job then goes on).
+    or a port still silent after ``wait``, raises :class:`SchuColabError` (the job then goes on). A ``bind``
+    other than the default without ``forward`` is an error, raised before anything starts.
     """
     forwards.check_port(port)
+    bind = forwards.check_bind(bind)
+    if bind != forwards.LOCALHOST and not forward:
+        raise SchuColabError(f"bind={bind!r} needs forward=True", "schu-colab serve --help")
     name = service_name(port, name)
     limit = WAIT_SECONDS if wait is None else wait
     began = clock()
@@ -144,7 +153,10 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
     while True:
         service = probe(session, name, port)
         if service.answers:
-            return replace(service, seconds=round(clock() - began, 1))
+            service = replace(service, seconds=round(clock() - began, 1))
+            if not forward:
+                return service
+            return replace(service, local=forwards.forward(session, port, None, bind), bind=bind)
         if not service.job.running:
             raise _ended(session, service)
         now = clock()
@@ -161,8 +173,9 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
 def services(session: Session) -> list[Service]:
     """Every service on the session (oldest first), whether its port answers now and its local forward."""
     found = parse_services(jobs.run_script(session, services_script(jobs.JOBS_DIR), "listing services"))
-    local = {item.remote: item.local for item in forwards.forwards(session)}
-    return [replace(service, local=local.get(service.port)) for service in found]
+    made = {item.remote: item for item in forwards.forwards(session)}
+    return [replace(service, local=made[service.port].local, bind=made[service.port].bind)
+            if service.port in made else service for service in found]
 
 
 # -- commands ---------------------------------------------------------------------------------------
@@ -172,7 +185,7 @@ def format_service(service: dict[str, Any]) -> str:
     parts = [service["name"], f"port {service['port']}", service["state"],
              "answers" if service["answers"] else "silent"]
     if service["local"] is not None:
-        parts.append(f"forwarded to 127.0.0.1:{service['local']}")
+        parts.append(f"forwarded to {service.get('bind') or forwards.LOCALHOST}:{service['local']}")
     return " ".join(parts)
 
 
@@ -184,13 +197,21 @@ def _session(args: argparse.Namespace) -> Session:
 def _run_serve(args: argparse.Namespace) -> dict[str, Any]:
     words = args.passed
     command: str | list[str] = words[0] if len(words) == 1 else words
-    service = serve(_session(args), command, args.port, args.svc, args.cwd, args.wait)
-    return {"command": "serve", "ok": True, "session": args.name, **service.as_dict()}
+    bind = forwards.LOCALHOST if args.bind is None else forwards.check_bind(args.bind)
+    forward = args.forward or args.bind is not None
+    service = serve(_session(args), command, args.port, args.svc, args.cwd, args.wait, forward=forward, bind=bind)
+    result = {"command": "serve", "ok": True, "session": args.name, **service.as_dict()}
+    if service.local is not None and service.bind is not None:
+        result.update(forwards.exposure(args.name, forwards.Forward(service.local, service.port, service.bind)))
+    return result
 
 
 def _render_serve(result: dict[str, Any]) -> str:
-    return (f"{result['name']} answers on port {result['port']} of {result['session']} after {result['seconds']:g} s\n"
-            f"next: schu-colab forward {result['session']} {result['port']}")
+    head = f"{result['name']} answers on port {result['port']} of {result['session']} after {result['seconds']:g} s"
+    if result["local"] is None:
+        return f"{head}\nnext: schu-colab forward {result['session']} {result['port']}"
+    made = forwards.Forward(result["local"], result["port"], result["bind"])
+    return "\n".join([head, f"forwarded {forwards.format_forward(made)}", *forwards.format_exposure(result)])
 
 
 def _run_services(args: argparse.Namespace) -> dict[str, Any]:
@@ -202,17 +223,27 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     """Register ``schu-colab serve`` and ``schu-colab services``."""
     serve_parser = subparsers.add_parser(
         "serve", parents=[parent], help="start a server as a detached job and wait until its port answers",
-        usage="schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] [--json] -- COMMAND...",
+        usage="schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] [--forward] "
+              "[--bind ADDRESS] [--json] -- COMMAND...",
         description="Start COMMAND on the session NAME as a detached job whose id is SVC (default svc-PORT), then "
                     "wait until 127.0.0.1:PORT on the VM accepts a TCP connection and print the time it took. A job "
                     "that ends first fails with its last log lines. The same command under a running SVC is not "
-                    "started again. Then `schu-colab forward NAME PORT` reaches it from here.")
+                    "started again. Then `schu-colab forward NAME PORT` reaches it from here; --forward does that "
+                    "once the port answers, and --bind ADDRESS does it bound to ADDRESS (see `schu-colab forward "
+                    "--help`: anything but 127.x opens the service to other computers, unprotected).")
     serve_parser.add_argument("name", metavar="NAME")
     serve_parser.add_argument("--port", type=int, required=True, help="the port the server listens on (VM side)")
     serve_parser.add_argument("--name", dest="svc", metavar="SVC", help="the service name (default svc-PORT)")
     serve_parser.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {jobs.DEFAULT_CWD})")
     serve_parser.add_argument("--wait", type=float, metavar="SECONDS",
                               help=f"give up waiting after this long (default {WAIT_SECONDS:g}); the job goes on")
+    serve_parser.add_argument("--forward", action="store_true",
+                              help=f"forward PORT here once it answers, as `schu-colab forward NAME PORT` "
+                                   f"(bound to {forwards.LOCALHOST})")
+    serve_parser.add_argument("--bind", metavar="ADDRESS",
+                              help=f"forward PORT here once it answers, bound to ADDRESS: an IPv4 address of this "
+                                   f"computer or {forwards.ANY} (all of them); implies --forward. Other computers that "
+                                   "reach ADDRESS can then open the service, unprotected")
     serve_parser.set_defaults(handler=_run_serve, render=_render_serve, takes_command=True)
     services_parser = subparsers.add_parser(
         "services", parents=[parent], help="the services on a session, their state and whether they answer",

@@ -174,7 +174,9 @@ def test_services_adds_the_local_forward(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_cli_serve(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     seen: dict[str, Any] = {}
 
-    def serve(session: Any, command: Any, port: int, name: Any, cwd: Any, wait: Any) -> Service:
+    def serve(session: Any, command: Any, port: int, name: Any, cwd: Any, wait: Any, forward: bool = False,
+              bind: str = "127.0.0.1") -> Service:
+        assert (forward, bind) == (False, "127.0.0.1")
         seen.update(session=session.name, command=command, port=port, name=name, cwd=cwd, wait=wait)
         return Service("svc-8765", port, True, JobStatus("svc-8765", "running"), 3.2)
 
@@ -194,3 +196,61 @@ def test_cli_services_empty(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capt
     monkeypatch.setattr(services, "services", lambda session: [])
     assert cli.main(["services", "sc6"]) == 0
     assert capsys.readouterr().out == "no services\n"
+
+
+# -- serve with a forward ---------------------------------------------------------------------------
+
+def test_serve_forwards_on_the_bind_address_once_the_port_answers(monkeypatch: pytest.MonkeyPatch,
+                                                                    started: list[dict[str, Any]]) -> None:
+    clock = Clock()
+    _probes(monkeypatch, clock, [(False, "running"), (True, "running")] * 2)
+    made: list[tuple[int, Any, str]] = []
+    monkeypatch.setattr(forwards, "forward", lambda session, port, local, bind: made.append((port, local, bind)) or 8189)
+    plain = services.serve(Vm(), "x", 8188, sleep=clock.sleep, clock=lambda: clock.now)
+    assert (plain.local, plain.bind, made) == (None, None, [])
+    service = services.serve(Vm(), "x", 8188, forward=True, bind="0.0.0.0", sleep=clock.sleep, clock=lambda: clock.now)
+    assert (service.local, service.bind, made) == (8189, "0.0.0.0", [(8188, None, "0.0.0.0")])
+    assert service.as_dict()["bind"] == "0.0.0.0"
+
+
+def test_serve_checks_the_bind_before_starting(started: list[dict[str, Any]]) -> None:
+    with pytest.raises(SchuColabError, match="is not an IPv4 address"):
+        services.serve(Vm(), "x", 8188, forward=True, bind="my-pc")
+    with pytest.raises(SchuColabError, match="bind='0.0.0.0' needs forward=True"):
+        services.serve(Vm(), "x", 8188, bind="0.0.0.0")
+    assert started == []
+
+
+def test_cli_serve_bind(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    seen: list[tuple[bool, str]] = []
+
+    def serve(session: Any, command: Any, port: int, name: Any, cwd: Any, wait: Any, forward: bool = False,
+              bind: str = "127.0.0.1") -> Service:
+        seen.append((forward, bind))
+        return Service("svc-8188", port, True, JobStatus("svc-8188", "running"), 2.0,
+                       8188 if forward else None, bind if forward else None)
+
+    monkeypatch.setattr(services, "serve", serve)
+    monkeypatch.setattr(forwards, "local_ipv4", lambda: [("eth0", "192.168.1.20")])
+    assert cli.main(["serve", "sc6", "--port", "8188", "--bind", "0.0.0.0", "--", "x"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[:2] == ["svc-8188 answers on port 8188 of sc6 after 2 s", "forwarded 0.0.0.0:8188 -> VM 127.0.0.1:8188"]
+    assert "  http://192.168.1.20:8188/ (eth0)" in out and out[-1].startswith("WARNING: ")
+    assert cli.main(["--json", "serve", "sc6", "--port", "8188", "--forward", "--", "x"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert (result["local"], result["bind"], result["url"], result["warning"]) == (
+        8188, "127.0.0.1", "http://127.0.0.1:8188/", None)
+    assert cli.main(["--json", "serve", "sc6", "--port", "8188", "--bind", "192.168.1.20", "--", "x"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["url"] == "http://192.168.1.20:8188/" and "ComfyUI has no login" in result["warning"]
+    assert seen == [(True, "0.0.0.0"), (True, "127.0.0.1"), (True, "192.168.1.20")]
+    assert cli.main(["serve", "sc6", "--port", "8188", "--bind", "::", "--", "x"]) == 2
+    assert "only IPv4 addresses" in capsys.readouterr().err and len(seen) == 3
+
+
+def test_services_shows_the_bind_of_the_forward(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(jobs, "run_script", lambda session, script, what: "svc\tsvc-8188\t8188\t1\n")
+    monkeypatch.setattr(forwards, "forwards", lambda session: [Forward(8188, 8188, "0.0.0.0")])
+    found = services.services(Vm())  # type: ignore[arg-type]
+    assert (found[0].local, found[0].bind) == (8188, "0.0.0.0")
+    assert services.format_service(found[0].as_dict()).endswith("forwarded to 0.0.0.0:8188")

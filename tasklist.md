@@ -43,7 +43,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 14 — `lazarus` preset.** `--preset lazarus`: Free Pascal and Lazarus from apt
   (`fpc`, `fpc-source`, `lazarus`, `git-lfs`, `subversion`, `zip`, `unzip`), with a description,
   listed by `schu-colab presets`.
-- [ ] **Step 15 — `--bind` for `forward` and `serve`.** The local end of a forward binds to
+- [x] **Step 15 — `--bind` for `forward` and `serve`.** The local end of a forward binds to
   `127.0.0.1` by default; `--bind ADDRESS` (for example `0.0.0.0` or a LAN address) lets other
   computers on the local network reach the VM port. Documented in `README.md` with the warning
   that the forwarded service (ComfyUI has no login) is then open to that network.

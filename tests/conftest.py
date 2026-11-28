@@ -4,13 +4,17 @@
 test can cost money. Every test gets these guards; a test that needs one of those programs fakes
 ``schu_colab.process.run_command`` or ``find_program`` instead. The one exception: the local
 ``rsync`` may run when its ``-e`` program lies inside the test's ``tmp_path`` (a fake ``ssh`` that
-runs the far side on this computer; ``tests/test_files.py``).
+runs the far side on this computer; ``tests/test_files.py``). No test binds a socket to an IPv4
+address other than loopback or ``0.0.0.0`` (a LAN address would open a port to the network;
+``--bind`` tests fake :func:`schu_colab.forwards.port_free` or ``socket``).
 """
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shlex
+import socket
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -50,6 +54,17 @@ def _is_keepalive_child(args: Any) -> bool:
     return "schu_colab" in words and "keepalive" in words
 
 
+def _refuse_lan_bind(address: Any) -> None:
+    """Refuse an IPv4 bind address that is neither loopback nor ``0.0.0.0``."""
+    if isinstance(address, tuple) and isinstance(address[0], str) and address[0] not in ("", "0.0.0.0"):
+        try:
+            parsed = ipaddress.ip_address(address[0])
+        except ValueError:
+            raise AssertionError(f"a test bound a socket to the host name {address[0]!r}") from None
+        if not parsed.is_loopback:
+            raise AssertionError(f"a test bound a socket to {address[0]}; fake schu_colab.forwards.port_free instead")
+
+
 def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
     if _is_keepalive_child(args):
         raise AssertionError("a test started a real keepalive process; fake schu_colab.keepalive.start_detached instead")
@@ -62,8 +77,9 @@ def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Refuse the guarded programs at every way to start a process; point the SSH key, sockets, cost ledger,
-    keepalive state and colab history folder at ``tmp_path``."""
+    """Refuse the guarded programs at every way to start a process and socket binds to LAN addresses; point
+    the SSH key, sockets (and their forward records), cost ledger, keepalive state and colab history folder at
+    ``tmp_path``."""
     real_popen = subprocess.Popen
 
     def guarded_popen(args: Any, *rest: Any, **kwargs: Any) -> subprocess.Popen:
@@ -71,6 +87,13 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         return real_popen(args, *rest, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", guarded_popen)
+    real_bind = socket.socket.bind
+
+    def guarded_bind(self: socket.socket, address: Any) -> None:
+        _refuse_lan_bind(address)
+        real_bind(self, address)
+
+    monkeypatch.setattr(socket.socket, "bind", guarded_bind)
     monkeypatch.setattr(os, "system", lambda command: _refuse_if_guarded(command) or os.EX_SOFTWARE)
     for name in ("execv", "execve", "execvp", "execvpe", "posix_spawn", "posix_spawnp"):
         if hasattr(os, name):

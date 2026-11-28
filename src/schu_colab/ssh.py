@@ -322,22 +322,23 @@ class Session:
     # -- services and port forwards (see :mod:`schu_colab.services`, :mod:`schu_colab.forwards`) --
 
     def serve(self, command: str | Sequence[str], port: int, name: str | None = None, cwd: str | None = None,
-              wait: float | None = None) -> Service:
+              wait: float | None = None, forward: bool = False, bind: str = "127.0.0.1") -> Service:
         """Start ``command`` as the service ``name`` (default ``svc-<port>``) and wait until ``port`` answers
-        on the VM; see :func:`schu_colab.services.serve`."""
+        on the VM; with ``forward``, then forward it here on ``bind``. See :func:`schu_colab.services.serve`."""
         from schu_colab import services
-        return services.serve(self, command, port, name, cwd, wait)
+        return services.serve(self, command, port, name, cwd, wait, forward=forward, bind=bind)
 
     def services(self) -> list[Service]:
         """Every service started with :meth:`serve`, with its job state and whether its port answers now."""
         from schu_colab import services
         return services.services(self)
 
-    def forward(self, port: int, local: int | None = None) -> int:
-        """Forward ``127.0.0.1:local`` here to ``127.0.0.1:port`` on the VM over the master; return the local
-        port (default ``port``, or the next free one). It lives as long as the master."""
+    def forward(self, port: int, local: int | None = None, bind: str = "127.0.0.1") -> int:
+        """Forward ``bind:local`` here to ``127.0.0.1:port`` on the VM over the master; return the local
+        port (default ``port``, or the next free one). ``bind`` is an IPv4 address of this computer or
+        ``0.0.0.0``; anything but loopback opens the port to other computers. It lives as long as the master."""
         from schu_colab import forwards
-        return forwards.forward(self, port, local)
+        return forwards.forward(self, port, local, bind)
 
     def unforward(self, port: int) -> int:
         """Remove the forward of VM port ``port``; return the local port it used."""
