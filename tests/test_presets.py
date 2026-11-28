@@ -1,0 +1,96 @@
+"""``schu-colab presets``: the listing, one preset, an unknown name, and the options kept next to the presets."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import Any
+
+import pytest
+
+from schu_colab import cli, machine_setup, presets, presets_command
+from schu_colab.errors import SchuColabError
+
+
+@pytest.fixture(autouse=True)
+def _no_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The command is local: any process start fails the test."""
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("schu-colab presets started a process")
+
+    monkeypatch.setattr(subprocess, "Popen", refuse)
+    monkeypatch.setattr("schu_colab.process.run_command", refuse)
+
+
+def test_every_preset_has_a_description_and_is_listed() -> None:
+    listed = presets_command.list_presets()
+    assert [found["name"] for found in listed] == list(presets.PRESETS)
+    for name in presets.PRESETS:
+        assert presets.preset(name).description.strip(), f"preset {name} has no description"
+    assert all(found["description"] and found["items"] for found in listed)
+
+
+def test_presets_json_lists_name_description_options_and_items(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["presets", "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["ok"] is True and document["command"] == "presets"
+    comfyui, webgl = document["presets"]
+    assert set(comfyui) == {"name", "description", "options", "items"}
+    assert comfyui["name"] == "comfyui" and comfyui["description"] == presets.COMFYUI_DESCRIPTION
+    assert comfyui["options"] == [{"flag": "--nodes", "value": "OWNER/REPO[@REF],...",
+                                   "description": presets.NODES.description}]
+    assert comfyui["items"] == [{"section": "git", "label": "git ComfyUI"}]
+    assert webgl == {"name": "gpu-webgl", "description": presets.GPU_WEBGL_DESCRIPTION, "options": [],
+                     "items": [{"section": "run", "label": "run NVIDIA Vulkan and EGL vendor files"}]}
+
+
+def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["presets"]) == 0
+    blocks = capsys.readouterr().out.rstrip("\n").split("\n\n")
+    assert len(blocks) == len(presets.PRESETS)
+    comfyui = blocks[0].splitlines()
+    assert comfyui[0] == "comfyui" and comfyui[1] == f"  {presets.COMFYUI_DESCRIPTION}"
+    assert f"    --nodes OWNER/REPO[@REF],...  {presets.NODES.description}" in comfyui
+    assert comfyui[-2:] == ["    git ComfyUI", "  use: schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...]"]
+    assert blocks[1].splitlines() == ["gpu-webgl", f"  {presets.GPU_WEBGL_DESCRIPTION}", "  installs:",
+                                      "    run NVIDIA Vulkan and EGL vendor files",
+                                      "  use: schu-colab setup NAME --preset gpu-webgl"]
+
+
+def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["presets", "gpu-webgl", "--json"]) == 0
+    assert [found["name"] for found in json.loads(capsys.readouterr().out)["presets"]] == ["gpu-webgl"]
+    assert cli.main(["presets", "gpu-webgl"]) == 0
+    assert capsys.readouterr().out.startswith("gpu-webgl\n")
+
+
+def test_an_unknown_preset_names_the_known_ones(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["presets", "lazarus"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "error: no preset 'lazarus' (presets: comfyui, gpu-webgl)\nnext: schu-colab presets\n"
+    assert cli.main(["presets", "lazarus", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "error": "no preset 'lazarus' (presets: comfyui, "
+                                                   "gpu-webgl)", "next": "schu-colab presets"}
+
+
+def test_the_no_preset_error_of_setup_points_to_presets() -> None:
+    with pytest.raises(SchuColabError, match="no preset 'nope'") as error:
+        presets.preset("nope")
+    assert error.value.next_command == "schu-colab presets"
+
+
+def test_nodes_go_only_with_a_preset_that_takes_them() -> None:
+    assert presets.taking(presets.NODES) == ["comfyui"]
+    with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
+        presets.preset("gpu-webgl", ["a/b"])
+    with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
+        machine_setup.gather([], ["gpu-webgl"], ["a/b"])
+    recipes = machine_setup.gather([], ["gpu-webgl", "comfyui"], ["a/b"])
+    assert [len(recipe.git) for recipe in recipes] == [0, 2]
+
+
+def test_setup_help_names_the_presets_command(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["setup", "--help"])
+    assert "schu-colab presets" in " ".join(capsys.readouterr().out.split())

@@ -36,7 +36,9 @@ def test_a_full_recipe_parses() -> None:
 
 
 @pytest.mark.parametrize(("data", "message"), [
-    ({"apt": ["x"], "models": []}, "unknown key 'models'"),
+    ({"apt": ["x"], "models": []}, "unknown key 'models' .known: description, apt, pip, git, hf, url, run"),
+    ({"description": ["a", "b"]}, "description must be a non-empty string, not ['a', 'b']"),
+    ({"description": None}, "description must be a non-empty string, not None"),
     ({"git": [{"url": "u", "dest": "d", "branch": "x"}]}, "git[0] has unknown key 'branch'"),
     ({"git": [{"url": "u"}]}, "git[0] needs 'dest'"),
     ({"hf": [{"file": "f"}]}, "hf[0] needs 'repo'"),
@@ -56,6 +58,19 @@ def test_a_full_recipe_parses() -> None:
 def test_mistakes_are_errors(data: Any, message: str) -> None:
     with pytest.raises(SchuColabError, match="my.yaml: .*" + message.replace("[", r"\[").replace("]", r"\]")):
         parse_recipe(data, "my", "my.yaml")
+
+
+def test_a_description_is_read_and_enters_no_item_key(tmp_path: Path) -> None:
+    body = "apt: [ffmpeg]\nhf:\n  - {repo: o/m, file: f.bin}\nrun: [nvidia-smi]\n"
+    (tmp_path / "plain.yaml").write_text(body, encoding="utf-8")
+    (tmp_path / "told.yaml").write_text("description: >\n  Tools and\n  one model file.\n" + body, encoding="utf-8")
+    plain, told = load_recipe(tmp_path / "plain.yaml"), load_recipe(tmp_path / "told.yaml")
+    assert plain.description == "" and told.description == "Tools and one model file."
+    assert told.as_dict()["description"] == "Tools and one model file."
+    assert [item.key for item in setupscript.merged_items([told])] == [
+        item.key for item in setupscript.merged_items([plain])]
+    assert item_key("hf", told.hf[0]) == "hf-9b41cc8c52ae398e"  # the pinned key of e31e204
+    assert load_recipe(REPO_ROOT / "recipes" / "example.yaml").description
 
 
 def test_load_recipe_reads_yaml_and_json(tmp_path: Path) -> None:
@@ -165,8 +180,6 @@ def test_comfyui_preset_with_nodes() -> None:
                 "187868f", True))
     with pytest.raises(SchuColabError, match="bad custom node"):
         presets.node_item("not a node")
-    with pytest.raises(SchuColabError, match="no preset"):
-        presets.preset("nope")
     with pytest.raises(SchuColabError, match="--nodes goes with --preset comfyui"):
         machine_setup.gather([], ["gpu-webgl"], ["a/b"])
 

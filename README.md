@@ -220,11 +220,13 @@ list of `Forward(local, remote)`.
 ```bash
 schu-colab setup NAME RECIPE.yaml [RECIPE.yaml ...] [--only SECTION]... [--force]
 schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...] --preset gpu-webgl models.yaml
+schu-colab presets [PRESET]   # the presets: what each is for, its setup options, what it installs
 ```
 
 A recipe is a short YAML file (every key optional, any other key an error; see `recipes/example.yaml`):
 
 ```yaml
+description: Tools and one VAE.   # optional, one line on what the recipe is for
 apt: [ffmpeg]
 pip: ["huggingface_hub[hf_xet]"]
 git:
@@ -279,9 +281,14 @@ command again skips what is done (a `git`, `hf` or `url` item also needs its clo
 `dest` still there; a whole `hf` repo needs its folder not empty, and `hf download` keeps a `.cache`
 folder in it, so delete that too to fetch the repo again);
 `--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
-the last log lines. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the `--nodes` in its
-`custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and EGL vendor
-files, so Chromium renders WebGL on the GPU; nothing to do without `nvidia-smi`). In Python:
+the last log lines. A recipe's `description` is not part of any item, so adding or changing it
+redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the
+`--nodes` in its `custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and
+EGL vendor files, so Chromium renders WebGL on the GPU; nothing to do without `nvidia-smi`).
+`schu-colab presets` lists each preset's name, description, the `setup` options it takes (`--nodes`
+for `comfyui` only), the items it installs and the `setup` line that uses it; `schu-colab presets
+PRESET` shows one, `--json` gives `{"ok": true, "presets": [{"name", "description", "options",
+"items"}]}`. It needs no session and runs nothing. In Python:
 `Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")])` returns a `SetupReport`.
 
 Every command accepts `--json` and prints one JSON document. Every error ends with the next

@@ -113,10 +113,12 @@ def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (),
 
 
 def gather(paths: Sequence[str | Path], preset_names: Sequence[str], nodes: Sequence[str] = ()) -> list[Recipe]:
-    """The presets (in the order given) and then the recipe files; ``nodes`` go to ``comfyui``."""
-    if nodes and "comfyui" not in preset_names:
-        raise SchuColabError("--nodes goes with --preset comfyui", "schu-colab setup NAME --preset comfyui --nodes ...")
-    found = [presets.preset(name, nodes if name == "comfyui" else ()) for name in preset_names]
+    """The presets (in the order given) and then the recipe files; ``nodes`` go to the presets that take
+    ``--nodes`` (``comfyui``)."""
+    takers = presets.taking(presets.NODES)
+    if nodes and not set(preset_names) & set(takers):
+        raise presets.nodes_error()
+    found = [presets.preset(name, nodes if name in takers else ()) for name in preset_names]
     return found + [load_recipe(path) for path in paths]
 
 
@@ -157,7 +159,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     """Register ``schu-colab setup``."""
     parser = subparsers.add_parser(
         "setup", parents=[parent], help="install from recipe files and presets (apt/pip/git/hf/url/run), idempotent",
-        usage="schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [--nodes OWNER/REPO[@REF],...] "
+        usage=f"schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [{presets.NODES.flag} {presets.NODES.value}] "
               "[--only SECTION]... [--force] [--json]",
         description="Apply the presets and then the RECIPE files to the session NAME as one detached job "
                     "(setup-<names>): apt, pip and git while the Hugging Face and url downloads run beside them, then the "
@@ -166,13 +168,14 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest, type}; "
                     "type model or dataset, default model; no file: the whole repo; dest is a folder that gets a "
                     "link named like the file or repo; ungated only, no token), url ({url, dest, sha256, extract}; https only, sha256 required, extract "
-                    "tar, zip, gz or none, default from the file name) and run; see recipes/example.yaml.")
+                    "tar, zip, gz or none, default from the file name) and run, and an optional description; see "
+                    "recipes/example.yaml. `schu-colab presets` lists the presets, what each installs and its options.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")
     parser.add_argument("--preset", action="append", choices=presets.PRESETS,
-                        help="a recipe shipped with schu-colab (repeatable)")
-    parser.add_argument("--nodes", action="append", metavar="OWNER/REPO[@REF]",
-                        help="ComfyUI custom nodes for --preset comfyui (comma-separated, repeatable)")
+                        help="a recipe shipped with schu-colab (repeatable; `schu-colab presets` lists them)")
+    parser.add_argument(presets.NODES.flag, action="append", metavar=presets.NODES.value,
+                        help=f"{presets.NODES.description} (with --preset {' or '.join(presets.taking(presets.NODES))})")
     parser.add_argument("--only", action="append", choices=SECTIONS, metavar="SECTION",
                         help=f"apply only this section ({', '.join(SECTIONS)}; repeatable)")
     parser.add_argument("--force", action="store_true", help="run every item again, markers or not")

@@ -46,6 +46,7 @@ schu-colab stop cpu1
 (b) An L4 with ComfyUI served and forwarded to `127.0.0.1:8188` here:
 
 ```bash
+schu-colab presets                                  # the shipped presets, their options, what they install
 schu-colab new gpu1 --gpu L4
 printf 'hf:\n  - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}\n' > models.yaml
 schu-colab setup gpu1 --preset comfyui --preset gpu-webgl models.yaml
@@ -57,7 +58,7 @@ curl -s http://127.0.0.1:8188/system_stats
 On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
 (`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; `dest`
 gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
-unpacked into `dest`) and `run`; done items are skipped the next time.
+unpacked into `dest`) and `run`, and an optional one-line `description`; done items are skipped the next time.
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 

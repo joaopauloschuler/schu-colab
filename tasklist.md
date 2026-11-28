@@ -36,7 +36,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `model`) and `file` is optional (a whole repo, for models and datasets). Datasets use the
   `/api/datasets/` gate check and `--repo-type dataset` and land in `/content/hf/datasets/<repo>/`.
   An item without `type` keeps its marker key, so installed files are not fetched again.
-- [ ] **Step 13 — `schu-colab presets`.** A `description` on `Recipe` (YAML key `description:`,
+- [x] **Step 13 — `schu-colab presets`.** A `description` on `Recipe` (YAML key `description:`,
   set on the shipped presets); `schu-colab presets [NAME]` lists name, description, options and
   what each installs, with `--json`; no session and no Colab call. The "no preset" error of
   `setup` names `schu-colab presets` as the next command.

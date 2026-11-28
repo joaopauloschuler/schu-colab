@@ -807,3 +807,66 @@ models API both fail.
 - D. A repo written `datasets/OWNER/NAME` fails with `is not OWNER/NAME; for a dataset write type:
   dataset and repo: OWNER/NAME`.
 - Test: `timeout 300 .venv/bin/python -m pytest -q`: 290 passed in 15.5 s.
+- Live (`sc-test`, CPU Standard, 22:16 UTC, run after this commit with the Step 13 code not yet
+  committed; the hf code was the same): a recipe `{repo: lhoestq/demo1, type: dataset, dest:
+  /content/live13/data}` with a real folder `/content/live13/data/demo1` (holding `mine.txt`) made
+  first by `schu-colab run`. Run 1: item FAILED in 1 s, log `ln: /content/live13/data/demo1: cannot
+  overwrite directory` and the new message, exit 1; the folder still held only `mine.txt`; no
+  marker `hf-79bbee1ef9581577`. After `rm -rf` of the folder, run 2: done in 1 s, `demo1 ->
+  /content/hf/datasets/lhoestq/demo1` (README.md, data, .gitattributes, .cache). Run 3: skipped,
+  VM 0 s, 1.7 s here. So GNU `ln -T` works on the Colab image. B, C and D were not run live.
+
+## Step 13 — presets command
+
+**Built.** `schu-colab presets [PRESET] [--json]` lists the shipped presets: name, description, the
+`setup` options each takes, the items it installs, and the `setup` line that uses it. It takes no
+session, starts no process and makes no Colab or network call. Recipes get an optional top-level
+`description:`.
+
+**Files.** New: `src/schu_colab/presets_command.py`, `tests/test_presets.py` (8 tests). Changed:
+`src/schu_colab/{recipes,presets,machine_setup,cli}.py`, `tests/test_cli.py`, `tests/test_setup.py`,
+`recipes/example.yaml`, `README.md`, `AGENTS.md` and `src/schu_colab/data/AGENTS.md`, `tasklist.md`.
+
+**Interfaces.** `Recipe.description: str = ""` (last field, `compare=False` like `source`;
+`as_dict()` carries it). In `recipes`: `RECIPE_KEYS = ("description", *SECTIONS)`; `description` in
+YAML must be a non-empty string (`description must be a non-empty string, not ...`), stored
+stripped. In `presets`: `Option(flag, value, description)` with `as_dict()`, `NODES` (the `--nodes`
+option), `OPTIONS: dict[str, tuple[Option, ...]]` (every preset and its options; `PRESETS` is now
+`tuple(OPTIONS)`), `taking(option) -> list[str]`, `nodes_error()`, `COMFYUI_DESCRIPTION`,
+`GPU_WEBGL_DESCRIPTION`. `preset("nope")` now has `next: schu-colab presets` (was `schu-colab setup
+--help`). In `presets_command`: `describe_preset(name)`, `list_presets(name=None)`, `format_presets`,
+`add_parser`. JSON: `{"command": "presets", "ok": true, "presets": [{"name", "description",
+"options": [{"flag", "value", "description"}], "items": [{"section", "label"}]}]}`.
+
+**Decisions.**
+- **A separate module `presets_command.py`**, not `add_parser` in `presets.py`: `presets.py` holds
+  the preset recipes that `setup`, the Python API (`schu_colab.preset`) and the listing all use; the
+  command adds argparse, the listing and the text renderer, which `presets.py` does not need.
+- **Items come from `setupscript.merged_items([preset(name)])`**, the same labels `setup` logs. The
+  listing shows each preset without options, so `comfyui` lists `git ComfyUI` only; the nodes are
+  described by its `--nodes` option.
+- **Options live in `presets.OPTIONS`** next to the presets. `preset()`'s "`--nodes` goes with" check,
+  `machine_setup.gather`'s check (it had its own hard-coded `"comfyui"`), the `setup --nodes` flag,
+  metavar, help and usage line, and the listing all read `NODES`/`OPTIONS`. `preset()` still picks the
+  builder by name (`comfyui(nodes)` or `gpu_webgl()`).
+- **`setup` shows the description nowhere**: its output is the VM log lines and the timing table;
+  the description is for choosing a preset, which `presets` shows. It is in `Recipe.as_dict()`.
+- `description` does not enter `item_key` (`item_key` hashes items, not recipes); a test checks that
+  a recipe with and without a description has the same item keys and the pinned key
+  `hf-9b41cc8c52ae398e`. The Step 12 pinned-key test is unchanged.
+- The result dict also has `"command": "presets"`, as every other command's has.
+- An unknown name in `presets NAME` uses `presets.preset`'s own error (one message for both commands).
+
+**Real output** of `schu-colab presets` and `schu-colab presets comfyui --json` is in the Step 13
+report; neither touches Colab.
+
+**Known gaps.** `presets comfyui --nodes ...` is not accepted (the listing shows the preset without
+options). No new presets; presets stay Python.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q`: 301 passed (four runs: 18.9 s with one
+failure in the untouched `tests/test_keepalive.py::test_stop_ends_the_keepalive_when_colab_no_longer_lists_the_session`,
+then 15.9 s, 8.1 s and 14.8 s (after the docs) all green; that test passed 5 of 5 alone and the keepalive, sessions and setup
+files 3 of 3 together). New: `tests/test_presets.py` (listing in text and JSON, one preset, an
+unknown name in text and JSON, the changed `next:`, `--nodes` against `OPTIONS`, `setup --help`
+naming `presets`, every preset has a description and is listed); in `tests/test_setup.py` the
+`description` parse, its two error cases and the item keys; `tests/test_cli.py` lists `presets`.

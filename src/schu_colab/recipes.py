@@ -2,6 +2,7 @@
 
 The format (every key is optional; any other key is an error)::
 
+    description: Tools and one VAE.     # one line on what the recipe is for (never part of an item)
     apt: [ffmpeg]                       # Debian packages (apt-get install --no-install-recommends)
     pip: ["huggingface_hub[hf_xet]"]    # one pip argument per entry (a requirement spec)
     git:                                # clones; ref (a branch, tag or commit) is checked out
@@ -46,6 +47,8 @@ from schu_colab.errors import SchuColabError
 
 #: The sections of a recipe, in the order they appear in the file.
 SECTIONS = ("apt", "pip", "git", "hf", "url", "run")
+#: The top-level keys of a recipe file: an optional ``description`` and the sections.
+RECIPE_KEYS = ("description", *SECTIONS)
 GIT_KEYS = {"url": True, "dest": True, "ref": False, "requirements": False}
 HF_KEYS = {"repo": True, "file": False, "dest": False, "type": False}
 #: The Hugging Face repo types an ``hf`` item can name; the first is the default.
@@ -95,7 +98,8 @@ class UrlItem:
 
 @dataclass(frozen=True)
 class Recipe:
-    """A parsed recipe: its ``name`` (the file's stem or the preset's name) and its six sections."""
+    """A parsed recipe: its ``name`` (the file's stem or the preset's name), its six sections and a
+    ``description`` (what it is for; not part of any :func:`item_key`)."""
 
     name: str
     apt: tuple[str, ...] = ()
@@ -105,9 +109,10 @@ class Recipe:
     url: tuple[UrlItem, ...] = ()
     run: tuple[str, ...] = ()
     source: str = field(default="", compare=False)
+    description: str = field(default="", compare=False)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"name": self.name, **{section: [asdict(item) if not isinstance(item, str) else item
+        return {"name": self.name, "description": self.description, **{section: [asdict(item) if not isinstance(item, str) else item
                                                 for item in getattr(self, section)] for section in SECTIONS}}
 
 
@@ -229,10 +234,11 @@ def parse_recipe(data: Any, name: str, source: str = "recipe") -> Recipe:
     if data is None:
         data = {}
     if not isinstance(data, dict):
-        raise _fail(source, f"a recipe is a mapping with keys {', '.join(SECTIONS)}")
-    unknown = sorted(set(map(str, data)) - set(SECTIONS))
+        raise _fail(source, f"a recipe is a mapping with keys {', '.join(RECIPE_KEYS)}")
+    unknown = sorted(set(map(str, data)) - set(RECIPE_KEYS))
     if unknown:
-        raise _fail(source, f"unknown key {unknown[0]!r} (known: {', '.join(SECTIONS)})")
+        raise _fail(source, f"unknown key {unknown[0]!r} (known: {', '.join(RECIPE_KEYS)})")
+    description = _text(data["description"], source, "description").strip() if "description" in data else ""
     return Recipe(
         name,
         apt=_strings(data.get("apt", []), source, "apt"),
@@ -245,6 +251,7 @@ def parse_recipe(data: Any, name: str, source: str = "recipe") -> Recipe:
                                                                                        source, "url"))),
         run=_strings(data.get("run", []), source, "run"),
         source=source,
+        description=description,
     )
 
 

@@ -8,12 +8,16 @@
   ``--use-angle=vulkan``) renders WebGL on the GPU. The libraries stay in ``/usr/lib64-nvidia``,
   which is on ``LD_LIBRARY_PATH`` in a Colab SSH shell. Without ``nvidia-smi`` (a CPU VM) it
   writes nothing and succeeds.
+
+Each preset has a description (``Recipe.description``) and the ``setup`` options it takes
+(:data:`OPTIONS`); ``schu-colab presets`` lists both.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from schu_colab.errors import SchuColabError
 from schu_colab.recipes import GitItem, Recipe
@@ -39,6 +43,28 @@ echo "wrote /etc/vulkan/icd.d/nvidia_icd.json and /etc/glvnd/egl_vendor.d/10_nvi
 """
 
 
+@dataclass(frozen=True)
+class Option:
+    """A ``setup`` option a preset takes: ``flag`` with its ``value`` form, and what it does."""
+
+    flag: str
+    value: str
+    description: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"flag": self.flag, "value": self.value, "description": self.description}
+
+
+NODES = Option("--nodes", "OWNER/REPO[@REF],...",
+               "ComfyUI custom nodes (GitHub OWNER/REPO or an https URL, @REF a branch, tag or commit), cloned into "
+               "/content/ComfyUI/custom_nodes/ with their requirements; comma-separated, repeatable")
+
+COMFYUI_DESCRIPTION = (f"ComfyUI cloned from {COMFYUI_URL} into {COMFYUI_DIR} with its requirements.txt installed "
+                       "without the torch lines (Colab's torch is kept), plus the custom nodes given by --nodes.")
+GPU_WEBGL_DESCRIPTION = (f"The NVIDIA Vulkan ICD and EGL vendor files pointing at {NVIDIA_LIBS}, so Chromium renders "
+                         "WebGL on the GPU; on a VM without nvidia-smi it writes nothing and succeeds.")
+
+
 def node_item(spec: str) -> GitItem:
     """The git item of a ComfyUI custom node: ``OWNER/REPO`` (on GitHub) or an https URL, ``@REF`` optional."""
     match = NODE_PATTERN.fullmatch(spec.strip())
@@ -53,23 +79,37 @@ def node_item(spec: str) -> GitItem:
 def comfyui(nodes: Sequence[str] = ()) -> Recipe:
     """ComfyUI and the custom ``nodes``, each with its requirements (torch kept)."""
     return Recipe("comfyui", git=(GitItem(COMFYUI_URL, COMFYUI_DIR, None, True), *map(node_item, nodes)),
-                  source="preset comfyui")
+                  source="preset comfyui", description=COMFYUI_DESCRIPTION)
 
 
 def gpu_webgl() -> Recipe:
     """The NVIDIA Vulkan and EGL vendor files (nothing on a VM without ``nvidia-smi``)."""
-    return Recipe("gpu-webgl", run=(GPU_WEBGL,), source="preset gpu-webgl")
+    return Recipe("gpu-webgl", run=(GPU_WEBGL,), source="preset gpu-webgl", description=GPU_WEBGL_DESCRIPTION)
 
 
-PRESETS = ("comfyui", "gpu-webgl")
+#: Every preset and the ``setup`` options it takes besides ``--preset``.
+OPTIONS: dict[str, tuple[Option, ...]] = {"comfyui": (NODES,), "gpu-webgl": ()}
+PRESETS = tuple(OPTIONS)
+
+
+def taking(option: Option) -> list[str]:
+    """The presets that take ``option``."""
+    return [name for name, options in OPTIONS.items() if option in options]
+
+
+def nodes_error() -> SchuColabError:
+    """The error for ``--nodes`` without a preset that takes it."""
+    names = taking(NODES)
+    return SchuColabError(f"--nodes goes with --preset {' or '.join(names)}",
+                          f"schu-colab setup NAME --preset {names[0]} --nodes ...")
 
 
 def preset(name: str, nodes: Sequence[str] = ()) -> Recipe:
-    """The preset ``name`` (one of :data:`PRESETS`); ``nodes`` only for ``comfyui``."""
+    """The preset ``name`` (one of :data:`PRESETS`); ``nodes`` only for a preset that takes :data:`NODES`."""
+    if name not in OPTIONS:
+        raise SchuColabError(f"no preset {name!r} (presets: {', '.join(PRESETS)})", "schu-colab presets")
+    if nodes and NODES not in OPTIONS[name]:
+        raise nodes_error()
     if name == "comfyui":
         return comfyui(nodes)
-    if nodes:
-        raise SchuColabError("--nodes goes with --preset comfyui", "schu-colab setup NAME --preset comfyui --nodes ...")
-    if name == "gpu-webgl":
-        return gpu_webgl()
-    raise SchuColabError(f"no preset {name!r} (presets: {', '.join(PRESETS)})", "schu-colab setup --help")
+    return gpu_webgl()
