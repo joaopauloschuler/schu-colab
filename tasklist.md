@@ -32,7 +32,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `https://` only, `sha256` required, downloaded in the background with the `hf` items, verified
   with `sha256sum`, unpacked into `dest` (`tar`, `zip`, `gz` or `none`; default from the file
   name), marker only after a verified unpack, run again when `dest` is missing. `--only url`.
-- [ ] **Step 12 — dataset repos in `hf`.** `hf` items take `type: model|dataset` (default
+- [x] **Step 12 — dataset repos in `hf`.** `hf` items take `type: model|dataset` (default
   `model`) and `file` is optional (a whole repo, for models and datasets). Datasets use the
   `/api/datasets/` gate check and `--repo-type dataset` and land in `/content/hf/datasets/<repo>/`.
   An item without `type` keeps its marker key, so installed files are not fetched again.

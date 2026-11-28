@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,7 @@ import pytest
 from schu_colab import cli, jobs, machine_setup, presets, setupscript
 from schu_colab.errors import SchuColabError
 from schu_colab.jobs import JobStatus
-from schu_colab.recipes import GitItem, HfItem, Recipe, describe, item_key, load_recipe, parse_recipe
+from schu_colab.recipes import GitItem, HfItem, Recipe, UrlItem, describe, item_key, load_recipe, parse_recipe
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -37,7 +39,10 @@ def test_a_full_recipe_parses() -> None:
     ({"apt": ["x"], "models": []}, "unknown key 'models'"),
     ({"git": [{"url": "u", "dest": "d", "branch": "x"}]}, "git[0] has unknown key 'branch'"),
     ({"git": [{"url": "u"}]}, "git[0] needs 'dest'"),
-    ({"hf": [{"repo": "o/m"}]}, "hf[0] needs 'file'"),
+    ({"hf": [{"file": "f"}]}, "hf[0] needs 'repo'"),
+    ({"hf": [{"repo": "o/m", "type": "space"}]}, "hf[0].type 'space' is not one of model, dataset"),
+    ({"hf": [{"repo": "datasets/x", "file": "f"}]}, "has the owner 'datasets'; for a dataset write type: dataset"),
+    ({"hf": [{"repo": "o/m", "file": None}]}, "hf[0].file must be a non-empty string"),
     ({"hf": [{"repo": "no-owner", "file": "f"}]}, "is not OWNER/NAME"),
     ({"hf": [{"repo": "o/m", "file": "../etc/passwd"}]}, "must be a path inside the repo"),
     ({"apt": "ffmpeg"}, "apt must be a list"),
@@ -73,6 +78,59 @@ def test_item_keys_and_labels() -> None:
     assert describe("hf", HfItem("o/m", "vae/a.st")) == "hf o/m/vae/a.st"
     assert describe("run", "# link the models\nln -s a b") == "run link the models"
     assert describe("run", "echo " + "x" * 80).endswith("...")
+
+
+def test_hf_types_and_whole_repos_parse() -> None:
+    recipe = parse_recipe({"hf": [{"repo": "o/d", "type": "dataset", "file": "train.csv", "dest": "/content/d"},
+                                  {"repo": "o/d", "type": "dataset"}, {"repo": "o/m", "type": "model"}]}, "t")
+    assert recipe.hf == (HfItem("o/d", "train.csv", "/content/d", "dataset"), HfItem("o/d", None, None, "dataset"),
+                         HfItem("o/m"))
+    assert [describe("hf", item) for item in recipe.hf] == ["hf dataset o/d/train.csv", "hf dataset o/d", "hf o/m"]
+    assert recipe.as_dict()["hf"][0] == {"repo": "o/d", "file": "train.csv", "dest": "/content/d", "type": "dataset"}
+    model, dataset = HfItem("o/d", "train.csv", "/content/d"), recipe.hf[0]
+    assert item_key("hf", model) != item_key("hf", dataset) and describe("hf", model) != describe("hf", dataset)
+    assert item_key("hf", HfItem("o/d")) != item_key("hf", HfItem("o/d", None, None, "dataset"))
+    assert [item.label for item in setupscript.merged_items([recipe, Recipe("r", apt=("x",))], ["hf"])] == [
+        "hf dataset o/d/train.csv", "hf dataset o/d", "hf o/m"]
+
+
+def test_marker_keys_of_items_without_a_type_are_the_ones_of_e31e204() -> None:
+    """The literal keys were computed by the code at commit e31e204, before ``hf`` items had a type: a VM with
+    those markers must not download its model files again."""
+    assert item_key("hf", HfItem("Comfy-Org/Qwen-Image", "split_files/vae/qwen_image_vae.safetensors",
+                                 "/content/ComfyUI/models/vae/")) == "hf-130f209fd01d7a1b"
+    assert item_key("hf", parse_recipe({"hf": [{"repo": "o/m", "file": "f.bin"}]}, "t").hf[0]) == "hf-9b41cc8c52ae398e"
+    assert item_key("apt", "ffmpeg") == "apt-607cabedeeec080b"
+    assert item_key("pip", "huggingface_hub[hf_xet]") == "pip-e74dadfcdba95413"
+    assert item_key("git", GitItem("https://github.com/comfyanonymous/ComfyUI", "/content/ComfyUI", "master",
+                                   True)) == "git-119b4243a00e16d7"
+    assert item_key("url", UrlItem("https://example.org/data.tar.gz", "/content/data", "a" * 64,
+                                   "tar")) == "url-ef1365f409a6157c"
+    assert item_key("run", "nvidia-smi") == "run-142691da63229fbb"
+
+
+@pytest.mark.parametrize(("item", "gate", "download", "check"), [
+    (HfItem("o/m", "v/a.st", "/content/x/"), "https://huggingface.co/api/models/o/m",
+     "hf download o/m v/a.st --local-dir /content/hf/o/m 2>&1", "/content/x/a.st"),
+    (HfItem("o/m", None, "/content/x"), "https://huggingface.co/api/models/o/m",
+     "hf download o/m --local-dir /content/hf/o/m 2>&1", "/content/x/m"),
+    (HfItem("o/d", "data/t.csv", None, "dataset"), "https://huggingface.co/api/datasets/o/d",
+     "hf download o/d data/t.csv --local-dir /content/hf/datasets/o/d --repo-type dataset 2>&1",
+     "/content/hf/datasets/o/d/data/t.csv"),
+    (HfItem("o/d", None, "/content/data/", "dataset"), "https://huggingface.co/api/datasets/o/d",
+     "hf download o/d --local-dir /content/hf/datasets/o/d --repo-type dataset 2>&1", "/content/data/d"),
+])
+def test_hf_lines_for_models_and_datasets_files_and_whole_repos(item: HfItem, gate: str, download: str,
+                                                                check: str) -> None:
+    script = setupscript.setup_script([Recipe("t", hf=(item,))])
+    assert f'python3 -c "$GATE" {gate} o/' in script
+    assert "HF_XET_HIGH_PERFORMANCE=1 " + download in script
+    assert setupscript.hf_check(item) == check
+    assert f"item {item_key('hf', item)} {shlex.quote(describe('hf', item))} {check} hf_0" in script
+    if item.dest:
+        assert f"ln -sfn {setupscript.hf_path(item)} {check}" in script
+    if item.file is None:
+        assert f"ls -A {setupscript.hf_path(item)} 2>/dev/null | grep -qvx .cache" in script
 
 
 # -- presets ----------------------------------------------------------------------------------------
@@ -118,9 +176,17 @@ FAKE = """#!/bin/bash
 echo "$(basename "$0") $*" >> {log}
 {body}
 """
+#: ``hf download REPO [FILE...] --local-dir DIR [--repo-type T]``: writes each FILE (without one, a whole repo of
+#: two files) as the line "T REPO", and the ``.cache`` folder the real ``hf`` keeps in DIR.
 FAKE_HF = """[ "$1" = download ] || exit 2
 [ -z "${HF_TOKEN:-}" ] || { echo "a token reached hf"; exit 9; }
-mkdir -p "$(dirname "$5/$3")" && echo weights > "$5/$3"
+repo=$2; shift 2; files=(); dir=; kind=model
+while [ $# -gt 0 ]; do
+  case "$1" in --local-dir) dir=$2; shift 2;; --repo-type) kind=$2; shift 2;; *) files+=("$1"); shift;; esac
+done
+[ ${#files[@]} -gt 0 ] || files=(README.md "data/$kind.bin")
+mkdir -p "$dir/.cache/huggingface"
+for f in "${files[@]}"; do mkdir -p "$(dirname "$dir/$f")" && echo "$kind $repo" > "$dir/$f"; done
 """
 FAKE_PIP = """for a in "$@"; do [ -f "$a" ] && sed 's/^/  req: /' "$a" >> {log}; done
 true
@@ -146,9 +212,10 @@ def vm(tmp_path: Path) -> dict[str, Path]:
     subprocess.run([*git, "commit", "-q", "-m", "one"], check=True, timeout=30)
     subprocess.run([*git, "tag", "v1"], check=True, timeout=30)
     api = tmp_path / "api"
-    for repo, gated in (("o/open", False), ("o/closed", "manual")):
-        (api / repo).parent.mkdir(parents=True, exist_ok=True)
-        (api / repo).write_text(json.dumps({"id": repo, "gated": gated}), encoding="utf-8")
+    for path, gated in (("models/o/open", False), ("models/o/closed", "manual"), ("models/o/whole", False),
+                        ("datasets/o/data", False), ("datasets/o/closed", "auto")):
+        (api / path).parent.mkdir(parents=True, exist_ok=True)
+        (api / path).write_text(json.dumps({"id": path.split("/", 1)[1], "gated": gated}), encoding="utf-8")
     return {"root": tmp_path, "bin": bin_dir, "log": log, "source": source, "api": api}
 
 
@@ -178,7 +245,7 @@ def test_script_installs_then_skips_then_forces(vm: dict[str, Path]) -> None:
         "hf o/open/vae/v.safetensors": "done", "run echo ran >> ran.txt": "done"}
     assert total is not None and all(item.seconds is not None for item in items)
     link = vm["root"] / "clone" / "models" / "vae" / "v.safetensors"  # inside the clone
-    assert link.is_symlink() and link.read_text(encoding="utf-8") == "weights\n"
+    assert link.is_symlink() and link.read_text(encoding="utf-8") == "model o/open\n"
     calls = vm["log"].read_text(encoding="utf-8")
     assert calls.count("apt-get install") == 1 and "ffmpeg espeak-ng" in calls
     assert "req: numpy" in calls and "req: torchsde" in calls and "req: torch>=2" not in calls
@@ -212,6 +279,54 @@ def test_a_gated_repo_fails_its_item_and_blocks_the_run_lines(vm: dict[str, Path
     assert "SETUP FAILED" in result.stdout
     missing = _apply(vm, _recipe(vm, "o/missing"))
     assert missing.returncode == 1 and "cannot read" in missing.stdout + missing.stderr
+
+
+def test_dataset_files_and_whole_repos_install_skip_and_come_back(vm: dict[str, Path]) -> None:
+    root = vm["root"]
+    recipe = parse_recipe({"hf": [
+        {"repo": "o/data", "type": "dataset", "file": "rows/train.csv", "dest": str(root / "data")},
+        {"repo": "o/data", "type": "dataset", "dest": str(root / "data")},
+        {"repo": "o/whole"}]}, "t")
+    first = _apply(vm, recipe)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert {what: state for what, state in _states(first).items() if what != "hf tool"} == {
+        "hf dataset o/data/rows/train.csv": "done", "hf dataset o/data": "done", "hf o/whole": "done"}
+    hf = root / "hf"
+    assert (hf / "datasets" / "o" / "data" / "rows" / "train.csv").read_text(encoding="utf-8") == "dataset o/data\n"
+    assert (root / "data" / "train.csv").resolve() == hf / "datasets" / "o" / "data" / "rows" / "train.csv"
+    assert (root / "data" / "data").is_symlink() and (root / "data" / "data").resolve() == hf / "datasets" / "o" / "data"
+    assert (hf / "o" / "whole" / "data" / "model.bin").read_text(encoding="utf-8") == "model o/whole\n"
+    assert not (hf / "o" / "data").exists()  # a dataset never lands where a model of that name would
+    calls = vm["log"].read_text(encoding="utf-8")
+    assert "hf download o/data rows/train.csv --local-dir " in calls and calls.count("--repo-type dataset") == 2
+
+    again = _apply(vm, recipe)
+    assert again.returncode == 0 and {state for what, state in _states(again).items() if what != "hf tool"} == {
+        "skipped"}
+    assert vm["log"].read_text(encoding="utf-8") == calls  # no download the second time
+
+    for folder in (hf / "datasets" / "o" / "data", hf / "o" / "whole"):  # emptied, .cache included
+        shutil.rmtree(folder)
+        folder.mkdir()
+    third = _apply(vm, recipe)
+    assert third.returncode == 0, third.stdout + third.stderr
+    assert {what: state for what, state in _states(third).items() if what != "hf tool"} == {
+        "hf dataset o/data/rows/train.csv": "done", "hf dataset o/data": "done", "hf o/whole": "done"}
+    assert (root / "data" / "data" / "README.md").exists() and (hf / "o" / "whole" / "README.md").exists()
+    labels = [item.what for item in setupscript.parse_timings(third.stdout)[0]]
+    assert labels.index("hf dataset o/data") < labels.index("hf dataset o/data/rows/train.csv")  # whole repos first
+
+
+def test_a_dataset_is_gate_checked_on_the_datasets_api(vm: dict[str, Path]) -> None:
+    gated = _apply(vm, parse_recipe({"hf": [{"repo": "o/closed", "type": "dataset"}]}, "t"))
+    assert gated.returncode == 1 and "o/closed is gated ('auto')" in gated.stdout + gated.stderr
+    model_only = _apply(vm, parse_recipe({"hf": [{"repo": "o/open", "type": "dataset", "file": "f"}]}, "t"))
+    assert model_only.returncode == 1 and "o/open: cannot read" in model_only.stdout + model_only.stderr
+    assert not (vm["root"] / "hf" / "datasets" / "o" / "open").exists()
+
+
+def _states(result: subprocess.CompletedProcess[str]) -> dict[str, str]:
+    return {item.what: item.state for item in setupscript.parse_timings(result.stdout)[0]}
 
 
 def test_parse_timings() -> None:

@@ -696,3 +696,93 @@ were not run live; the main session reruns the check after this round.
 - `tests/test_setup_url.py` now has 37 tests. The script tests take 0.5-3.3 s each on this loaded machine
   (load average about 5); the first one runs the script three times.
 - Test after the fixes: `timeout 300 .venv/bin/python -m pytest -q`: 272 passed in 28.9 s (load average 3.8).
+
+## Step 12 — dataset repos in hf
+
+**Built.** `hf` items take `type: model|dataset` (default `model`) and `file` is optional: without it
+the whole repo is downloaded (`hf download REPO --local-dir DIR`). A dataset is gate-checked against
+`https://huggingface.co/api/datasets/<repo>` (anything but `"gated": false` fails the item, as for
+models), downloaded with `--repo-type dataset` and stored in `/content/hf/datasets/<repo>/`; models
+stay in `/content/hf/<repo>/`. The download environment is unchanged (no token). Part 0 (its own
+commit): the `url` resume fallback keeps the partial file unless curl says the server cannot resume.
+
+**Files.** `src/schu_colab/{recipes,setupscript,machine_setup}.py`, `tests/test_setup.py`,
+`tests/test_setup_url.py`, `recipes/example.yaml`, `README.md`, `AGENTS.md` and
+`src/schu_colab/data/AGENTS.md`, `tasklist.md`.
+
+**Interfaces.** `HfItem(repo, file=None, dest=None, type="model")` (`file` was required; `type` is
+new, last, so positional calls keep working). `recipes.HF_TYPES = ("model", "dataset")`; `HF_KEYS`
+has `file` optional and `type`. In `setupscript`: `HF_API` is now the API root
+`https://huggingface.co/api` (it was `.../api/models`); the gate URL is `HF_API/<type>s/<repo>`, so
+the `hf_api` argument of `setup_script` is a root too. New `hf_repo_dir(item, hf_dir)`; `hf_path`
+returns the repo folder for a whole repo; `hf_check` names the link after the repo for a whole repo.
+`describe`: `hf o/m/f` (model file, unchanged), `hf o/m` (whole model), `hf dataset o/d/f`,
+`hf dataset o/d`. `as_dict` carries `type`.
+
+**Decisions.**
+- **Whole-repo `dest`: a folder that gets a link named like the repo** (the part after `/`):
+  `{repo: o/d, type: dataset, dest: /content/data/}` gives `/content/data/d -> /content/hf/datasets/o/d`.
+  Why: the existing `hf` rule is "`dest` is a folder that gets one link", and the `url` section's `dest`
+  is a folder too (things land inside it). "dest is the link itself" would make the same key mean a
+  folder for a file and a path for a repo, and an existing non-empty `dest` (like
+  `ComfyUI/models/checkpoints/`) would get the link inside it anyway (`ln` into a directory). Two
+  repos with the same name part in one `dest` share one link (the later wins), as two files of one
+  basename do today.
+- **Marker keys:** `item_key` leaves `type` out of an `hf` item of type `model`, so an item without
+  `type` and with `file` hashes exactly the fields it hashed at `e31e204`. The test
+  `test_marker_keys_of_items_without_a_type_are_the_ones_of_e31e204` pins literal keys computed
+  with the code at `e31e204` before the change: `hf-130f209fd01d7a1b` (the example VAE with dest),
+  `hf-9b41cc8c52ae398e` (`o/m`, `f.bin`, no dest), and one item each of `apt`, `pip`, `git`, `url`,
+  `run`. A dataset key includes `type`, so a dataset and a model of the same repo/file differ; the
+  labels differ by the word `dataset`.
+- `datasets` as a model repo's owner is a parse error (with the hint `type: dataset`): a model
+  `datasets/x` would land in `/content/hf/datasets/x/`, the dataset folder space. Hugging Face has
+  no user `datasets` (that path is the dataset listing), so no real model is refused.
+- Whole-repo skip: the marker plus `have` on the check path (the link in `dest`, or the repo folder
+  without `dest`), which since Step 11 needs a folder not empty; no second check. After the
+  download, a whole-repo item fails unless the folder holds something besides `.cache`.
+- Whole-repo items download before single files in the background subshell (stable sort): with a
+  file item of the same repo first, an emptied repo folder was refilled by that one file and the
+  whole-repo item was then skipped (found by the new script test).
+- `file: null` is a parse error (`must be a non-empty string`), not a whole repo; leave `file` out.
+- **Part 0:** `_url_body`'s resume: curl exit 33 or 36 (the server cannot resume) deletes the partial
+  file and downloads from the start (`the server cannot resume the partial download (curl exit N)`);
+  a wrong hash after a resume that succeeded does the same (`did not resume to the right file`); any
+  other exit fails the item with `the download stopped (curl exit N); the partial file is kept and the
+  next run resumes it`. The test curl stand-in takes `CURL_RESUME_EXIT=N` (was `CURL_NO_RESUME`);
+  new test with 7: item failed, partial kept, no download from the start, the next run finishes it.
+  The README and the `setupscript` docstring now say that `unzip` exits non-zero on warnings (an
+  absolute member path it strips) and the item then fails.
+
+**Live check (`sc-test`, CPU Standard, 0.08 units/h, colab session managed by the main session,
+`hf` 1.33.0 on the VM), 22:06 UTC.** Repos checked first on the API (all `"gated": false`):
+`cornell-movie-review-data/rotten_tomatoes` (dataset, file `validation.parquet`, 90001 bytes),
+`lhoestq/demo1` (dataset, whole, 4 files, 5695 bytes), `sshleifer/tiny-gpt2` (model, whole, 9 files,
+4734064 bytes), `hf-internal-testing/tiny-random-bert` (model, file `model.safetensors`, 520212
+bytes). `/content/hf` held 5.4 MB afterwards.
+
+| run | result | VM s | here s |
+|---|---|---|---|
+| 1 | 4 items done (whole repos first: demo1 2 s, tiny-gpt2 1 s, then the two files 1 s each) | 5 | 7.2 |
+| 2 | 4 skipped | 0 | 2.1 |
+| 3, after `rm -rf /content/hf/sshleifer/tiny-gpt2` and `rm -rf .../lhoestq/demo1/*` | tiny-gpt2 done again; demo1 skipped (the `*` left `.cache` and `.gitattributes`) | 1 | 3.0 |
+| 4 `--force` | 5 done (demo1 complete again) | 3 | 4.3 |
+
+On the VM: `/content/live12/data/demo1 -> /content/hf/datasets/lhoestq/demo1`,
+`/content/live12/data/validation.parquet -> /content/hf/datasets/cornell-movie-review-data/rotten_tomatoes/validation.parquet`
+(pyarrow read 1066 rows), `/content/live12/models/tiny-gpt2 -> /content/hf/sshleifer/tiny-gpt2`,
+`/content/live12/models/bert/model.safetensors -> /content/hf/hf-internal-testing/tiny-random-bert/model.safetensors`.
+`hf download` keeps a `.cache/` folder inside every local dir. The files are left on `sc-test`.
+
+**Known gaps.** A whole repo counts as present while its folder is not empty, so deleting some of its
+files (or `rm -rf DIR/*`, which leaves `.cache` and dot files) does not make the next run fetch it;
+delete the folder or use `--force` (README says so). Gated repos and tokens stay out of scope. Spaces
+are not a type. Part 0 was not run live (no outage to provoke on Colab).
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q`: 284 passed in 21.1 s and 30.2 s on two runs (load-dependent; `tests/test_setup.py`
+35 tests, 4.0 s alone). New: parsing of types and whole repos and 4 more mistake cases, the pinned
+keys, the generated lines for the four cases, a real-bash run with the fake `hf` (now parsing
+`--local-dir`/`--repo-type`, writing whole repos and a `.cache` folder) and `file://` model and dataset
+API folders: a dataset file, a whole dataset repo and a whole model repo, then all skipped with no
+`hf` call, then re-run after both folders are emptied; a gated dataset and a dataset only on the
+models API both fail.

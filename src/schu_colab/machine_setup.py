@@ -163,8 +163,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "(setup-<names>): apt, pip and git while the Hugging Face and url downloads run beside them, then the "
                     "run lines. Prints the job's ### timing lines as they come and a summary at the end. Items done "
                     "before are skipped (markers in /content/.schu-colab/setup); --force runs them again. A recipe "
-                    "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest}; "
-                    "ungated only, no token), url ({url, dest, sha256, extract}; https only, sha256 required, extract "
+                    "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest, type}; "
+                    "type model or dataset, default model; no file: the whole repo; dest is a folder that gets a "
+                    "link named like the file or repo; ungated only, no token), url ({url, dest, sha256, extract}; https only, sha256 required, extract "
                     "tar, zip, gz or none, default from the file name) and run; see recipes/example.yaml.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")

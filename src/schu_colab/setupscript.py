@@ -12,8 +12,11 @@ in Ns (N failed)`` (exit 1). A finished item writes its marker ``MARKERS/<item_k
 (and, for ``git``, ``hf`` and ``url``, its check path still there, a folder not empty) it is skipped
 unless ``force``.
 
-An ``hf`` item first asks ``https://huggingface.co/api/models/<repo>`` and fails unless ``gated``
-is ``false``; downloads run with every token variable removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``).
+An ``hf`` item first asks ``https://huggingface.co/api/models/<repo>`` (``/api/datasets/<repo>``
+for a dataset) and fails unless ``gated`` is ``false``; downloads run with every token variable
+removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``), into ``HF_DIR/<repo>`` (``HF_DIR/datasets/<repo>``),
+one file or, without ``file``, the whole repo; whole repos download before single files, so an emptied
+repo folder is filled again by its whole-repo item, not first by a file item of that repo.
 
 A ``url`` item downloads with ``curl`` (:data:`CURL`: fail on an HTTP error, follow redirects,
 retry, give up on a stalled transfer) to ``DEST/.schu-colab-<item_key>.download``. A partial file
@@ -41,7 +44,8 @@ from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, UrlItem, descr
 #: Where the item markers and the Hugging Face downloads live on the VM.
 MARKERS = "/content/.schu-colab/setup"
 HF_DIR = "/content/hf"
-HF_API = "https://huggingface.co/api/models"
+#: The Hugging Face API; an item's gate check reads ``HF_API/models/<repo>`` or ``HF_API/datasets/<repo>``.
+HF_API = "https://huggingface.co/api"
 #: The curl call of a ``url`` item: no stall longer than 120 s under 1 KiB/s, 5 retries of transient errors.
 CURL = "curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 120 --retry 5 --retry-delay 5"
 #: The first four bytes of a zstd frame, as ``od -An -tx1`` prints them without spaces.
@@ -51,7 +55,7 @@ HF_TOOL = "huggingface_hub[hf_xet]"
 #: requirements.txt lines left out so Colab's torch is kept.
 TORCH_LINES = r"^\s*(torch|torchvision|torchaudio)\s*([<>=~!;\[]|$)"
 
-#: Run as ``python3 -c GATE URL REPO``: exit 0 only when the model's API answer says ``"gated": false``.
+#: Run as ``python3 -c GATE URL REPO``: exit 0 only when the repo's API answer says ``"gated": false``.
 GATE = """import json, sys, urllib.error, urllib.request
 url, repo = sys.argv[1], sys.argv[2]
 try:
@@ -159,25 +163,40 @@ def _git_body(item: GitItem) -> list[str]:
     return lines
 
 
+def hf_repo_dir(item: HfItem, hf_dir: str = HF_DIR) -> str:
+    """The folder the repo of ``item`` is downloaded into: ``HF_DIR/<repo>`` for a model,
+    ``HF_DIR/datasets/<repo>`` for a dataset."""
+    return f"{hf_dir}/datasets/{item.repo}" if item.type == "dataset" else f"{hf_dir}/{item.repo}"
+
+
 def hf_path(item: HfItem, hf_dir: str = HF_DIR) -> str:
-    """Where the file of ``item`` is downloaded on the VM."""
-    return f"{hf_dir}/{item.repo}/{item.file}"
+    """Where ``item`` is downloaded on the VM: its file, or for a whole repo the repo's folder."""
+    return hf_repo_dir(item, hf_dir) + ("" if item.file is None else f"/{item.file}")
 
 
 def hf_check(item: HfItem, hf_dir: str = HF_DIR) -> str:
-    """The path that proves ``item`` is still there: its link in ``dest``, or the download itself."""
-    return f"{item.dest.rstrip('/')}/{item.file.rsplit('/', 1)[-1]}" if item.dest else hf_path(item, hf_dir)
+    """The path that proves ``item`` is still there: its link in ``dest`` (named like the file, or for a
+    whole repo like the repo), or the download itself. The script's ``have`` also needs a folder not empty."""
+    if not item.dest:
+        return hf_path(item, hf_dir)
+    return f"{item.dest.rstrip('/')}/{(item.file or item.repo).rsplit('/', 1)[-1]}"
 
 
 def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
-    repo, file, path = shlex.quote(item.repo), shlex.quote(item.file), shlex.quote(hf_path(item, hf_dir))
+    repo, path, folder = shlex.quote(item.repo), shlex.quote(hf_path(item, hf_dir)), hf_repo_dir(item, hf_dir)
+    what = "" if item.file is None else f" {shlex.quote(item.file)}"
+    kind = "" if item.type == "model" else f" --repo-type {shlex.quote(item.type)}"
+    wrote = (f"[ -f {path} ] || {{ echo {shlex.quote(f'hf download wrote no {hf_path(item, hf_dir)}')}; return 1; }}"
+             if item.file is not None else
+             f"ls -A {path} 2>/dev/null | grep -qvx .cache || "
+             f"{{ echo {shlex.quote(f'hf download wrote nothing into {folder}')}; return 1; }}")
     lines = [
-        f'python3 -c "$GATE" {shlex.quote(f"{hf_api}/{item.repo}")} {repo} || return',
+        f'python3 -c "$GATE" {shlex.quote(f"{hf_api}/{item.type}s/{item.repo}")} {repo} || return',
         "local out",
         "out=$(env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_XET_HIGH_PERFORMANCE=1 "
-        f'hf download {repo} {file} --local-dir {shlex.quote(f"{hf_dir}/{item.repo}")} 2>&1) '
+        f"hf download {repo}{what} --local-dir {shlex.quote(folder)}{kind} 2>&1) "
         "|| { printf '%s\\n' \"$out\" | tail -n 5; return 1; }",
-        f"[ -f {path} ] || {{ echo {shlex.quote(f'hf download wrote no {hf_path(item, hf_dir)}')}; return 1; }}",
+        wrote,
     ]
     if item.dest:
         dest = shlex.quote(item.dest)
@@ -270,7 +289,8 @@ def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: boo
                   _function("hf_tool", [f"command -v hf >/dev/null && python3 -c 'import hf_xet' 2>/dev/null && return 0",
                                         f"pip install -q -U {shlex.quote(HF_TOOL)} || command -v hf >/dev/null"]),
                   's=$(date +%s); stamp "start hf tool"; hf_tool; stamp "done hf tool in $(took $s)"']
-        for index, item in enumerate(by_section["hf"]):
+        # whole repos first: a file item of the same repo would refill an emptied repo folder before its check
+        for index, item in enumerate(sorted(by_section["hf"], key=lambda item: getattr(item.entry, "file", None) is not None)):
             assert isinstance(item.entry, HfItem)
             lines.append(_function(f"hf_{index}", _hf_body(item.entry, hf_dir, hf_api)))
             downloads.append(_item_line(item, f"hf_{index}", hf_check(item.entry, hf_dir)))

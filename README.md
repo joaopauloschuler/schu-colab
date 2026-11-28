@@ -229,8 +229,9 @@ apt: [ffmpeg]
 pip: ["huggingface_hub[hf_xet]"]
 git:
   - {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
-hf:   # ungated Hugging Face files, no token
+hf:   # ungated Hugging Face files or whole repos (no file), models or datasets, no token
   - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
+  - {repo: OWNER/NAME, type: dataset, dest: /content/data/}
 url:  # https archives, sha256 required; extract: tar|zip|gz|none (default from the file name)
   - {url: https://example.org/data.tar.gz, dest: /content/data, sha256: <64 hex>}
 run:
@@ -241,10 +242,16 @@ run:
 first, then the files; an identical item appears once). The `hf` and `url` downloads run in the background
 while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). A
 `git` item with `requirements: true` installs `DEST/requirements.txt` without its torch lines
-(Colab's torch is kept); a folder that already holds files gets the clone around them. An `hf` file
-goes to `/content/hf/<repo>/<file>` and `dest` (a folder) gets a symlink to it; the item fails
-unless `https://huggingface.co/api/models/<repo>` says `"gated": false`, and downloads run with
-every token variable removed (`hf download`, xet transfer). A `url` item is downloaded with `curl`
+(Colab's torch is kept); a folder that already holds files gets the clone around them. An `hf` item
+has `type: model` (the default) or `type: dataset`, and downloads one `file` or, without `file`, the
+whole repo. A model goes to `/content/hf/<repo>/`, a dataset to `/content/hf/datasets/<repo>/` (so a
+model and a dataset of the same name never meet; `datasets` is refused as a model owner). `dest` is
+always a folder that gets one symlink: named like the file and pointing at it, or for a whole repo
+named like the repo (the part after `/`) and pointing at its folder (`{repo: o/d, type: dataset,
+dest: /content/data/}` gives `/content/data/d`). The item fails unless
+`https://huggingface.co/api/models/<repo>` (`/api/datasets/<repo>`) says `"gated": false`, and
+downloads run with every token variable removed (`hf download`, `--repo-type dataset` for a
+dataset, xet transfer); whole repos download before single files. A `url` item is downloaded with `curl`
 (fails on an HTTP error, follows redirects, retries, gives up after 120 s under 1 KiB/s) to a hidden
 file in `dest`; a partial file from an earlier run is resumed, and downloaded again from the start
 when the server cannot resume (curl exit 33 or 36) or the resumed file has the wrong hash; any other
@@ -265,7 +272,8 @@ Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT`; `setup` p
 as they come (`job logs --from`) and ends with a table of each item's start offset and seconds. A
 finished item leaves a marker in `/content/.schu-colab/setup/` (a hash of the item), so the same
 command again skips what is done (a `git`, `hf` or `url` item also needs its clone, file or unpacked
-`dest` still there);
+`dest` still there; a whole `hf` repo needs its folder not empty, and `hf download` keeps a `.cache`
+folder in it, so delete that too to fetch the repo again);
 `--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
 the last log lines. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the `--nodes` in its
 `custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and EGL vendor

@@ -7,15 +7,19 @@ The format (every key is optional; any other key is an error)::
     git:                                # clones; ref (a branch, tag or commit) is checked out
       - {url: https://github.com/comfyanonymous/ComfyUI, dest: /content/ComfyUI, ref: master,
          requirements: true}            # requirements: pip install DEST/requirements.txt, torch lines left out
-    hf:                                 # ungated Hugging Face files, downloaded without a token
+    hf:                                 # ungated Hugging Face files or whole repos, downloaded without a token
       - {repo: unsloth/LTX-2.3-GGUF, file: vae/x.safetensors, dest: /content/ComfyUI/models/vae/}
+      - {repo: OWNER/DATA, type: dataset, dest: /content/data/}   # no file: the whole repo
     url:                                # https archives, checked with sha256 and unpacked into dest
       - {url: https://example.org/data.tar.gz, dest: /content/data, sha256: <64 hex>, extract: tar}
     run:                                # shell lines, in order, after everything above
       - nvidia-smi                      # (a first line "# text" labels a multi-line entry)
 
-An ``hf`` file goes to ``/content/hf/<repo>/<file>``; ``dest`` is a folder that gets a symlink to
-it. A relative path is under ``/content``. A ``url`` item needs an ``https://`` URL that ends in a
+An ``hf`` item has ``type`` ``model`` (the default) or ``dataset``; without ``file`` the whole repo is
+downloaded. A model goes to ``/content/hf/<repo>/``, a dataset to ``/content/hf/datasets/<repo>/``
+(so ``datasets`` is not accepted as a model repo's owner). ``dest`` is always a folder that gets one
+symlink: named like the file and pointing at it, or, for a whole repo, named like the repo (the part
+after the ``/``) and pointing at the repo folder. A relative path is under ``/content``. A ``url`` item needs an ``https://`` URL that ends in a
 file name, an absolute ``dest`` folder and the file's ``sha256``; ``extract`` (``tar``, ``zip``, ``gz``
 or ``none``) defaults from the file name: ``.tar``, ``.tar.gz``, ``.tgz``, ``.tar.bz2``, ``.tar.xz``
 and ``.tar.zst`` are ``tar``, ``.zip`` is ``zip``, any other ``.gz`` is ``gz``, the rest ``none``.
@@ -42,7 +46,9 @@ from schu_colab.errors import SchuColabError
 #: The sections of a recipe, in the order they appear in the file.
 SECTIONS = ("apt", "pip", "git", "hf", "url", "run")
 GIT_KEYS = {"url": True, "dest": True, "ref": False, "requirements": False}
-HF_KEYS = {"repo": True, "file": True, "dest": False}
+HF_KEYS = {"repo": True, "file": False, "dest": False, "type": False}
+#: The Hugging Face repo types an ``hf`` item can name; the first is the default.
+HF_TYPES = ("model", "dataset")
 URL_KEYS = {"url": True, "dest": True, "sha256": True, "extract": False}
 #: How a ``url`` item is unpacked: ``tar -xf``, unzip, ``gunzip``, or the file placed as it is.
 EXTRACTS = ("tar", "zip", "gz", "none")
@@ -65,11 +71,13 @@ class GitItem:
 
 @dataclass(frozen=True)
 class HfItem:
-    """One ungated Hugging Face file: ``file`` of the model repo ``repo``, linked into the folder ``dest``."""
+    """An ungated Hugging Face download: ``file`` of the repo ``repo`` (the whole repo when ``file`` is
+    None), linked into the folder ``dest``; ``type`` is ``model`` or ``dataset``."""
 
     repo: str
-    file: str
+    file: str | None = None
     dest: str | None = None
+    type: str = "model"
 
 
 @dataclass(frozen=True)
@@ -151,11 +159,19 @@ def _hf(value: Any, source: str, where: str) -> HfItem:
     repo = _text(data["repo"], source, f"{where}.repo")
     if not REPO_PATTERN.fullmatch(repo):
         raise _fail(source, f"{where}.repo {repo!r} is not OWNER/NAME")
-    file = _text(data["file"], source, f"{where}.file")
-    if file.startswith("/") or ".." in file.split("/"):
-        raise _fail(source, f"{where}.file {file!r} must be a path inside the repo")
+    kind = data.get("type", HF_TYPES[0])
+    if kind not in HF_TYPES:
+        raise _fail(source, f"{where}.type {kind!r} is not one of {', '.join(HF_TYPES)}")
+    if kind == "model" and repo.split("/", 1)[0] == "datasets":
+        raise _fail(source, f"{where}.repo {repo!r} has the owner 'datasets'; for a dataset write type: dataset "
+                            "and repo: OWNER/NAME")
+    file = None
+    if "file" in data:
+        file = _text(data["file"], source, f"{where}.file")
+        if file.startswith("/") or ".." in file.split("/"):
+            raise _fail(source, f"{where}.file {file!r} must be a path inside the repo")
     dest = data.get("dest")
-    return HfItem(repo, file, None if dest is None else _text(dest, source, f"{where}.dest"))
+    return HfItem(repo, file, None if dest is None else _text(dest, source, f"{where}.dest"), kind)
 
 
 def url_name(url: str) -> str:
@@ -245,19 +261,25 @@ def load_recipe(path: str | Path) -> Recipe:
 
 
 def item_key(section: str, item: str | GitItem | HfItem | UrlItem) -> str:
-    """The marker name of one item: a short SHA-256 of its section and fields."""
-    fields = item if isinstance(item, str) else asdict(item)
+    """The marker name of one item: a short SHA-256 of its section and fields. An ``hf`` item of
+    ``type`` ``model`` leaves ``type`` out, so a model file keeps the key it had before ``hf`` items
+    had a type, and its marker on a VM still counts."""
+    fields: Any = item if isinstance(item, str) else asdict(item)
+    if isinstance(item, HfItem) and item.type == "model":
+        del fields["type"]
     text = json.dumps([section, fields], sort_keys=True, ensure_ascii=False)
     return f"{section}-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}"
 
 
 def describe(section: str, item: str | GitItem | HfItem | UrlItem) -> str:
-    """A short label for one item (``hf unsloth/X/vae/a.safetensors``), as the log and the summary show it.
+    """A short label for one item (``hf unsloth/X/vae/a.safetensors``, ``hf dataset o/d`` for a whole
+    dataset repo), as the log and the summary show it.
     A ``run`` line whose first line is a ``# comment`` is labelled by that comment."""
     if isinstance(item, GitItem):
         return f"git {item.url.rstrip('/').removesuffix('.git').rsplit('/', 1)[-1]}"
     if isinstance(item, HfItem):
-        return f"hf {item.repo}/{item.file}"
+        kind = "" if item.type == "model" else f"{item.type} "
+        return f"hf {kind}{item.repo}" + ("" if item.file is None else f"/{item.file}")
     if isinstance(item, UrlItem):
         return f"url {url_name(item.url)}"
     first = item.strip().splitlines()[0]

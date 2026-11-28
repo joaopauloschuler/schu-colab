@@ -55,7 +55,8 @@ curl -s http://127.0.0.1:8188/system_stats
 ```
 
 On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
-(`{repo, file, dest}`), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
+(`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; `dest`
+gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
 unpacked into `dest`) and `run`; done items are skipped the next time.
 
 (c) Push a project, run a long job detached, follow it, pull the results:
