@@ -648,6 +648,13 @@ accepted, stored lower case); `extract` is `tar|zip|gz|none`, by default `tar` f
 a real https download, redirects and resume over HTTP were not tried (resume was tried with
 `file://` only). The `url` items download one after another after the `hf` items, not in parallel.
 `recipes/example.yaml` has only a commented `url` example (no file with a verified hash to fetch).
+A live check on a CPU session `sc-test` was asked for later in the step. It was not run: the
+permission system refused `schu-colab new sc-test --gpu CPU`, so no session was created. The prepared
+recipe used `https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-1.7.1.tar.gz` (1950645 bytes,
+sha256 `478c9ca129fd2e3443fe27314b455e211e0d8c60bc8ff7df703873deeee580c2`),
+`https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip` (123084 bytes, sha256
+`6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255`), both downloaded and hashed here on
+2026-11-28, and `ninja-mac.zip` of the same release given the linux zip's hash as the wrong checksum.
 
 **Test.** `timeout 300 .venv/bin/python -m pytest -q`: 265 passed in 41.2 s (load average 5 from
 other jobs on this machine; `tests/test_setup_url.py` alone: 30 passed in 0.8 s).
