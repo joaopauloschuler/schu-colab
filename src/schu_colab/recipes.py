@@ -19,7 +19,8 @@ An ``hf`` item has ``type`` ``model`` (the default) or ``dataset``; without ``fi
 downloaded. A model goes to ``/content/hf/<repo>/``, a dataset to ``/content/hf/datasets/<repo>/``
 (so ``datasets`` is not accepted as a model repo's owner). ``dest`` is always a folder that gets one
 symlink: named like the file and pointing at it, or, for a whole repo, named like the repo (the part
-after the ``/``) and pointing at the repo folder. A relative path is under ``/content``. A ``url`` item needs an ``https://`` URL that ends in a
+after the ``/``) and pointing at the repo folder; two items whose links would collide with different
+targets are refused when the script is made. A relative path is under ``/content``. A ``url`` item needs an ``https://`` URL that ends in a
 file name, an absolute ``dest`` folder and the file's ``sha256``; ``extract`` (``tar``, ``zip``, ``gz``
 or ``none``) defaults from the file name: ``.tar``, ``.tar.gz``, ``.tgz``, ``.tar.bz2``, ``.tar.xz``
 and ``.tar.zst`` are ``tar``, ``.zip`` is ``zip``, any other ``.gz`` is ``gz``, the rest ``none``.
@@ -157,14 +158,15 @@ def _git(value: Any, source: str, where: str) -> GitItem:
 def _hf(value: Any, source: str, where: str) -> HfItem:
     data = _mapping(value, HF_KEYS, source, where)
     repo = _text(data["repo"], source, f"{where}.repo")
-    if not REPO_PATTERN.fullmatch(repo):
-        raise _fail(source, f"{where}.repo {repo!r} is not OWNER/NAME")
     kind = data.get("type", HF_TYPES[0])
+    dataset_hint = "for a dataset write type: dataset and repo: OWNER/NAME"
+    if not REPO_PATTERN.fullmatch(repo):
+        hint = f"; {dataset_hint}" if repo.split("/", 1)[0] == "datasets" else ""
+        raise _fail(source, f"{where}.repo {repo!r} is not OWNER/NAME{hint}")
     if kind not in HF_TYPES:
         raise _fail(source, f"{where}.type {kind!r} is not one of {', '.join(HF_TYPES)}")
     if kind == "model" and repo.split("/", 1)[0] == "datasets":
-        raise _fail(source, f"{where}.repo {repo!r} has the owner 'datasets'; for a dataset write type: dataset "
-                            "and repo: OWNER/NAME")
+        raise _fail(source, f"{where}.repo {repo!r} has the owner 'datasets'; {dataset_hint}")
     file = None
     if "file" in data:
         file = _text(data["file"], source, f"{where}.file")

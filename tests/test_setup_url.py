@@ -273,7 +273,8 @@ def test_a_resume_that_fails_for_another_reason_keeps_the_partial_file(vm: dict[
     _partial(item).write_bytes(b"weights ")
     result = _apply(vm, Recipe("t", url=(item,)), CURL_RESUME_EXIT="7")  # 7: could not connect
     assert result.returncode == 1 and _states(result) == {"url model.bin": "failed"}
-    assert "the download stopped (curl exit 7); the partial file is kept" in result.stdout
+    assert (f"the download stopped (curl exit 7); the partial file {_partial(item)} is kept and the next run resumes "
+            "it; delete it or run setup with --force to start over") in result.stdout
     assert "did not resume to the right file" not in result.stdout and "from the start" not in result.stdout
     assert _partial(item).read_bytes() == b"weights " and not (Path(item.dest) / "model.bin").exists()
     assert [call for call in _curl_calls(vm) if " -C " not in call] == []  # no download from the start

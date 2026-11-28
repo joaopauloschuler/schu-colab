@@ -43,7 +43,9 @@ def test_a_full_recipe_parses() -> None:
     ({"hf": [{"repo": "o/m", "type": "space"}]}, "hf[0].type 'space' is not one of model, dataset"),
     ({"hf": [{"repo": "datasets/x", "file": "f"}]}, "has the owner 'datasets'; for a dataset write type: dataset"),
     ({"hf": [{"repo": "o/m", "file": None}]}, "hf[0].file must be a non-empty string"),
-    ({"hf": [{"repo": "no-owner", "file": "f"}]}, "is not OWNER/NAME"),
+    ({"hf": [{"repo": "no-owner", "file": "f"}]}, "is not OWNER/NAME$"),
+    ({"hf": [{"repo": "datasets/o/d"}]}, "hf[0].repo 'datasets/o/d' is not OWNER/NAME; for a dataset write type: "
+                                          "dataset and repo: OWNER/NAME"),
     ({"hf": [{"repo": "o/m", "file": "../etc/passwd"}]}, "must be a path inside the repo"),
     ({"apt": "ffmpeg"}, "apt must be a list"),
     ({"apt": ["ffmpeg; rm -rf /"]}, "is not a Debian package name"),
@@ -128,9 +130,28 @@ def test_hf_lines_for_models_and_datasets_files_and_whole_repos(item: HfItem, ga
     assert setupscript.hf_check(item) == check
     assert f"item {item_key('hf', item)} {shlex.quote(describe('hf', item))} {check} hf_0" in script
     if item.dest:
-        assert f"ln -sfn {setupscript.hf_path(item)} {check}" in script
+        assert f"ln -sfnT {setupscript.hf_path(item)} {check} || {{ echo 'cannot link {check}: " in script
     if item.file is None:
         assert f"ls -A {setupscript.hf_path(item)} 2>/dev/null | grep -qvx .cache" in script
+
+
+@pytest.mark.parametrize(("first", "second"), [
+    (HfItem("o/d", None, "/content/x", "dataset"), HfItem("o/d", None, "/content/x")),
+    (HfItem("a/x", None, "/content/m/"), HfItem("b/x", None, "/content/m")),
+    (HfItem("o/m", "one/f.bin", "/content/m"), HfItem("p/n", "two/f.bin", "/content/m")),
+])
+def test_two_hf_items_with_one_link_and_two_targets_are_an_error(first: HfItem, second: HfItem) -> None:
+    recipes = [Recipe("a", hf=(first,)), Recipe("b", hf=(second,))]
+    with pytest.raises(SchuColabError, match=f"would both be linked as {setupscript.hf_check(second)}; give one of "
+                                             "them another dest") as error:
+        setupscript.setup_script(recipes)
+    assert error.value.next_command == "schu-colab setup --help"
+    setupscript.setup_script(recipes, ["apt"])  # no hf item is applied: nothing to refuse
+
+
+def test_the_same_link_and_target_twice_is_not_an_error() -> None:
+    setupscript.setup_script([Recipe("a", hf=(HfItem("o/m", "f.bin", "/content/m/"),
+                                              HfItem("o/m", "f.bin", "/content/m"), HfItem("o/m", "f.bin")))])
 
 
 # -- presets ----------------------------------------------------------------------------------------
@@ -323,6 +344,33 @@ def test_a_dataset_is_gate_checked_on_the_datasets_api(vm: dict[str, Path]) -> N
     model_only = _apply(vm, parse_recipe({"hf": [{"repo": "o/open", "type": "dataset", "file": "f"}]}, "t"))
     assert model_only.returncode == 1 and "o/open: cannot read" in model_only.stdout + model_only.stderr
     assert not (vm["root"] / "hf" / "datasets" / "o" / "open").exists()
+
+
+def test_a_real_folder_where_the_link_goes_fails_the_item_and_a_stale_link_is_replaced(
+        vm: dict[str, Path]) -> None:
+    models = vm["root"] / "models"
+    (models / "whole").mkdir(parents=True)  # a real folder named like the repo, as ComfyUI's models/vae/
+    (models / "whole" / "own.txt").write_text("mine\n", encoding="utf-8")
+    recipe = parse_recipe({"hf": [{"repo": "o/whole", "dest": str(models)},
+                                  {"repo": "o/open", "file": "vae/v.safetensors", "dest": str(models)}]}, "t")
+    blocked = _apply(vm, recipe)
+    assert blocked.returncode == 1 and _states(blocked)["hf o/whole"] == "failed"
+    assert (f"cannot link {models / 'whole'}: a real folder of that name is in the way; move or delete it, or give "
+            "the item another dest") in blocked.stdout
+    assert sorted(path.name for path in (models / "whole").iterdir()) == ["own.txt"]  # nothing nested
+    assert not (vm["root"] / "markers" / item_key("hf", recipe.hf[0])).exists()
+
+    shutil.rmtree(models / "whole")
+    (models / "v.safetensors").unlink()
+    (models / "v.safetensors").symlink_to(vm["root"] / "gone")  # a stale link
+    marker = vm["root"] / "markers" / item_key("hf", recipe.hf[1])
+    marker.unlink()
+    fixed = _apply(vm, recipe)
+    assert fixed.returncode == 0, fixed.stdout + fixed.stderr
+    hf = vm["root"] / "hf"
+    assert (models / "whole").is_symlink() and (models / "whole").resolve() == hf / "o" / "whole"
+    assert (models / "v.safetensors").resolve() == hf / "o" / "open" / "vae" / "v.safetensors"
+    assert not (hf / "o" / "whole" / "whole").exists()
 
 
 def _states(result: subprocess.CompletedProcess[str]) -> dict[str, str]:

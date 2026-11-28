@@ -16,7 +16,10 @@ An ``hf`` item first asks ``https://huggingface.co/api/models/<repo>`` (``/api/d
 for a dataset) and fails unless ``gated`` is ``false``; downloads run with every token variable
 removed (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``), into ``HF_DIR/<repo>`` (``HF_DIR/datasets/<repo>``),
 one file or, without ``file``, the whole repo; whole repos download before single files, so an emptied
-repo folder is filled again by its whole-repo item, not first by a file item of that repo.
+repo folder is filled again by its whole-repo item, not first by a file item of that repo. The link in
+``dest`` is made with ``ln -sfnT``: an old link is replaced, a real folder of that name fails the item.
+Two ``hf`` items whose links in ``dest`` would have the same path but different targets are an error
+before any script is made (:func:`check_hf_links`).
 
 A ``url`` item downloads with ``curl`` (:data:`CURL`: fail on an HTTP error, follow redirects,
 retry, give up on a stalled transfer) to ``DEST/.schu-colab-<item_key>.download``. A partial file
@@ -39,6 +42,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from schu_colab.errors import SchuColabError
 from schu_colab.recipes import SECTIONS, GitItem, HfItem, Recipe, UrlItem, describe, item_key, url_name
 
 #: Where the item markers and the Hugging Face downloads live on the VM.
@@ -182,6 +186,21 @@ def hf_check(item: HfItem, hf_dir: str = HF_DIR) -> str:
     return f"{item.dest.rstrip('/')}/{(item.file or item.repo).rsplit('/', 1)[-1]}"
 
 
+def check_hf_links(items: Sequence[Item], hf_dir: str = HF_DIR) -> None:
+    """Raise :class:`SchuColabError` when two ``hf`` items among ``items`` would make the same link in their
+    ``dest`` point at different downloads (the later one would replace the earlier, and both keep markers)."""
+    links: dict[str, Item] = {}
+    for item in items:
+        if not isinstance(item.entry, HfItem) or not item.entry.dest:
+            continue
+        link = hf_check(item.entry, hf_dir)
+        other = links.setdefault(link, item)
+        assert isinstance(other.entry, HfItem)
+        if hf_path(other.entry, hf_dir) != hf_path(item.entry, hf_dir):
+            raise SchuColabError(f"the hf items {other.label!r} and {item.label!r} would both be linked as {link}; "
+                                 "give one of them another dest", "schu-colab setup --help")
+
+
 def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
     repo, path, folder = shlex.quote(item.repo), shlex.quote(hf_path(item, hf_dir)), hf_repo_dir(item, hf_dir)
     what = "" if item.file is None else f" {shlex.quote(item.file)}"
@@ -199,8 +218,13 @@ def _hf_body(item: HfItem, hf_dir: str, hf_api: str) -> list[str]:
         wrote,
     ]
     if item.dest:
-        dest = shlex.quote(item.dest)
-        lines.append(f"mkdir -p {dest} && ln -sfn {path} {shlex.quote(hf_check(item, hf_dir))}")
+        link = hf_check(item, hf_dir)
+        # -T: a real folder at the link path fails the item instead of getting the link inside it
+        lines.append(f"mkdir -p {shlex.quote(item.dest)} || return")
+        lines.append(f"ln -sfnT {path} {shlex.quote(link)} || {{ echo "
+                     + shlex.quote(f"cannot link {link}: a real folder of that name is in the way; move or delete "
+                                   "it, or give the item another dest")
+                     + "; return 1; }")
     return lines
 
 
@@ -242,8 +266,8 @@ def _url_body(item: UrlItem, key: str) -> list[str]:
         # 33 and 36: the server cannot resume; any other failure keeps the partial file for the next run
         '  if [ $rc = 33 ] || [ $rc = 36 ]; then echo "the server cannot resume the partial download (curl exit $rc); '
         'downloading from the start"; rm -f "$f"',
-        '  elif [ $rc != 0 ]; then echo "the download stopped (curl exit $rc); the partial file is kept and the next '
-        'run resumes it"; return $rc',
+        '  elif [ $rc != 0 ]; then echo "the download stopped (curl exit $rc); the partial file $f is kept and the '
+        'next run resumes it; delete it or run setup with --force to start over"; return $rc',
         '  else got=$(sha256sum "$f" | cut -d " " -f 1)',
         '    [ "$got" = "$want" ] || { echo "the partial download did not resume to the right file; '
         'downloading from the start"; rm -f "$f"; }',
@@ -279,6 +303,7 @@ def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: boo
                  markers: str = MARKERS, hf_dir: str = HF_DIR, hf_api: str = HF_API) -> str:
     """The bash script that applies ``recipes`` (the sections in ``only``, or all) on the VM."""
     items = merged_items(recipes, only)
+    check_hf_links(items, hf_dir)
     by_section = {section: [item for item in items if item.section == section] for section in SECTIONS}
     head = HEAD.format(markers=shlex.quote(markers), hf_dir=shlex.quote(hf_dir), force=int(force),
                        torch=shlex.quote(TORCH_LINES))

@@ -248,15 +248,19 @@ whole repo. A model goes to `/content/hf/<repo>/`, a dataset to `/content/hf/dat
 model and a dataset of the same name never meet; `datasets` is refused as a model owner). `dest` is
 always a folder that gets one symlink: named like the file and pointing at it, or for a whole repo
 named like the repo (the part after `/`) and pointing at its folder (`{repo: o/d, type: dataset,
-dest: /content/data/}` gives `/content/data/d`). The item fails unless
+dest: /content/data/}` gives `/content/data/d`). An old link there is replaced; a real folder of
+that name (ComfyUI's own `models/vae/` for a repo `o/vae` with `dest: /content/ComfyUI/models`) fails
+the item. Two `hf` items whose links would have the same path but point at different downloads (a
+model and a dataset `o/d`, the repos `a/x` and `b/x`, or two files of one name, in one `dest`) are an
+error before anything runs. The item fails unless
 `https://huggingface.co/api/models/<repo>` (`/api/datasets/<repo>`) says `"gated": false`, and
 downloads run with every token variable removed (`hf download`, `--repo-type dataset` for a
 dataset, xet transfer); whole repos download before single files. A `url` item is downloaded with `curl`
 (fails on an HTTP error, follows redirects, retries, gives up after 120 s under 1 KiB/s) to a hidden
 file in `dest`; a partial file from an earlier run is resumed, and downloaded again from the start
 when the server cannot resume (curl exit 33 or 36) or the resumed file has the wrong hash; any other
-curl failure (a network outage, say) fails the item and keeps the partial file for the next run
-(`--force` starts from the start). It is checked with
+curl failure (a network outage, say) fails the item and keeps the partial file for the next run;
+the message names that file (delete it, or `--force`, to start from the start). It is checked with
 `sha256sum` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked into
 `dest` (`tar -xf`; `unzip -q -o`, or `python3 -m zipfile -e` without `unzip`, which keeps no file
 modes; `gunzip` to `dest/<name without .gz>`) and deleted, or with `extract: none` moved to

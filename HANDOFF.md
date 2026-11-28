@@ -786,3 +786,24 @@ keys, the generated lines for the four cases, a real-bash run with the fake `hf`
 API folders: a dataset file, a whole dataset repo and a whole model repo, then all skipped with no
 `hf` call, then re-run after both folders are emptied; a gated dataset and a dataset only on the
 models API both fail.
+
+**Review fixes (Step 13 Part 0, own commit).**
+- A. The `hf` link is made with `ln -sfnT` (file and whole-repo items). With `ln -sfn`, a real folder
+  at the link path (a repo `o/vae` with `dest: /content/ComfyUI/models`, where ComfyUI has a real
+  `models/vae/`) got the link nested inside it (`models/vae/vae`), the item was marked done and later
+  runs skipped it. Now the item fails with `cannot link DEST/NAME: a real folder of that name is in
+  the way; move or delete it, or give the item another dest`, writes no marker and nests nothing; an
+  old link is still replaced. `mkdir -p dest` is its own line (`|| return`). A VM that already holds
+  a marker from a nested link keeps skipping that item until `--force` (which now fails it with the
+  message). Test: a real-bash run with a real folder in the way, then a stale link replaced.
+- B. `setupscript.check_hf_links(items, hf_dir)` (called first in `setup_script`) raises
+  `SchuColabError` (`next: schu-colab setup --help`) when two `hf` items of the merged recipes would
+  make the same link with different targets: a dataset and a model `o/d`, whole repos `a/x` and
+  `b/x`, two files of one basename, in one `dest`. The same item written with and without a trailing
+  `/` on `dest` is not an error (same link, same target). Only the sections being applied are
+  checked (`--only apt` does not refuse). The Step 12 decision "the later wins" no longer holds.
+- C. A resume that fails with a curl exit other than 33/36 prints `the partial file <path> is kept
+  and the next run resumes it; delete it or run setup with --force to start over`.
+- D. A repo written `datasets/OWNER/NAME` fails with `is not OWNER/NAME; for a dataset write type:
+  dataset and repo: OWNER/NAME`.
+- Test: `timeout 300 .venv/bin/python -m pytest -q`: 290 passed in 15.5 s.
