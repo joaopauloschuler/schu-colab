@@ -29,6 +29,8 @@ and ``.tar.zst`` are ``tar``, ``.zip`` is ``zip``, any other ``.gz`` is ``gz``, 
 A zstd tar needs ``zstd`` on the VM (Colab has none; ``apt: [zstd]`` and a second ``setup`` run).
 ``apt_recommends`` (default false) installs the recipe's ``apt`` packages with ``--install-recommends``;
 a package one recipe asks for with recommends and another without is installed once, with them.
+apt adds no recommended packages to a package that is already installed, so a package installed earlier
+without them (by the image or by a recipe without the flag) does not get them.
 A JSON file is valid YAML, so ``.json`` recipes load too.
 Each entry is one *item*: :func:`item_key` hashes it, and the VM keeps a marker per finished item,
 so a re-run skips what is done (see :mod:`schu_colab.setupscript`).

@@ -6,9 +6,8 @@ missing), then the ``hf`` and then the ``url`` downloads start in one background
 in order (not after an earlier failure). ``apt`` and ``pip`` install every package not done before in one call;
 ``apt`` makes two calls when some packages come from a recipe with ``apt_recommends`` (those are installed
 with ``--install-recommends``, the others with ``--no-install-recommends``), after one ``apt-get update``.
-apt adds no recommends to a package already installed, so for such packages installed before (without
-them) a third call installs the recommends they and their automatically installed dependencies lack
-(:data:`RECOMMENDS`).
+apt adds no recommended packages to a package that is already installed, so a package installed earlier
+without them (by the image or by a recipe without the flag) does not get them.
 A package installed with recommends also writes the marker of the plain package, so a later setup that
 asks for it without recommends skips it; the plain marker alone does not count for one with recommends.
 
@@ -115,6 +114,7 @@ want() {{  # KEY WHAT WORD [MORE KEYS]: queue WORD for batch unless done before;
 APT_UPDATED=
 apt_update() {{ export DEBIAN_FRONTEND=noninteractive; [ -n "$APT_UPDATED" ] || {{ apt-get update -qq && APT_UPDATED=1; }}; }}
 apt_install() {{ apt_update && apt-get install -y -qq --no-install-recommends "$@"; }}
+apt_install_recommends() {{ apt_update && apt-get install -y -qq --install-recommends "$@"; }}
 pip_install() {{ pip install -q "$@"; }}
 requirements() {{  # DIR: pip install DIR/requirements.txt without the torch lines
   [ -f "$1/requirements.txt" ] || return 0
@@ -123,53 +123,6 @@ requirements() {{  # DIR: pip install DIR/requirements.txt without the torch lin
   pip install -q -r "$r"
 }}
 """
-
-#: Run as ``python3 -c RECOMMENDS PACKAGE...`` on the VM: print, one per line, the recommended packages not
-#: installed of the PACKAGEs and of the automatically installed packages they depend on (``apt-mark
-#: showauto``), each recommendation as its first alternative that apt can install.
-RECOMMENDS = r"""import re, subprocess, sys
-def query(*args):
-    return subprocess.run(args, capture_output=True, text=True, check=True).stdout
-def groups(field):
-    return [[re.split(r"[\s(:]", alt.strip(), maxsplit=1)[0] for alt in group.split("|")]
-            for group in field.split(",") if group.strip()]
-info, provided = {}, set()
-form = "${db:Status-Status}\t${Package}\t${Pre-Depends}, ${Depends}\t${Recommends}\t${Provides}\n"
-for line in query("dpkg-query", "-W", "-f", form).splitlines():
-    status, name, depends, recommends, provides = (line.split("\t") + [""] * 5)[:5]
-    if status == "installed":
-        info[name] = (groups(depends), groups(recommends))
-        provided.update(group[0] for group in groups(provides))
-roots, auto = set(sys.argv[1:]), set(query("apt-mark", "showauto").split())
-todo, seen = list(roots), set()
-while todo:
-    name = todo.pop()
-    if name in seen or name not in info or (name not in roots and name not in auto):
-        continue
-    seen.add(name)
-    todo += [next((alt for alt in group if alt in info), "") for group in info[name][0]]
-wanted = [group for name in sorted(seen) for group in info[name][1]
-          if not any(alt in info or alt in provided for alt in group)]
-names = sorted({alt for group in wanted for alt in group})
-policy = query("apt-cache", "policy", *names) if names else ""
-real = set(re.findall(r"^(\S+):\n\s+Installed: [^\n]*\n\s+Candidate: (?!\(none\))", policy, re.M))
-print("\n".join(sorted({next((alt for alt in group if alt in real), "") for group in wanted} - {""})))
-"""
-
-#: The ``apt`` install of packages with their recommends. apt adds no recommends to a package already
-#: installed, so for the asked packages that were installed before, :data:`RECOMMENDS` names the
-#: missing ones and they are installed too.
-APT_RECOMMENDS = r"""apt_install_recommends() {  # PACKAGES
-  apt_update || return
-  local before more
-  before=$(dpkg-query -W -f '${db:Status-Status} ${Package}\n' "$@" 2>/dev/null | sed -n 's/^installed //p')
-  apt-get install -y -qq --install-recommends "$@" || return
-  [ -n "$before" ] || return 0
-  more=$(python3 -c "$RECOMMENDS" $before) || return
-  [ -n "$more" ] || return 0
-  echo "recommended packages missing beside packages installed before without them:" $more
-  apt-get install -y -qq --install-recommends $more
-}"""
 
 TAIL = """n=$(wc -l < "$FAILS")
 if [ "$n" -gt 0 ]; then stamp "SETUP FAILED in $(took $T0) ($n failed)"; exit 1; fi
@@ -398,10 +351,8 @@ def setup_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: boo
     if downloads:
         lines.append("( " + "\n  ".join(downloads) + "\n) &\nDOWNLOADS=$!")
     lines += _batch("apt", [item for item in by_section["apt"] if not item.recommends], "apt_install")
-    recommended = [item for item in by_section["apt"] if item.recommends]
-    if recommended:
-        lines += [f"RECOMMENDS={shlex.quote(RECOMMENDS)}", APT_RECOMMENDS,
-                  *_batch("apt with recommends", recommended, "apt_install_recommends")]
+    lines += _batch("apt with recommends", [item for item in by_section["apt"] if item.recommends],
+                    "apt_install_recommends")
     lines += _batch("pip", by_section["pip"], "pip_install")
     for index, item in enumerate(by_section["git"]):
         assert isinstance(item.entry, GitItem)

@@ -1090,3 +1090,45 @@ with an address that later leaves the computer (DHCP change) is not noticed unti
 `tests/test_forwards.py`, 27 there now, counting the parametrised `-L` specs, the validation cases and the
 TIME-WAIT probe; 4 in `tests/test_services.py`; 4 in `tests/test_guard.py`). The three existing tests that
 compared the record, the "already forwarded" message and the `serve` fake's signature now include the bind.
+
+**Step 15 review fixes (no live Colab run in this round).**
+1. Removed the "missing recommends" machinery of the Step 14 review fixes (`setupscript.RECOMMENDS`,
+   `APT_RECOMMENDS`, the before/after `dpkg-query` bookkeeping, the third `apt-get install`, and the fake
+   `dpkg-query`/`apt-mark`/`apt-cache` in `tests/test_setup.py`). Why: it walked automatic dependencies
+   already in the image and installed more than the user's command would (21 packages on `sc-test`
+   against the 13 the review named, `krb5-locales` and `debhelper` among them); naming recommends
+   explicitly meant one uninstallable recommend would make `apt-get` exit 100 on every rerun, so the
+   preset would fail on that VM for good; and it made "the preset runs exactly ..." false. What stays:
+   `apt_install_recommends` is `apt_update && apt-get install -y -qq --install-recommends "$@"` (one
+   update for the script), with the keys and labels of the review fixes. Documented limitation (README,
+   `recipes` and `setupscript` docstrings): apt adds no recommended packages to a package that is already
+   installed, so a package installed earlier without them does not get them. The `sc-test` runs above
+   (the 4 s run that added nothing, the 70 s / 408 MiB run with the removed step) stay as history; the
+   README no longer quotes them. A fresh-VM measurement is left to the main session.
+2. README, `presets.py` docstring and `LAZARUS_DESCRIPTION` now say what `setup_script([presets.lazarus()])`
+   runs: `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq`, then `apt-get install -y -qq
+   --install-recommends fpc fpc-source lazarus git-lfs subversion zip unzip`. The dated Step 14 numbers are
+   labelled as the install without recommended packages.
+3. `serve(forward=True)` checks first that the bind address exists here (`forwards.check_address_here`,
+   `port_free(0, bind)`: the kernel picks a port, released at once), so the error comes before the job
+   starts. A forward that fails after the port answers raises `service S answers on port P of NAME and goes
+   on running, but the forward failed: ...; `schu-colab job kill NAME S` stops the service`, next
+   `schu-colab forward NAME P --bind B`.
+4. `check_bind` refuses multicast, `255.255.255.255` and reserved (`240.0.0.0/4`) addresses (`next: ip -4
+   addr`); `127.0.0.2` stays accepted as loopback.
+5. `port_free`: `EACCES` raises `listening on port P here needs root (ports below 1024); give a --local port
+   of 1024 or more`, next `schu-colab forward NAME PORT --local P+8000`, so no scan of 100 ports.
+6. README LAN section: this computer must be reachable at ADDRESS (VM guest behind NAT, container); the
+   listed addresses are not proof of reachability; a forward outlives its job (`job kill` does not cancel
+   it). The same caveat is in the printed and JSON `warning`.
+7. `files.remote_path` docstring states what it returns (`//x` stays `//x`, `/` gives `//`; with
+   `one_spelling` `/x` and `/`). Behaviour unchanged.
+8. New tests: `local_ipv4` with a mocked interface list (loopback and an interface without IPv4 left
+   out) and the `if_nameindex` failure; `serve(forward=True)` makes no forward on a timeout or a dead
+   job; `--force` with `apt_recommends`; a record without `bind` listed, reused, refused for another
+   bind and cancelled with the old spec; EACCES; the three refused addresses; the address check before
+   `jobs.start`; the failed-forward-after-start message; the reachability caveat in the warning.
+9. `ssh.LOCALHOST` is the one constant (`forwards` imports it from `ssh`, so `forwards.LOCALHOST` still
+   exists); `Session.forward` and `Session.serve` use it. No import cycle (`forwards` already imported `ssh`).
+
+Test after these fixes: `timeout 300 .venv/bin/python -m pytest -q`: 356 passed in 36.5 s.

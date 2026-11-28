@@ -149,6 +149,9 @@ def test_the_l_spec_carries_the_bind_address(master: FakeMaster, bind: str, spec
     ("[fe80::1]", "is not an IPv4 address"),
     ("300.1.1.1", "is not an IPv4 address"),
     ("", "is not an IPv4 address"),
+    ("224.0.0.1", "'224.0.0.1' is a multicast address"),
+    ("255.255.255.255", "'255.255.255.255' is the broadcast address"),
+    ("240.0.0.1", "'240.0.0.1' is a reserved address"),
 ])
 def test_a_bind_that_is_not_ipv4_is_an_error(master: FakeMaster, address: str, message: str) -> None:
     with pytest.raises(SchuColabError, match=message) as error:
@@ -259,15 +262,75 @@ def test_exposure_warns_only_off_loopback() -> None:
     assert none[1] == "  (none found here: run `ip -4 addr` to see them)"
 
 
-def test_local_ipv4_leaves_loopback_out() -> None:
-    found = forwards.local_ipv4()
-    assert all(not address.startswith("127.") and socket.inet_aton(address) for _, address in found)
+def test_127_0_0_2_is_accepted_as_loopback() -> None:
+    assert forwards.check_bind("127.0.0.2") == "127.0.0.2" and forwards.is_loopback("127.0.0.2")
+    assert forwards.check_bind(" 10.0.0.5 ") == "10.0.0.5" and not forwards.is_loopback("10.0.0.5")
+
+
+def test_a_port_below_1024_without_root_is_its_own_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    monkeypatch.setattr(forwards.socket, "socket", lambda *args: FakeSocket({("127.0.0.1", 80): errno.EACCES}, []))
+    with pytest.raises(SchuColabError, match="listening on port 80 here needs root .ports below 1024.; give a "
+                                             "--local port of 1024 or more") as error:
+        forwards.port_free(80)
+    assert error.value.next_command == "schu-colab forward NAME PORT --local 8080"
+
+
+def test_a_port_below_1024_is_not_scanned(master: FakeMaster, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno
+    bound: list[tuple[str, int]] = []
+    monkeypatch.setattr(forwards.socket, "socket", lambda *args: FakeSocket({("127.0.0.1", 80): errno.EACCES}, bound))
+    with pytest.raises(SchuColabError, match="needs root"):
+        forwards.forward(Session("sc6"), 80)
+    assert bound == [("127.0.0.1", 80)] and master.commands == []
+
+
+def test_local_ipv4_reads_each_interface_and_leaves_loopback_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+    addresses = {"lo": "127.0.0.1", "eth0": "192.168.1.20", "wg0": "10.1.0.2"}
+
+    def ioctl(fd: int, request: int, packed: bytes) -> bytes:
+        assert request == forwards.SIOCGIFADDR
+        name = packed.rstrip(b"\0").decode()
+        if name not in addresses:
+            raise OSError(99, "no IPv4 address")
+        return struct.pack("16sH2s4s", name.encode(), socket.AF_INET, b"", socket.inet_aton(addresses[name])).ljust(40, b"\0")
+
+    monkeypatch.setattr(forwards.socket, "if_nameindex", lambda: [(1, "lo"), (2, "eth0"), (3, "dock"), (4, "wg0")])
+    monkeypatch.setattr(forwards.fcntl, "ioctl", ioctl)
+    assert forwards.local_ipv4() == [("eth0", "192.168.1.20"), ("wg0", "10.1.0.2")]
+
+    def broken() -> list[tuple[int, str]]:
+        raise OSError(38, "not supported")
+
+    monkeypatch.setattr(forwards.socket, "if_nameindex", broken)
+    assert forwards.local_ipv4() == []
+
+
+def test_a_record_written_before_bind_existed_lists_cancels_and_is_reused(master: FakeMaster) -> None:
+    session = Session("sc6")
+    session.forwards_file.parent.mkdir(parents=True, exist_ok=True)
+    session.forwards_file.write_text(json.dumps([{"local": 8765, "remote": 8765}]), encoding="utf-8")
+    assert forwards.forwards(session) == [Forward(8765, 8765, "127.0.0.1")]
+    assert forwards.forward(session, 8765, free=_all_free) == 8765 and master.commands == []  # reused
+    with pytest.raises(SchuColabError, match="already forwarded to 127.0.0.1:8765 here; cancel it first"):
+        forwards.forward(session, 8765, bind="0.0.0.0", free=_all_free)
+    assert forwards.cancel(session, 8765) == Forward(8765, 8765, "127.0.0.1")
+    assert master.commands[-1][-2] == "127.0.0.1:8765:127.0.0.1:8765" and not session.forwards_file.exists()
+
+
+def test_the_warning_names_the_reachability_caveat() -> None:
+    warning = forwards.exposure("sc6", Forward(8188, 8188, "0.0.0.0"), lambda: [])["warning"]
+    assert "a VM guest behind NAT (VirtualBox NAT, for example) or a container is not reachable" in warning
+    assert "not proof that they can be reached" in warning
 
 
 def test_cli_forward_with_bind(master: FakeMaster, monkeypatch: pytest.MonkeyPatch,
                                capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(forwards, "port_free", _all_free)
     monkeypatch.setattr(forwards, "local_ipv4", lambda: [("eth0", "192.168.1.20")])
+    assert cli.main(["forward", "sc6", "8188", "--bind", "224.0.0.1"]) == 2
+    assert "is a multicast address" in capsys.readouterr().err
     assert cli.main(["forward", "sc6", "8188", "--bind", "0.0.0.0"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "0.0.0.0:8188 -> VM 127.0.0.1:8188" and out[2] == "  http://192.168.1.20:8188/ (eth0)"

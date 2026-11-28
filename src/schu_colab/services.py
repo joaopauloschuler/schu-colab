@@ -144,6 +144,8 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
     bind = forwards.check_bind(bind)
     if bind != forwards.LOCALHOST and not forward:
         raise SchuColabError(f"bind={bind!r} needs forward=True", "schu-colab serve --help")
+    if forward:
+        forwards.check_address_here(bind)  # before the job starts, not minutes later
     name = service_name(port, name)
     limit = WAIT_SECONDS if wait is None else wait
     began = clock()
@@ -156,7 +158,14 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
             service = replace(service, seconds=round(clock() - began, 1))
             if not forward:
                 return service
-            return replace(service, local=forwards.forward(session, port, None, bind), bind=bind)
+            try:
+                local = forwards.forward(session, port, None, bind)
+            except SchuColabError as error:
+                raise SchuColabError(f"service {name} answers on port {port} of {session.name} and goes on running, "
+                                     f"but the forward failed: {error.message}; `schu-colab job kill {session.name} "
+                                     f"{name}` stops the service",
+                                     f"schu-colab forward {session.name} {port} --bind {bind}") from None
+            return replace(service, local=local, bind=bind)
         if not service.job.running:
             raise _ended(session, service)
         now = clock()

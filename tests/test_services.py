@@ -205,6 +205,7 @@ def test_serve_forwards_on_the_bind_address_once_the_port_answers(monkeypatch: p
     clock = Clock()
     _probes(monkeypatch, clock, [(False, "running"), (True, "running")] * 2)
     made: list[tuple[int, Any, str]] = []
+    monkeypatch.setattr(forwards, "port_free", lambda port, bind: True)
     monkeypatch.setattr(forwards, "forward", lambda session, port, local, bind: made.append((port, local, bind)) or 8189)
     plain = services.serve(Vm(), "x", 8188, sleep=clock.sleep, clock=lambda: clock.now)
     assert (plain.local, plain.bind, made) == (None, None, [])
@@ -213,12 +214,54 @@ def test_serve_forwards_on_the_bind_address_once_the_port_answers(monkeypatch: p
     assert service.as_dict()["bind"] == "0.0.0.0"
 
 
-def test_serve_checks_the_bind_before_starting(started: list[dict[str, Any]]) -> None:
+def test_serve_checks_the_bind_before_starting(monkeypatch: pytest.MonkeyPatch, started: list[dict[str, Any]]) -> None:
     with pytest.raises(SchuColabError, match="is not an IPv4 address"):
         services.serve(Vm(), "x", 8188, forward=True, bind="my-pc")
     with pytest.raises(SchuColabError, match="bind='0.0.0.0' needs forward=True"):
         services.serve(Vm(), "x", 8188, bind="0.0.0.0")
-    assert started == []
+    probed: list[tuple[int, str]] = []
+
+    def not_here(port: int, bind: str) -> bool:
+        probed.append((port, bind))
+        raise SchuColabError(f"{bind} is not an address of this computer", "ip -4 addr")
+
+    monkeypatch.setattr(forwards, "port_free", not_here)
+    with pytest.raises(SchuColabError, match="192.168.9.9 is not an address of this computer"):
+        services.serve(Vm(), "x", 8188, forward=True, bind="192.168.9.9")
+    assert probed == [(0, "192.168.9.9")] and started == []
+
+
+def test_a_forward_that_fails_after_the_service_is_up_says_it_runs(monkeypatch: pytest.MonkeyPatch,
+                                                                   started: list[dict[str, Any]]) -> None:
+    clock = Clock()
+    _probes(monkeypatch, clock, [(True, "running")])
+    monkeypatch.setattr(forwards, "port_free", lambda port, bind: True)
+
+    def refused(session: Any, port: int, local: Any, bind: str) -> int:
+        raise SchuColabError("cannot forward 0.0.0.0:8188:127.0.0.1:8188 over the master of sc6: refused", "x")
+
+    monkeypatch.setattr(forwards, "forward", refused)
+    with pytest.raises(SchuColabError, match="service svc-8188 answers on port 8188 of sc6 and goes on running, but the "
+                                             "forward failed: cannot forward .*`schu-colab job kill sc6 svc-8188` "
+                                             "stops the service") as error:
+        services.serve(Vm(), "x", 8188, forward=True, bind="0.0.0.0", sleep=clock.sleep, clock=lambda: clock.now)
+    assert error.value.next_command == "schu-colab forward sc6 8188 --bind 0.0.0.0"
+
+
+def test_serve_with_forward_makes_no_forward_when_the_port_never_answers(
+        monkeypatch: pytest.MonkeyPatch, started: list[dict[str, Any]]) -> None:
+    clock = Clock()
+    _probes(monkeypatch, clock, [(False, "running")] * 100)
+    monkeypatch.setattr(forwards, "port_free", lambda port, bind: True)
+    made: list[int] = []
+    monkeypatch.setattr(forwards, "forward", lambda *args: made.append(1) or 1)
+    with pytest.raises(SchuColabError, match="did not answer within 5 s"):
+        services.serve(Vm(), "x", 8188, wait=5, forward=True, bind="0.0.0.0", sleep=clock.sleep, clock=lambda: clock.now)
+    _probes(monkeypatch, clock, [(False, "done")])
+    monkeypatch.setattr(jobs, "run_script", lambda session, script, what: "")
+    with pytest.raises(SchuColabError, match="before port 8188 answered"):
+        services.serve(Vm(), "x", 8188, forward=True, sleep=clock.sleep, clock=lambda: clock.now)
+    assert made == []
 
 
 def test_cli_serve_bind(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

@@ -31,14 +31,13 @@ from typing import TYPE_CHECKING, Any
 
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line, run_command
-from schu_colab.ssh import CONTROL_SECONDS, LOGIN, PERSIST
+from schu_colab.ssh import CONTROL_SECONDS, LOCALHOST, LOGIN, PERSIST
 
 if TYPE_CHECKING:
     from schu_colab.ssh import Session
 
 #: How many ports after the asked one are tried when it is taken here.
 SEARCH = 100
-LOCALHOST = "127.0.0.1"
 #: The bind address of every IPv4 interface of this computer.
 ANY = "0.0.0.0"
 #: ``ioctl`` request that reads an interface's IPv4 address (Linux ``SIOCGIFADDR``).
@@ -66,7 +65,8 @@ def check_port(port: int, what: str = "port") -> int:
 
 def check_bind(address: str) -> str:
     """``address`` as an IPv4 address (``0.0.0.0`` included), the form ssh's ``-L`` takes; a host name, an
-    IPv6 address or anything else is a :class:`SchuColabError` (only IPv4 is accepted)."""
+    IPv6 address, a multicast, broadcast or reserved (``240.0.0.0/4``) address or anything else is a
+    :class:`SchuColabError` (only IPv4 unicast addresses are accepted)."""
     try:
         parsed = ipaddress.ip_address(address.strip())
     except ValueError:
@@ -74,6 +74,11 @@ def check_bind(address: str) -> str:
                              f"or {ANY} (all of them), not a host name", "ip -4 addr") from None
     if parsed.version != 4:
         raise SchuColabError(f"--bind {address!r} is an IPv6 address; only IPv4 addresses (or {ANY}) are accepted",
+                             "ip -4 addr")
+    if parsed.is_multicast or parsed.is_reserved:
+        kind = "a multicast" if parsed.is_multicast else "the broadcast" if str(parsed) == "255.255.255.255" \
+            else "a reserved"
+        raise SchuColabError(f"--bind {address!r} is {kind} address; give an IPv4 address of this computer or {ANY}",
                              "ip -4 addr")
     return str(parsed)
 
@@ -86,7 +91,9 @@ def is_loopback(bind: str) -> bool:
 def port_free(port: int, bind: str = LOCALHOST) -> bool:
     """Whether ssh can listen on ``bind:port`` here now (``0.0.0.0`` is taken when any address listens on the
     port). Like ssh, the probe sets ``SO_REUSEADDR``, so a closed connection still in TIME-WAIT does not
-    count as taken. A ``bind`` that is not an address of this computer raises :class:`SchuColabError`."""
+    count as taken. ``port`` 0 only checks the address (the kernel picks a free port, released at once).
+    A ``bind`` that is not an address of this computer, and a port below 1024 without root, raise
+    :class:`SchuColabError`."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         try:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -94,8 +101,16 @@ def port_free(port: int, bind: str = LOCALHOST) -> bool:
         except OSError as error:
             if error.errno == errno.EADDRNOTAVAIL:
                 raise SchuColabError(f"{bind} is not an address of this computer", "ip -4 addr") from None
+            if error.errno == errno.EACCES:
+                raise SchuColabError(f"listening on port {port} here needs root (ports below 1024); give a --local "
+                                     "port of 1024 or more", f"schu-colab forward NAME PORT --local {port + 8000}") from None
             return False
     return True
+
+
+def check_address_here(bind: str) -> None:
+    """Raise :class:`SchuColabError` when ``bind`` is not an address of this computer (no port is kept)."""
+    port_free(0, bind)
 
 
 def local_ipv4() -> list[tuple[str, str]]:
@@ -138,7 +153,10 @@ def exposure(session_name: str, item: Forward,
         reach = f"{item.bind}:{item.local} is reachable by every computer that can reach {item.bind}."
     warning = (f"{reach} schu-colab does not "
                "protect the forwarded service: ComfyUI has no login, so anyone who reaches it can run workflows "
-               "and code on the VM and spend your compute units. A local firewall may still block the port. "
+               "and code on the VM and spend your compute units. A local firewall may still block the port, and "
+               "the other computer must be able to reach this computer at that address: a VM guest behind NAT "
+               "(VirtualBox NAT, for example) or a container is not reachable without a port-forward rule or "
+               "bridged networking; the addresses listed are this computer's, not proof that they can be reached. "
                f"Undo: schu-colab forward {session_name} {item.remote} --cancel")
     return {"bind": item.bind, "url": here, "lan_urls": lan, "warning": warning}
 

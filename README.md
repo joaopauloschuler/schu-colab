@@ -240,9 +240,13 @@ schu-colab serve NAME --port 8188 --cwd /content/ComfyUI --bind 0.0.0.0 -- pytho
 The other computer opens `http://ADDRESS:8188/`, where ADDRESS is this computer's address on that
 network (`http://192.168.1.20:8188/` in the second line). With `0.0.0.0` the command lists the
 addresses of this computer it can read from the kernel (one per interface; `ip -4 addr` shows them
-all), and this computer itself still opens `http://127.0.0.1:8188/`. `--bind` takes an IPv4 address
-of this computer or `0.0.0.0`; a host name, an IPv6 address or an address this computer does not
-have is an error. No `GatewayPorts` setting is needed (ssh honours an explicit bind address), and
+all), and this computer itself still opens `http://127.0.0.1:8188/`. This computer must itself be
+reachable at ADDRESS from the other computer: a VM guest behind NAT (VirtualBox NAT, for example) or a
+container is not, without a port-forward rule or bridged networking; the listed addresses are this
+computer's addresses, not proof that the other computer can reach them. `--bind` takes an IPv4
+address of this computer or `0.0.0.0`; a host name, an IPv6 address, a multicast, broadcast or
+reserved address, or an address this computer does not have is an error (with `serve --bind`, before
+the job starts). A port below 1024 needs root here; give `--local` 1024 or more. No `GatewayPorts` setting is needed (ssh honours an explicit bind address), and
 schu-colab changes no ssh configuration, firewall rule or system setting.
 
 **Warning.** The port is then open to every computer that can reach that address, not only yours.
@@ -252,7 +256,8 @@ trust, and only while you need it. A local firewall may still block the port; sc
 check or change that. The command prints this warning (and `--json` carries it in `warning`).
 
 Undo it with `schu-colab forward NAME 8188 --cancel` (or `schu-colab stop NAME`, which ends every
-forward of the session).
+forward of the session). A forward outlives the job it points to: `job kill` does not cancel it,
+`forward NAME PORT --cancel` does.
 
 A safer way needs no `--bind`: when this computer runs an SSH server, the other computer makes its
 own forward to this computer's 127.0.0.1 forward and opens it locally:
@@ -300,10 +305,9 @@ true` go to a second `apt-get install -y -qq --install-recommends`. A package th
 for with recommends and another without is installed once, with them; installed with recommends it
 also counts as done for a later setup that asks for it without them, but a package installed
 without them is installed again when a recipe asks for it with them (the log and `schu-colab
-presets` label it `apt NAME (with recommends)`). apt adds no recommends to a package that is already
-installed, so for asked packages that were installed before, `setup` also installs the recommended
-packages they and the automatically installed packages they depend on lack (the log line
-`recommended packages missing beside packages installed before without them: ...` names them). A
+presets` label it `apt NAME (with recommends)`). apt adds no recommended packages to a package that
+is already installed, so a package installed earlier without them (by the image or by a recipe
+without the flag) does not get them. A
 `git` item with `requirements: true` installs `DEST/requirements.txt` without its torch,
 torchvision and torchaudio lines, so pip does not reinstall them (pip can still change torch if
 another requirement demands it); a folder that already holds files gets the clone around them. An `hf` item
@@ -350,16 +354,13 @@ redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/cont
 EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL on the GPU; nothing
 to do without `nvidia-smi`) and `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
 `git-lfs`, `subversion`, `zip` and `unzip` with their recommended packages, as `apt-get -y install`
-does on Ubuntu; the preset runs exactly `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq &&
-apt-get install -y -qq --install-recommends fpc fpc-source lazarus git-lfs subversion zip unzip`, so
-`gdb`, `lazarus-doc-3.0` and the `-dev` libraries Lazarus recommends come too). As of
-2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus and `lazbuild` 3.0,
-git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00. Without the recommends the 7 packages took
-55 s and 1.42 GiB of disk (`df` used 111 MiB before, 1.53 GiB after). On that same VM the preset with
-recommends then took 70 s and 408 MiB more (1.93 GiB used): apt adds no recommends to a package that
-is already installed, so `setup` also installed the 21 recommended packages missing beside it (`gdb`,
-`lazarus-doc-3.0`, `libgl-dev`, `libgmp-dev`, `libvlc-dev`, ...), with their own recommends. The same
-command again skips all 7 packages in 0 s. A fresh VM with recommends was not measured.
+does on Ubuntu; the preset runs `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq` and then
+`apt-get install -y -qq --install-recommends fpc fpc-source lazarus git-lfs subversion zip unzip`, so
+on a VM where they are not yet installed `gdb`, `lazarus-doc-3.0` and the `-dev` libraries Lazarus
+recommends come too). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
+and `lazbuild` 3.0, git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00. The install without
+recommended packages (`--no-install-recommends`, as the preset was before) took 55 s and 1.42 GiB of
+disk (`df` used 111 MiB before, 1.53 GiB after); the same command again skips all 7 packages in 0 s.
 On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
 options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use). Presets
 combine with each other and with recipe files in one `setup` command.

@@ -283,49 +283,36 @@ def test_apt_script_lines_for_recommends_off_on_and_mixed() -> None:
         "batch 'apt with recommends' apt_install_recommends"]
     script = setupscript.setup_script([Recipe("a", apt=("x",))])
     assert 'apt-get install -y -qq --no-install-recommends "$@"' in script
-    assert "--install-recommends" not in script and "RECOMMENDS" not in script
+    assert "batch 'apt with recommends'" not in script
     script = setupscript.setup_script([Recipe("a", apt=("x",), apt_recommends=True)])
-    assert 'apt-get install -y -qq --install-recommends "$@"' in script and "RECOMMENDS=" in script
+    assert 'apt-get install -y -qq --install-recommends "$@"' in script and "batch apt apt_install" not in script
 
 
-#: The fake package tools of ``apt_vm``, beside the log in folder D: ``apt-get`` fails (exit 100) while ``D/fail``
-#: exists; ``dpkg-query -W`` reads ``D/status`` (the lines of the full format, and ``installed NAME`` for the
-#: short one); ``apt-mark showauto`` prints ``D/auto``; ``apt-cache policy`` gives a candidate to every name
-#: but ``virtual``.
-FAKE_APT = {
-    "apt-get": """[ -f "$(dirname {log})/fail" ] && exit 100
-true""",
-    "dpkg-query": """status="$(dirname {log})/status"; [ -f "$status" ] || exit 0
-case "$3" in
-  *Recommends*) cat "$status";;
-  *) shift 3; for p in "$@"; do grep -q "^installed	$p	" "$status" && echo "installed $p"; done; true;;
-esac""",
-    "apt-mark": """cat "$(dirname {log})/auto" 2>/dev/null; true""",
-    "apt-cache": """shift; for p in "$@"; do c=1.0; [ "$p" = virtual ] && c='(none)'
-  printf '%s:\n  Installed: (none)\n  Candidate: %s\n' "$p" "$c"; done""",
-}
+#: ``apt-get`` of ``apt_vm``: fails (exit 100) while the file ``fail`` exists beside the log.
+FAKE_APT = """[ -f "$(dirname {log})/fail" ] && exit 100
+true"""
 
 
 @pytest.fixture
 def apt_vm(tmp_path: Path) -> dict[str, Path]:
     bin_dir, log = tmp_path / "bin", tmp_path / "calls.log"
     bin_dir.mkdir()
-    for name, body in FAKE_APT.items():
-        (bin_dir / name).write_text(FAKE.format(log=log, body=body.format(log=log)), encoding="utf-8")
-        (bin_dir / name).chmod(0o755)
+    (bin_dir / "apt-get").write_text(FAKE.format(log=log, body=FAKE_APT.format(log=log)), encoding="utf-8")
+    (bin_dir / "apt-get").chmod(0o755)
     return {"root": tmp_path, "bin": bin_dir, "log": log, "markers": tmp_path / "markers"}
 
 
-def _apply_apt(apt_vm: dict[str, Path], *recipes: Recipe) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+def _apply_apt(apt_vm: dict[str, Path], *recipes: Recipe,
+               force: bool = False) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """Run the script for ``recipes``; return the run and the apt-get calls it made (the log is then emptied)."""
-    script = setupscript.setup_script(recipes, (), False, str(apt_vm["markers"]), str(apt_vm["root"] / "hf"))
+    script = setupscript.setup_script(recipes, (), force, str(apt_vm["markers"]), str(apt_vm["root"] / "hf"))
     env = {**os.environ, "PATH": f"{apt_vm['bin']}:{os.environ['PATH']}"}
     run = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, env=env,
                          cwd=apt_vm["root"])
     log = apt_vm["log"]
     calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
     log.unlink(missing_ok=True)
-    return run, [call for call in calls if call.startswith("apt-get ")]
+    return run, calls
 
 
 def _markers(apt_vm: dict[str, Path]) -> set[str]:
@@ -349,21 +336,19 @@ def test_apt_with_and_without_recommends_runs_one_update_and_two_installs(apt_vm
 def test_a_package_done_without_recommends_installs_again_with_them(apt_vm: dict[str, Path]) -> None:
     run, calls = _apply_apt(apt_vm, Recipe("old", apt=("fpc", "zip")))
     assert run.returncode == 0 and calls[-1] == "apt-get install -y -qq --no-install-recommends fpc zip"
-    # what that left: fpc (asked) depends on fpc-3 (auto), which recommends gdb; libc6 (manual, from the image)
-    # recommends locales; zip recommends a virtual package or a real one; fpc-3 recommends a provided one
-    rows = [("fpc", "fpc-3, libc6 (>= 2.3)", "", ""), ("fpc-3", "libc6", "gdb (>= 9), fpc-doc | fpc-docs", ""),
-            ("libc6", "", "locales", ""), ("zip", "", "virtual | unzip-real", ""), ("fpc-docs-real", "", "", "fpc-docs"),
-            ("lazarus", "", "lazarus-doc", "")]
-    (apt_vm["root"] / "status").write_text("".join(f"installed\t{name}\t, {depends}\t{recommends}\t{provides}\n"
-                                                   for name, depends, recommends, provides in rows), encoding="utf-8")
-    (apt_vm["root"] / "auto").write_text("fpc-3\nfpc-docs-real\n", encoding="utf-8")
     run, calls = _apply_apt(apt_vm, presets.lazarus())
     assert run.returncode == 0, run.stdout + run.stderr
-    assert calls == ["apt-get update -qq", "apt-get install -y -qq --install-recommends " + " ".join(presets.LAZARUS_APT),
-                     "apt-get install -y -qq --install-recommends gdb lazarus-doc unzip-real"]
-    assert "recommended packages missing beside packages installed before without them: gdb lazarus-doc unzip-real" \
-        in run.stdout
+    assert calls == ["apt-get update -qq", "apt-get install -y -qq --install-recommends " + " ".join(presets.LAZARUS_APT)]
     assert "start apt with recommends fpc fpc-source lazarus git-lfs subversion zip unzip" in run.stdout
+
+
+def test_force_installs_packages_with_recommends_again(apt_vm: dict[str, Path]) -> None:
+    assert _apply_apt(apt_vm, presets.lazarus())[0].returncode == 0
+    run, calls = _apply_apt(apt_vm, presets.lazarus())
+    assert calls == [] and run.stdout.count("(with recommends) (done before)") == len(presets.LAZARUS_APT)
+    run, calls = _apply_apt(apt_vm, presets.lazarus(), force=True)
+    assert run.returncode == 0 and "skip " not in run.stdout
+    assert calls == ["apt-get update -qq", "apt-get install -y -qq --install-recommends " + " ".join(presets.LAZARUS_APT)]
 
 
 def test_a_failed_apt_batch_writes_no_marker_and_the_next_run_does(apt_vm: dict[str, Path]) -> None:

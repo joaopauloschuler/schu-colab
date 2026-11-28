@@ -148,9 +148,11 @@ def rsh(session: Session) -> str:
 
 
 def remote_path(path: str, one_spelling: bool = False) -> str:
-    """``path`` on the VM: a relative one is under :data:`schu_colab.ssh.DEFAULT_CWD`, without ``.``, ``..``
-    or doubled slashes; a trailing slash is kept (rsync reads it). ``one_spelling`` drops the trailing slash
-    and a leading ``//`` too, so two spellings of one path compare equal."""
+    """``path`` on the VM: ``posixpath.normpath`` of ``path`` joined to :data:`schu_colab.ssh.DEFAULT_CWD` (a
+    relative path is under it; ``.``, ``..`` and doubled slashes inside go, but a leading ``//`` stays, as
+    normpath keeps it), plus ``/`` when ``path`` ends in one, which rsync reads (``/`` gives ``//``). With
+    ``one_spelling`` it is one ``/`` and the normalised path without its leading slashes and with no ``/``
+    added (``//x`` gives ``/x``, ``/`` gives ``/``), so two spellings of one path compare equal."""
     normal = posixpath.normpath(posixpath.join(DEFAULT_CWD, path))
     if one_spelling:
         return "/" + normal.lstrip("/")

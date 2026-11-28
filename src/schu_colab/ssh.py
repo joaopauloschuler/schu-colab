@@ -48,6 +48,8 @@ SOCKET_DIR = Path.home() / ".cache" / "schu-colab" / "ssh"
 #: A Unix socket path must fit in 108 bytes (``sun_path``), its end byte included.
 SOCKET_PATH_MAX = 107
 LOGIN = "root@colab"
+#: The loopback address: a forward's default bind address (see :mod:`schu_colab.forwards`).
+LOCALHOST = "127.0.0.1"
 #: A master nobody uses ends after this long.
 PERSIST = "20m"
 #: The folder a command runs in unless ``cwd`` says otherwise.
@@ -322,7 +324,7 @@ class Session:
     # -- services and port forwards (see :mod:`schu_colab.services`, :mod:`schu_colab.forwards`) --
 
     def serve(self, command: str | Sequence[str], port: int, name: str | None = None, cwd: str | None = None,
-              wait: float | None = None, forward: bool = False, bind: str = "127.0.0.1") -> Service:
+              wait: float | None = None, forward: bool = False, bind: str = LOCALHOST) -> Service:
         """Start ``command`` as the service ``name`` (default ``svc-<port>``) and wait until ``port`` answers
         on the VM; with ``forward``, then forward it here on ``bind``. See :func:`schu_colab.services.serve`."""
         from schu_colab import services
@@ -333,7 +335,7 @@ class Session:
         from schu_colab import services
         return services.services(self)
 
-    def forward(self, port: int, local: int | None = None, bind: str = "127.0.0.1") -> int:
+    def forward(self, port: int, local: int | None = None, bind: str = LOCALHOST) -> int:
         """Forward ``bind:local`` here to ``127.0.0.1:port`` on the VM over the master; return the local
         port (default ``port``, or the next free one). ``bind`` is an IPv4 address of this computer or
         ``0.0.0.0``; anything but loopback opens the port to other computers. It lives as long as the master."""

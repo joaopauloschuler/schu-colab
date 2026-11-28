@@ -11,9 +11,10 @@
   writes nothing and succeeds.
 - **lazarus**: Free Pascal (``fpc``, ``fpc-source``) and the Lazarus IDE and ``lazbuild``
   (``lazarus``), plus ``git-lfs``, ``subversion``, ``zip`` and ``unzip``, from Ubuntu's apt packages
-  with their recommended packages (``apt_recommends``): one ``apt-get update`` and one non-interactive
-  ``apt-get install -y -qq --install-recommends``, as ``apt-get -y install`` does on Ubuntu (``gdb``,
-  ``lazarus-doc-3.0`` and the ``-dev`` libraries Lazarus recommends come with it).
+  with their recommended packages (``apt_recommends``): one ``apt-get update -qq`` and one
+  non-interactive ``apt-get install -y -qq --install-recommends`` of the seven, as ``apt-get -y install``
+  does on Ubuntu (``gdb``, ``lazarus-doc-3.0`` and the ``-dev`` libraries Lazarus recommends come with it
+  where the packages were not installed before; apt adds none to a package already installed).
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
