@@ -202,6 +202,33 @@ def test_gpu_webgl_skips_without_nvidia_smi(tmp_path: Path) -> None:
     assert describe("run", presets.GPU_WEBGL) == "run NVIDIA Vulkan and EGL vendor files"
 
 
+def test_lazarus_preset_is_seven_apt_packages_in_order(tmp_path: Path) -> None:
+    recipe = presets.preset("lazarus")
+    assert recipe == Recipe("lazarus", apt=("fpc", "fpc-source", "lazarus", "git-lfs", "subversion", "zip", "unzip"))
+    assert recipe.source == "preset lazarus" and recipe.description == presets.LAZARUS_DESCRIPTION
+    assert [recipe.name for recipe in machine_setup.gather([], ["lazarus"])] == ["lazarus"]
+    with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$") as error:
+        machine_setup.gather([], ["lazarus"], ["x"])
+    assert error.value.next_command == "schu-colab setup NAME --preset comfyui --nodes ..."
+    (tmp_path / "m.yaml").write_text("apt: [zip, ffmpeg]\n", encoding="utf-8")
+    recipes = machine_setup.gather([tmp_path / "m.yaml"], ["comfyui", "lazarus", "gpu-webgl"], ["x/y"])
+    assert machine_setup.job_id(recipes) == "setup-comfyui-lazarus-gpu-webgl-m"
+    assert [item.label for item in setupscript.merged_items(recipes)] == [
+        "apt fpc", "apt fpc-source", "apt lazarus", "apt git-lfs", "apt subversion", "apt zip", "apt unzip",
+        "apt ffmpeg", "git ComfyUI", "git y", "run NVIDIA Vulkan and EGL vendor files"]
+    script = setupscript.setup_script([recipe])
+    assert script.count("want apt-") == 7 and "batch apt apt_install" in script
+
+
+def test_marker_keys_of_the_other_presets_are_the_ones_of_06bf312() -> None:
+    def keys(name: str, nodes: tuple[str, ...] = ()) -> list[str]:
+        return [item.key for item in setupscript.merged_items([presets.preset(name, nodes)])]
+
+    assert keys("comfyui") == ["git-bcc3d89a76c22a99"]
+    assert keys("comfyui", ("city96/ComfyUI-GGUF",)) == ["git-bcc3d89a76c22a99", "git-fa629967f472f2e0"]
+    assert keys("gpu-webgl") == ["run-a36925d662300261"]
+
+
 def test_presets_come_first_and_items_are_merged_once(tmp_path: Path) -> None:
     (tmp_path / "m.yaml").write_text("git:\n  - {url: https://github.com/Comfy-Org/ComfyUI, dest: /content/ComfyUI, "
                                      "requirements: true}\napt: [ffmpeg]\n", encoding="utf-8")

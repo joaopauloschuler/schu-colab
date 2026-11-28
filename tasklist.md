@@ -40,7 +40,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   set on the shipped presets); `schu-colab presets [NAME]` lists name, description, options and
   what each installs, with `--json`; no session and no Colab call. The "no preset" error of
   `setup` names `schu-colab presets` as the next command.
-- [ ] **Step 14 — `lazarus` preset.** `--preset lazarus`: Free Pascal and Lazarus from apt
+- [x] **Step 14 — `lazarus` preset.** `--preset lazarus`: Free Pascal and Lazarus from apt
   (`fpc`, `fpc-source`, `lazarus`, `git-lfs`, `subversion`, `zip`, `unzip`), with a description,
   listed by `schu-colab presets`.
 - [ ] **Step 15 — `--bind` for `forward` and `serve`.** The local end of a forward binds to

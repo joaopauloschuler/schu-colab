@@ -9,6 +9,9 @@
   started with ``--use-angle=vulkan`` can render WebGL on the GPU. The libraries stay in ``/usr/lib64-nvidia``,
   which is on ``LD_LIBRARY_PATH`` in a Colab SSH shell. Without ``nvidia-smi`` (a CPU VM) it
   writes nothing and succeeds.
+- **lazarus**: Free Pascal (``fpc``, ``fpc-source``) and the Lazarus IDE and ``lazbuild``
+  (``lazarus``), plus ``git-lfs``, ``subversion``, ``zip`` and ``unzip``, from Ubuntu's apt packages
+  through the recipe ``apt`` section (one ``apt-get update`` and one non-interactive install).
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
@@ -68,6 +71,11 @@ GPU_WEBGL_DESCRIPTION = (f"The NVIDIA Vulkan ICD and EGL vendor files pointing a
                          "with --use-angle=vulkan can render WebGL on the GPU; on a VM without nvidia-smi it writes "
                          "nothing and succeeds.")
 
+#: The apt packages of the lazarus preset, in install order.
+LAZARUS_APT = ("fpc", "fpc-source", "lazarus", "git-lfs", "subversion", "zip", "unzip")
+LAZARUS_DESCRIPTION = ("Free Pascal (fpc, fpc-source), Lazarus with lazbuild (lazarus), git-lfs, subversion, zip and "
+                       "unzip, installed from Ubuntu's apt packages.")
+
 
 def node_item(spec: str) -> GitItem:
     """The git item of a ComfyUI custom node: ``OWNER/REPO`` (on GitHub) or an https URL, ``@REF`` optional."""
@@ -91,6 +99,11 @@ def gpu_webgl() -> Recipe:
     return Recipe("gpu-webgl", run=(GPU_WEBGL,), source="preset gpu-webgl", description=GPU_WEBGL_DESCRIPTION)
 
 
+def lazarus() -> Recipe:
+    """Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages."""
+    return Recipe("lazarus", apt=LAZARUS_APT, source="preset lazarus", description=LAZARUS_DESCRIPTION)
+
+
 @dataclass(frozen=True)
 class Preset:
     """A registered preset: its ``build`` function and the ``setup`` options it takes besides ``--preset``.
@@ -101,7 +114,8 @@ class Preset:
 
 
 #: Every preset, by name, in listing order.
-REGISTRY: dict[str, Preset] = {"comfyui": Preset(comfyui, (NODES,)), "gpu-webgl": Preset(gpu_webgl)}
+REGISTRY: dict[str, Preset] = {"comfyui": Preset(comfyui, (NODES,)), "gpu-webgl": Preset(gpu_webgl),
+                               "lazarus": Preset(lazarus)}
 PRESETS = tuple(REGISTRY)
 
 

@@ -220,6 +220,7 @@ list of `Forward(local, remote)`.
 ```bash
 schu-colab setup NAME RECIPE.yaml [RECIPE.yaml ...] [--only SECTION]... [--force]
 schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...] --preset gpu-webgl models.yaml
+schu-colab setup NAME --preset lazarus   # Free Pascal, Lazarus, git-lfs, subversion, zip, unzip
 schu-colab presets [PRESET]   # the presets: what each is for, its setup options, what it installs
 ```
 
@@ -285,9 +286,17 @@ folder in it, so delete that too to fetch the repo again);
 `--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
 the last log lines. A recipe's `description` is not part of any item, so adding or changing it
 redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the
-`--nodes` in its `custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and
+`--nodes` in its `custom_nodes/`, each with its requirements), `gpu-webgl` (the NVIDIA Vulkan and
 EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL on the GPU; nothing
-to do without `nvidia-smi`).
+to do without `nvidia-smi`) and `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
+`git-lfs`, `subversion`, `zip` and `unzip`, through the `apt` section: one `apt-get update`, one
+`apt-get install -y --no-install-recommends` with `DEBIAN_FRONTEND=noninteractive`). As of
+2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus and `lazbuild` 3.0,
+git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00; the install took 55 s and used 1.42 GiB of
+disk (`df` used 111 MiB before, 1.53 GiB after); the same command again skips all 7 packages in 0 s.
+On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
+options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use). Presets
+combine with each other and with recipe files in one `setup` command.
 `schu-colab presets` lists each preset's name, description, the `setup` options it takes (`--nodes`
 for `comfyui` only), the items it installs and the `setup` line that uses it; `schu-colab presets
 PRESET` shows one, `--json` gives `{"command": "presets", "ok": true, "presets": [{"name", "description",

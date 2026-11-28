@@ -59,6 +59,8 @@ On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `a
 (`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; `dest`
 gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
 unpacked into `dest`) and `run`, and an optional one-line `description`; done items are skipped the next time.
+`schu-colab setup cpu1 --preset lazarus` installs Free Pascal (`fpc`), Lazarus (`lazbuild`), git-lfs,
+subversion, zip and unzip from Ubuntu's apt packages.
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 

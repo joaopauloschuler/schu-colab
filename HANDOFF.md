@@ -905,3 +905,59 @@ naming `presets`, every preset has a description and is listed); in `tests/test_
 - Known gap: an `hf` link and a `url` item's unpacked files in the same `dest` can still collide
   (`check_hf_links` looks at `hf` items only).
 - Test: `timeout 300 .venv/bin/python -m pytest -q`: 311 passed in 26.4 s.
+
+## Step 14 — lazarus preset
+
+**Built.** `schu-colab setup NAME --preset lazarus`: a preset recipe with `apt: [fpc, fpc-source,
+lazarus, git-lfs, subversion, zip, unzip]` (in that order), applied by the existing `apt` section
+(`apt_install` in `setupscript.HEAD`: `DEBIAN_FRONTEND=noninteractive`, one `apt-get update -qq`, one
+`apt-get install -y -qq --no-install-recommends` of every package not done before). No new mechanism.
+It takes no options, is in `presets.REGISTRY`, listed by `schu-colab presets`, and combines with
+other presets and recipe files in one `setup`.
+
+**Files.** `src/schu_colab/presets.py`, `tests/test_presets.py`, `tests/test_setup.py`, `README.md`,
+`src/schu_colab/data/AGENTS.md` and `AGENTS.md`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** In `presets`: `lazarus() -> Recipe`, `LAZARUS_APT` (the 7 package names),
+`LAZARUS_DESCRIPTION`; `REGISTRY["lazarus"] = Preset(lazarus)`; `PRESETS` is now `("comfyui",
+"gpu-webgl", "lazarus")`, so the "no preset" error lists three names.
+
+**Decisions.**
+- The description names the packages and "Ubuntu's apt packages", no versions (they belong to the
+  image and change); versions and numbers are in README as "as of 2026-11-28 on Colab".
+- `--no-install-recommends` (the `apt` section's rule) is kept: the live install had every tool working
+  with it, `lazbuild` included (it comes with `lazarus-ide`, a dependency of `lazarus`).
+- Each package is its own item and marker (as every `apt` entry), so a recipe that also lists `zip`
+  shares its marker with the preset (`merged_items` keeps it once).
+- Test pinning the marker keys of the other presets at `06bf312` (`git-bcc3d89a76c22a99` ComfyUI,
+  `git-fa629967f472f2e0` `city96/ComfyUI-GGUF`, `run-a36925d662300261` gpu-webgl), computed with the code
+  before the lazarus preset was added.
+
+**Live check (`sc-test`, CPU Standard, 0.08 units/h, Ubuntu 24.04.5 LTS; the session is managed by the
+main session and was neither created nor stopped here), 22:36-22:40 UTC 2026-11-28.**
+- Before: `df -k /` used 114124 KiB (111 MiB); `zip` and `unzip` already on the VM, no `fpc`,
+  `lazbuild`, `git-lfs`, `svn`.
+- Run 1 `setup sc-test --preset lazarus`: `apt fpc fpc-source lazarus git-lfs subversion zip unzip`
+  done in 55 s (VM 55 s, 56.8 s here); no prompt, no held package.
+- After: `df -k /` used 1602536 KiB (1.53 GiB), so the install used 1488412 KiB (1.42 GiB).
+- Versions: `fpc -iV` 3.2.2 (package `fpc 3.2.2+dfsg-32`), `lazbuild --version` 3.0 (`lazarus
+  3.0+dfsg1-8build3`; `/usr/bin/lazbuild -> /usr/lib/lazarus/3.0/lazbuild`), `git lfs version`
+  git-lfs/3.4.1, `svn --version --quiet` 1.14.3, Zip 3.0, UnZip 6.00.
+- `fpc -O2 hello.pas && ./hello` printed `hello from fpc` (0.1 s compile). A two-file console project
+  (`hello.lpr` and a minimal `hello.lpi`, pushed to `/content/live14/lazproj`) built with `lazbuild
+  hello.lpi`, exit 0, 0.5 s, and `./hello` printed `hello from lazbuild`. No `--ws=nogui` or
+  `--lazarusdir` was needed; on first use lazbuild printed `CopySecondaryConfigFile
+  /etc/lazarus/environmentoptions.xml -> /root/.lazarus/environmentoptions.xml`.
+- Run 2, same command: all 7 skipped, VM 0 s, 1.7 s here. Run 3 `--preset lazarus --preset gpu-webgl`:
+  7 skipped, gpu-webgl done in 0 s (no `nvidia-smi`), 1.7 s here.
+- Left on `sc-test`: the packages and `/content/live14/`.
+
+**Known gaps.** No LCL (GUI) project was built; whether one needs `--ws=nogui` on a headless VM is not
+checked. Not run on a GPU VM or a High-RAM shape. Versions follow whatever Ubuntu image Colab ships.
+
+**Test.** `timeout 300 .venv/bin/python -m pytest -q`: 313 passed in 22.2 s (12.7 s on the run before
+the docs). New: `test_lazarus_preset_is_seven_apt_packages_in_order` (recipe, gather alone, `--nodes x`
+error and its next command, gather with comfyui+nodes, gpu-webgl and a recipe file, the merged labels,
+one apt batch of 7), `test_marker_keys_of_the_other_presets_are_the_ones_of_06bf312`; in
+`tests/test_presets.py` the lazarus listing entry in JSON and text, the three-name "no preset" error,
+and `--nodes` refused with lazarus.

@@ -36,7 +36,7 @@ def test_presets_json_lists_name_description_options_and_items(capsys: pytest.Ca
     assert cli.main(["presets", "--json"]) == 0
     document = json.loads(capsys.readouterr().out)
     assert document["ok"] is True and document["command"] == "presets"
-    comfyui, webgl = document["presets"]
+    comfyui, webgl, lazarus = document["presets"]
     assert set(comfyui) == {"name", "description", "options", "items"}
     assert comfyui["name"] == "comfyui" and comfyui["description"] == presets.COMFYUI_DESCRIPTION
     assert comfyui["options"] == [{"flag": "--nodes", "value": "OWNER/REPO[@REF],...",
@@ -44,6 +44,9 @@ def test_presets_json_lists_name_description_options_and_items(capsys: pytest.Ca
     assert comfyui["items"] == [{"section": "git", "label": "git ComfyUI"}]
     assert webgl == {"name": "gpu-webgl", "description": presets.GPU_WEBGL_DESCRIPTION, "options": [],
                      "items": [{"section": "run", "label": "run NVIDIA Vulkan and EGL vendor files"}]}
+    assert lazarus == {"name": "lazarus", "description": presets.LAZARUS_DESCRIPTION, "options": [],
+                       "items": [{"section": "apt", "label": f"apt {package}"}
+                                 for package in ("fpc", "fpc-source", "lazarus", "git-lfs", "subversion", "zip", "unzip")]}
 
 
 def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str]) -> None:
@@ -57,6 +60,9 @@ def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str
     assert blocks[1].splitlines() == ["gpu-webgl", f"  {presets.GPU_WEBGL_DESCRIPTION}", "  installs:",
                                       "    run NVIDIA Vulkan and EGL vendor files",
                                       "  use: schu-colab setup NAME --preset gpu-webgl"]
+    assert blocks[2].splitlines() == ["lazarus", f"  {presets.LAZARUS_DESCRIPTION}", "  installs:",
+                                      *(f"    apt {package}" for package in presets.LAZARUS_APT),
+                                      "  use: schu-colab setup NAME --preset lazarus"]
 
 
 def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:
@@ -66,7 +72,7 @@ def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.startswith("gpu-webgl\n")
 
 
-KNOWN = "comfyui, gpu-webgl"
+KNOWN = "comfyui, gpu-webgl, lazarus"
 
 
 @pytest.mark.parametrize("name", ["nope", ""])
@@ -105,8 +111,11 @@ def test_nodes_go_only_with_a_preset_that_takes_them() -> None:
     assert presets.taking(presets.NODES) == ["comfyui"]
     with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
         presets.preset("gpu-webgl", ["a/b"])
-    with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
-        machine_setup.gather([], ["gpu-webgl"], ["a/b"])
+    for name in ("gpu-webgl", "lazarus"):
+        with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
+            presets.preset(name, ["a/b"])
+        with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
+            machine_setup.gather([], [name], ["a/b"])
     recipes = machine_setup.gather([], ["gpu-webgl", "comfyui"], ["a/b"])
     assert [len(recipe.git) for recipe in recipes] == [0, 2]
 
