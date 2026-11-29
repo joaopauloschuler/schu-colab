@@ -5,8 +5,8 @@
 > package is `schu_colab`.
 
 schu-colab is an agent-first interface to Google Colab. It is a wrapper on top of Google's `colab`
-CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous steps did) and
-`tasklist.md` (the roadmap) before changing code.
+CLI (google-colab-cli) and never replaces it. Read `tasklist.md` (the roadmap) and the commit
+messages of the steps you build on (`git log`) before changing code.
 
 ## Fixed decisions
 - Linux only. Python >= 3.10.
@@ -50,7 +50,7 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 - Names are precise and claim no more than the code checks (a check called "signed in" must
   really prove the sign-in works).
 - Comments only for what the code cannot say; no history in comments (that goes in commit
-  messages and `HANDOFF.md`).
+  messages).
 
 ## Tests
 - Add tests for everything you build. Keep them cheap and mocked: fake
@@ -86,13 +86,12 @@ python3 -m venv .venv
   shipped copy `src/schu_colab/data/AGENTS.md`). When you change a command it names, edit the
   shipped copy and copy it to `AGENTS.md`; `tests/test_guide.py` checks they are equal and that
   every `schu-colab ...` line in it parses.
-- Docs describe only what exists. Plans go to `tasklist.md`, history to `HANDOFF.md` and commit
-  messages. No "untested" sections, no "it used to be".
+- Docs describe only what exists. Plans go to `tasklist.md`, history to commit messages. No
+  "untested" or "not run" notes, no "it used to be".
 - Write to the user in plain technical language: lead with the result, name the thing (module,
   function, command), quantify with units, say what you did not do, never "should work".
 
-## Handoff
-At the end of your step, append to `HANDOFF.md` a section `## Step N — <title>` with: what was
-built, files touched, public interfaces added or changed, decisions and deviations (and why),
-known gaps for later steps, how to test. Tick your step in `tasklist.md` (`[x]` done, `[~]`
-partial with a note) in the same commit.
+## End of a step
+The commit message is the record of the step: its body says what was built, the public interfaces
+added or changed, and the decisions and deviations (and why). Tick your step in `tasklist.md`
+(`[x]` done, `[~]` partial with a note) in the same commit.
