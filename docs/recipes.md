@@ -1,8 +1,8 @@
 # Setup recipes and presets: reference
 
 The full rules of `schu-colab setup`: the recipe format key by key, how the setup job runs, and what
-each shipped preset installs. The README section "Setting up a machine from a recipe" is the short
-version.
+each shipped preset installs. The short version is the README section
+[Setting up a machine from a recipe](../README.md#setting-up-a-machine-from-a-recipe).
 
 ```bash
 schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [--nodes OWNER/REPO[@REF],...] [--only SECTION]... [--force]
@@ -67,12 +67,12 @@ Ungated Hugging Face files or whole repos, downloaded without a token.
 - `file` is a path inside the repo; without it the whole repo is downloaded.
 - A model goes to `/content/hf/<repo>/`, a dataset to `/content/hf/datasets/<repo>/`, so a model and
   a dataset of the same name never meet.
-- `dest` is a folder that gets one symlink: named like the file and pointing at it, or for a whole
+- `dest` (optional) is a folder that gets one symlink: named like the file and pointing at it, or for a whole
   repo named like the repo (the part after `/`) and pointing at its folder (`{repo: o/d, type:
   dataset, dest: /content/data/}` gives `/content/data/d`). A relative `dest` is under `/content`.
   An old link there is replaced; a real file or folder of that name (a model copied there by hand,
   or ComfyUI's own `models/vae/` for a repo `o/vae` with `dest: /content/ComfyUI/models`) is kept
-  and fails the item.
+  and fails the item. Without `dest` nothing is linked; the download stays under `/content/hf/`.
 - Two `hf` items whose links would have the same path but point at different downloads (a model and
   a dataset `o/d`, the repos `a/x` and `b/x`, or two files of one name, in one `dest`) are an error
   before anything runs. `/content/m`, `/content//m`, `/content/./m` and the relative `m` count as one
@@ -101,8 +101,9 @@ Download: `curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 120 -
 
 - A partial file from an earlier run is resumed (`curl -C -`). When the server cannot resume (curl
   exit 33 or 36) or the resumed file has the wrong hash, it is deleted and downloaded from the start.
-- Any other curl failure (a network outage, say) fails the item and keeps the partial file for the
-  next run; the message names the file (delete it, or use `--force`, to start over).
+- Any other curl failure (a network outage, say) fails the item and keeps the partial file; the
+  next run resumes it. When the failure happens while resuming, the message names the file (delete
+  it, or use `--force`, to start over).
 - The file is checked with `sha256sum`. A mismatch prints both hashes, deletes the file and fails the
   item.
 
@@ -129,11 +130,13 @@ is `# text` is labelled by that text in the log.
 
 ## How setup runs
 
-- Presets come first, in the order given, then the recipe files. An item that appears in several of
-  them is applied once.
+- Items run section by section: `apt`, `pip`, `git`, `hf`, `url`, `run` (the downloads beside the
+  first three, see below). Within a section the presets' items come first, in the order given, then
+  the recipe files' items. An item that appears more than once is applied once.
 - `setup` sends one bash script (at most 100,000 bytes) and runs it as the detached job
-  `setup-<recipe names>` in `/content`. An ended job of that id is removed first; a running one with
-  the same script is followed instead of started again.
+  `setup-<recipe names>` (joined with `-`; `setup-<hash>` when that is longer than 64 characters) in
+  `/content`. An ended job of that id is removed first. A running one with the same script is
+  followed instead of started again; a running one with a different script is an error.
 - The `hf` and then the `url` downloads run in the background while `apt`, `pip` and `git` run; then
   `setup` waits for the downloads and runs the `run` lines.
 - `--only SECTION` (repeatable) applies only those sections.
@@ -144,8 +147,9 @@ is `# text` is labelled by that text in the log.
 
 ### Markers and reruns
 
-A finished item writes a marker in `/content/.schu-colab/setup/`, named from a hash of the item. The
-same command again skips an item whose marker exists, and also needs:
+A finished item writes a marker in `/content/.schu-colab/setup/`, named from a hash of the item. A
+later setup skips an item that has a marker. For `apt`, `pip` and `run` the marker is enough; the
+other sections also need what the item made to be still there:
 
 - `git`: `DEST/.git` still there;
 - `hf`: its link in `dest` (or, without `dest`, the download) still there; a whole repo's folder
@@ -153,7 +157,8 @@ same command again skips an item whose marker exists, and also needs:
   the repo again;
 - `url`: for `tar` and `zip`, `dest` not empty; for `gz` and `none`, the file in `dest`.
 
-`--force` runs every item again, markers or not, and deletes a partial `url` download first.
+`--force` runs every item again, markers or not, and first deletes any earlier download of a `url`
+item (a partial one, or a checked one whose unpack failed).
 
 In Python: `Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")], only=(), force=False,
 out=None)` returns a `SetupReport`; `out` gets each `###` line as it comes.
@@ -212,8 +217,7 @@ pip install -q --no-deps trl==0.22.2
 `--no-deps` keeps pip from replacing the Colab image's torch and its CUDA build. `unsloth
 install-kernels` installs prebuilt kernel wheels (xformers among them) that match the installed
 torch. The image's torch, torchvision and torchaudio stay; its transformers, huggingface_hub and
-datasets are replaced by these pins, and `pip check` then flags the image's gradio, gradio-client and
-diffusers, which need a newer huggingface_hub. `run` items come after every apt, pip, git and download
+datasets are replaced with the versions these commands install. `run` items come after every apt, pip, git and download
 item of the same `setup`, so these pins win over a recipe's `pip` items. It needs a GPU session and
 downloads no model.
 

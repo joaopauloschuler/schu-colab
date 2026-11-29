@@ -6,14 +6,16 @@ the same local network.
 - **The local computer** runs schu-colab and holds the SSH connection to the VM.
 - **The other computer** has the browser.
 - **The VM** is the Colab machine; the session is named `comfy1`.
+- **The guest** is a VirtualBox virtual machine, when the local computer is one (last sections).
 
 The forward listens on an address of the local computer that the other computer can reach. The
-reference for `--bind` (accepted addresses, the warning, how to undo it) is in the README, section
-"Reaching a forwarded service from another computer on the local network".
+reference for `--bind` (accepted addresses, the warning, how to undo it) is the README section
+[Reaching a forwarded service from another computer on the local network](../README.md#reaching-a-forwarded-service-from-another-computer-on-the-local-network).
 
 ## Walkthrough
 
-1. Create the session, with the GPU of your choice. It bills from now until step 9.
+1. Create the session, with the GPU of your choice. It bills from now until step 9 (`schu-colab
+   list` shows the rate).
 
    ```bash
    schu-colab new comfy1 --gpu L4               # or T4, G4, A100, H100; --high-mem for a High-RAM shape (not L4)
@@ -54,7 +56,7 @@ reference for `--bind` (accepted addresses, the warning, how to undo it) is in t
 
    Pick the one with the same prefix as the other computer's address (192.168.1.x in this example).
    Whether the other computer can reach it depends on the network (see
-   [When the local computer is a virtual machine](#when-the-local-computer-is-a-virtual-machine)).
+   [When the local computer is a VirtualBox guest](#when-the-local-computer-is-a-virtualbox-guest)).
 
 5. Check on the local computer first, on the loopback address and on the network address:
 
@@ -68,14 +70,17 @@ reference for `--bind` (accepted addresses, the warning, how to undo it) is in t
 
 6. On the other computer, open `http://192.168.1.20:8188/` (the address from step 4). When it does
    not load while step 5 worked, the network or a firewall stops it; when the local computer is a
-   virtual machine, see the next section.
+   VirtualBox guest, see the next section.
 
-7. Between uses, `schu-colab keepalive comfy1` keeps the kernel active (browser traffic goes over
-   SSH, which Colab does not count as activity); it also keeps the session billing. It does not keep
-   the forward: the keepalive uses `colab exec`, not SSH, and the SSH master, with its forwards,
-   ends 20 minutes after the last ssh call and the last connection through the forward close. Then
-   step 6 no longer loads, `schu-colab forward comfy1 --list` shows `no forwards` and step 8 says
-   the port is not forwarded. This makes the forward again, on a new master:
+7. Between uses:
+
+   - `schu-colab keepalive comfy1` keeps the kernel active (browser traffic goes over SSH, which
+     Colab does not count as activity). It also keeps the session billing.
+   - The keepalive does not keep the forward: it uses `colab exec`, not SSH. The SSH master, with
+     its forwards, ends 20 minutes after the last ssh call and the last connection through the
+     forward close; a listening forward with no open connection does not keep it up.
+   - Then step 6 no longer loads, `schu-colab forward comfy1 --list` shows `no forwards` and step 8
+     says the port is not forwarded. This makes the forward again, on a new master:
 
    ```bash
    schu-colab forward comfy1 8188 --bind 0.0.0.0
@@ -99,10 +104,10 @@ reference for `--bind` (accepted addresses, the warning, how to undo it) is in t
    schu-colab cost comfy1
    ```
 
-## When the local computer is a virtual machine
+## When the local computer is a VirtualBox guest
 
 The other computer reaches the forward only when it can reach the local computer at the bound
-address. A VM guest behind NAT, or a container, cannot be reached without a port-forward rule or
+address. A guest behind NAT, or a container, cannot be reached without a port-forward rule or
 bridged networking.
 
 **Recognising NAT.** In a VirtualBox guest with a NAT adapter, `ip -4 -br addr` shows `10.0.2.15/24`
@@ -117,11 +122,11 @@ address in HOST-IP (192.168.1.10 below), so the host listens only there; an empt
 the address VirtualBox's DHCP gave the guest (10.0.2.15 by default).
 
 ```bash
-VBoxManage controlvm "VM NAME" natpf1 "comfyui,tcp,192.168.1.10,8188,,8188"    # the VM is running
-VBoxManage modifyvm "VM NAME" --natpf1 "comfyui,tcp,192.168.1.10,8188,,8188"   # the VM is powered off
-VBoxManage showvminfo "VM NAME" --machinereadable | grep '^Forwarding'         # the rules (Windows host: | findstr Forwarding)
-VBoxManage controlvm "VM NAME" natpf1 delete comfyui                           # remove it (running VM)
-VBoxManage modifyvm "VM NAME" --natpf1 delete comfyui                          # remove it (powered off)
+VBoxManage controlvm "GUEST NAME" natpf1 "comfyui,tcp,192.168.1.10,8188,,8188"    # the guest is running
+VBoxManage modifyvm "GUEST NAME" --natpf1 "comfyui,tcp,192.168.1.10,8188,,8188"   # the guest is powered off
+VBoxManage showvminfo "GUEST NAME" --machinereadable | grep '^Forwarding'         # the rules (Windows host: | findstr Forwarding)
+VBoxManage controlvm "GUEST NAME" natpf1 delete comfyui                           # remove it (running guest)
+VBoxManage modifyvm "GUEST NAME" --natpf1 delete comfyui                          # remove it (powered off)
 ```
 
 In the VirtualBox window the same rule is under Settings → Network → Adapter 1 (Attached to: NAT)
@@ -131,14 +136,14 @@ In the VirtualBox window the same rule is under Settings → Network → Adapter
 `http://192.168.1.10:8188/`, the VirtualBox host's address on the network, not the guest's.
 
 **VirtualBox, option B: a bridged adapter.** Settings → Network → Adapter 1 → Attached to: Bridged
-Adapter, Name: the host's network interface (or, powered off, `VBoxManage modifyvm "VM NAME" --nic1
+Adapter, Name: the host's network interface (or, powered off, `VBoxManage modifyvm "GUEST NAME" --nic1
 bridged --bridgeadapter1 HOST-INTERFACE`). The guest then gets its own address on the network
 (`ip -4 -br addr` shows it), and the walkthrough applies as written, with that address.
 
 ## Without `--bind`: an ssh forward from the other computer
 
-When the local computer runs an SSH server, the other computer can make its own forward to the
-local computer's default 127.0.0.1 forward, and no `--bind` is needed:
+A safer way needs no `--bind`: when the local computer runs an SSH server, the other computer makes
+its own forward to the local computer's default 127.0.0.1 forward:
 
 ```bash
 ssh -L 8188:127.0.0.1:8188 USER@LOCAL-COMPUTER    # run on the other computer, then open http://127.0.0.1:8188 there

@@ -1,7 +1,8 @@
 # schu-colab for agents
 
-schu-colab drives Google Colab VMs from the local computer (the one where schu-colab runs): sessions, commands over SSH, files, detached
-jobs, services with port forwards, setup recipes, and a cost ledger. It wraps Google's `colab` CLI.
+schu-colab drives Google Colab VMs from the local computer (the one where schu-colab runs):
+sessions, commands over SSH, files, detached jobs, services with port forwards, setup recipes, and a
+cost ledger. It wraps Google's `colab` CLI.
 
 ## Install
 
@@ -22,8 +23,8 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
 - **Nothing stops by itself. You stop what you start** (`schu-colab stop NAME`), also after an error.
 - **GPU sessions bill** (`schu-colab list` shows each session's rate). A CPU High-RAM session is cheap;
   use it for any work that needs no GPU.
-- **An L4 is not always free.** `new` retries an HTTP 503 four times, which can take 17 minutes,
-  then fails; retry later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
+- **An L4 is not always free.** On HTTP 503 `new` tries up to 4 times (pauses of 30, 60 and 120 s),
+  then fails; try later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
 - **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
   GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
@@ -59,18 +60,20 @@ curl -s http://127.0.0.1:8188/system_stats
 open the service through the local computer: the port is then unprotected (ComfyUI has no login), the
 command prints a warning and the URLs, and `forward NAME PORT --cancel` undoes it. Use it only when
 the user asks for it; docs/comfyui-from-another-computer.md walks through it, a VirtualBox NAT guest
-included. On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
-(`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; `dest`
-gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
+included. On a CPU session add `--cpu` to ComfyUI's command.
+
+A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
+(`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; an
+optional `dest` gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
 unpacked into `dest`) and `run`, an optional one-line `description` and `apt_recommends: true` (install
 its apt packages with their recommended ones); done items are skipped the next time.
+docs/recipes.md is the full reference.
 `schu-colab setup cpu1 --preset lazarus` installs Free Pascal (`fpc`), Lazarus (`lazbuild`), git-lfs,
 subversion, zip and unzip from Ubuntu's apt packages, with their recommended packages (`gdb` among them).
 `schu-colab setup gpu1 --preset unsloth` (a GPU session) installs Unsloth for LLM fine-tuning as its
-official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsloth install-kernels`); it
-replaces the image's transformers, huggingface_hub and datasets with transformers 4.57.6, huggingface_hub
-below 1.0 and datasets 4.3.0 (these pins win over a recipe's pip items; `pip check` then flags the image's
-gradio, gradio-client and diffusers) and downloads no model.
+official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsloth install-kernels`). It
+replaces the image's transformers, huggingface_hub and datasets with the versions Unsloth's notebooks
+pin (these win over a recipe's pip items) and downloads no model.
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 
@@ -116,7 +119,8 @@ schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-
 reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`
 them). `train` writes a checkpoint to `OUT/checkpoints/` every `--save-minutes` (default 10); after a
 `job kill` or a crash, the same `distill ... train` line with `--resume` added continues it, the
-minutes already trained counted against `--minutes`. To keep the checkpoints if the VM is lost, copy them to the local computer:
+minutes already trained counted against `--minutes`. To keep the checkpoints if the VM is lost,
+copy them to the local computer:
 
 ```bash
 schu-colab sync gpu1 smol-checkpoints /content/students/smol-distilled/checkpoints --back

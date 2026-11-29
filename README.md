@@ -42,8 +42,9 @@ schu-colab stop NAME       # ends NAME's keepalive and SSH master, stops exactly
 ```
 
 `new` is the only command that creates a session. It refuses a NAME that already exists unless
-`--reuse` is given, and retries `colab new` up to 4 times (30, 60, 120 s apart) when Colab has no
-capacity (HTTP 503). `--high-mem` is ignored for L4, which has one shape. The same functions are in
+`--reuse` is given. It tries `colab new` up to 4 times while Colab has no capacity (HTTP 503),
+pausing 30, 60 and 120 s between tries; any other failure ends it at once. `--high-mem` is ignored
+for L4, which has one shape. The same functions are in
 Python: `schu_colab.new_session`, `list_sessions`, `session_status`, `stop_session` (sessions
 come back as `SessionInfo`).
 
@@ -67,15 +68,17 @@ changed within `--every`, that is, when another `colab exec` or `colab repl` fin
 **It keeps a billed session billing.** Start it only for a session you will use again soon, and stop
 it when you are done. `start` prints the session's rate and the most units the run can cost.
 
-The keepalive ends after `--hours`, when `colab sessions` no longer lists NAME (`gone`), on `--stop`,
-on `schu-colab stop NAME`, or on SIGTERM; it never creates or stops a session. Each round logs one
-line to `~/.cache/schu-colab/keepalive/<hash>.log` (`ok rtt=Ns`, `skip-recent (Ns ago)`,
-`wrong-answer`, `no-answer: ...`, `sessions-failed: ...`, `gone`, then a `stop ...` line); its pid and
-settings are in `<hash>.json` beside it. `list` shows `keepalive on` (`"keepalive": true` under
-`--json`). `--stop` sends SIGTERM only when the pid's command line is `... keepalive NAME
---foreground ...`, and after 5 s SIGKILLs its process group (an in-flight `colab exec` included). A
-missing or malformed state file means no keepalive; `stop NAME` always goes on to `colab stop`. A
-second start for NAME returns the running keepalive, or is an error when `--every`/`--hours` differ.
+- It ends after `--hours`, when `colab sessions` no longer lists NAME (`gone`), on `--stop`, on
+  `schu-colab stop NAME`, or on SIGTERM. It never creates or stops a session.
+- Each round logs one line to `~/.cache/schu-colab/keepalive/<hash>.log`: `ok rtt=Ns`,
+  `skip-recent (Ns ago)`, `wrong-answer`, `no-answer: ...`, `sessions-failed: ...`, `gone`, then a
+  `stop ...` line. Its pid and settings are in `<hash>.json` beside it.
+- `list` shows `keepalive on` for NAME (`"keepalive": true` under `--json`).
+- `--stop` sends SIGTERM only when the pid's command line is `... keepalive NAME --foreground ...`,
+  and after 5 s SIGKILLs its process group (an in-flight `colab exec` included).
+- A missing or malformed state file means no keepalive; `stop NAME` always goes on to `colab stop`.
+- A second start for NAME returns the running keepalive, or is an error when `--every`/`--hours`
+  differ.
 
 In Python: `schu_colab.start_keepalive(name, every=420, hours=8)`, `stop_keepalive(name) -> bool`,
 `keepalive_status(name) -> KeepaliveStatus` (`running`, `pid`, `every_seconds`, `hours`, `started`,
@@ -209,15 +212,21 @@ a port still silent after `--wait` (default 300 s) fails and leaves the job runn
 `--forward`) binds the forward to ADDRESS (next section).
 
 `forward` adds `-L 127.0.0.1:L:127.0.0.1:PORT` to the session's held SSH master (`ssh -O forward`;
-`-L ADDRESS:L:127.0.0.1:PORT` with `--bind ADDRESS`). L defaults to PORT, or the next free port on
-that local address when PORT is taken (a closed connection still in TIME-WAIT does not count as
-taken: ssh can listen there). One forward per VM port: forwarding it again with the same address
-returns its local port, and with another address is an error that names `forward NAME PORT
---cancel`; `--cancel` removes it with the `-L` spec it was made with. The forward lives as long as
-the master: `stop` ends it, and the master ends by itself after 20 minutes with no ssh call and no
-open forwarded connection. `--list` reads a small record next to the master's known_hosts file and
-shows each forward's address (`0.0.0.0:8188 -> VM 127.0.0.1:8188`). The JSON result of `forward` and of `serve
---forward` has `bind`, `url` (to open on the local computer), `lan_urls` (`[{"url", "interface"}]`, for
+`-L ADDRESS:L:127.0.0.1:PORT` with `--bind ADDRESS`).
+
+- L defaults to PORT, or the next free port on that local address when PORT is taken (a closed
+  connection still in TIME-WAIT does not count as taken: ssh can listen there).
+- One forward per VM port: forwarding it again with the same address returns its local port; with
+  another address it is an error that names `forward NAME PORT --cancel`. `--cancel` removes it
+  with the `-L` spec it was made with.
+- The forward lives as long as the master: `stop` ends it, and the master ends by itself after 20
+  minutes with no ssh call and no open forwarded connection (a listening forward with no open
+  connection does not keep it up).
+- `--list` reads a small record next to the master's known_hosts file and shows each forward's
+  address (`0.0.0.0:8188 -> VM 127.0.0.1:8188`).
+
+The JSON result of `forward` and of `serve --forward` has `bind`, `url` (to open on the local
+computer), `lan_urls` (`[{"url", "interface"}]`, for
 other computers) and `warning` (null for a 127.x address).
 
 In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None, forward=False,
@@ -247,8 +256,8 @@ ssh configuration, firewall rule or system setting.
 **Warning.** The port is then open to every computer that can reach that address. schu-colab does
 not protect the forwarded service: ComfyUI has no login, so anyone who reaches it can run workflows
 and code on the VM and spend your compute units. Use it only on a network you trust, and only while
-you need it. A local firewall may still block the port. The command prints this warning (`--json` carries it in `warning`).
-`schu-colab forward NAME PORT --cancel` closes the port again.
+you need it. A local firewall may still block the port. The command prints this warning (`--json`
+carries it in `warning`). `schu-colab forward NAME PORT --cancel` closes the port again.
 
 [docs/comfyui-from-another-computer.md](docs/comfyui-from-another-computer.md) walks through
 ComfyUI opened from another computer, a local computer that is itself a VirtualBox guest, and an
@@ -283,13 +292,15 @@ run:
 - `git`: a clone into `dest`, `ref` checked out; `requirements: true` installs its
   `requirements.txt` without the torch, torchvision and torchaudio lines.
 - `hf`: an ungated Hugging Face file, or without `file` the whole repo (`type: dataset` for a
-  dataset), downloaded without a token under `/content/hf/` and linked into the folder `dest`.
+  dataset), downloaded without a token under `/content/hf/` and linked into the folder `dest` when
+  one is given.
 - `url`: an https archive, checked against `sha256` and unpacked into `dest` (`extract: tar|zip|gz|none`,
   default from the file name).
 - `run`: shell lines, run in order after everything else, none after a failure.
 
-`setup` runs presets first, then the files, as one detached job `setup-<recipe names>`; the `hf` and
-`url` downloads run while `apt`, `pip` and `git` do. It prints each item's `###` log line as it comes
+`setup` runs as one detached job `setup-<recipe names>`, section by section in the order above; the
+`hf` and `url` downloads run while `apt`, `pip` and `git` do. Within a section the presets' items
+come first, then the recipe files'. It prints each item's `###` log line as it comes
 and ends with a timing table; a failed setup exits 1 and shows the last log lines. A finished item
 leaves a marker on the VM, so the same command again skips what is done; `--force` runs everything
 again, and `--only hf` applies one section. In Python:
@@ -325,8 +336,8 @@ schu-colab pull gpu1 /content/students/eval.json
 ```
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
-checks ARGS with the script's own parser on the local computer, and starts the job (id `SCRIPT-HHMMSS-xxxx` by default;
-`job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
+checks ARGS with the script's own parser on the local computer, and starts the job (id
+`SCRIPT-HHMMSS-xxxx` by default; `job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
 `-- --help` prints the script's arguments and starts nothing. The dataset holds ShareGPT rows (a
 `conversations` list of `{from, value}`), rendered with each model's chat template; its last 1000 rows
 (at most a tenth of it) are held out: `prune` never reads them, `train` trains only on the rows before
@@ -354,8 +365,8 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   after the removed block and the last layer's output; `final` and `all` are the alternatives;
   `--hidden-weight 0` trains without `prune.json`. Teacher and student must share the vocabulary (and
   the hidden size when hidden states are matched). The forward passes run under `--precision` autocast
-  (default bf16, which the L4 computes natively and which needs no loss scaling; fp16 uses a gradient
-  scaler); weights and optimizer state stay float32. Rows come only from before the held-out tail, in
+  (default bf16; fp16 uses a gradient scaler); weights and optimizer state stay float32. Rows come
+  only from before the held-out tail, in
   seeded epochs; rows of similar length are batched together up to `--batch-tokens` padded tokens
   (default 8192, the memory bound), `--accumulate` (default 2) batches per step. AdamW (betas 0.9/0.95,
   `--lr` 5e-4, `--weight-decay` 0) with `--warmup-steps` (100) of linear warmup, then a cosine down to
