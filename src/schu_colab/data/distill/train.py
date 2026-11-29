@@ -428,7 +428,8 @@ def main(argv: list[str] | None = None) -> int:
         lib.say(f"held-out step {step}: ce {found['ce']:.4f} (teacher {found['teacher_ce']:.4f}) kl {found['kl']:.4f} "
                 f"hidden {found['hidden']:.4f} over {found['tokens']} tokens")
 
-    def save() -> Path:
+    def save() -> tuple[Path, float]:
+        """Write a checkpoint; return its path and the seconds the writing took."""
         writing = time.monotonic()
         with clock.excluded():
             path = save_checkpoint(folder, {
@@ -440,7 +441,7 @@ def main(argv: list[str] | None = None) -> int:
         written = time.monotonic() - writing
         run["save_seconds"] = round(run.get("save_seconds", 0.0) + written, 1)
         lib.say(f"checkpoint {path} (step {step}, {elapsed():.0f} s trained; written in {written:.0f} s)")
-        return path
+        return path, written
 
     run = {"began_step": step, "began_seconds": round(seconds, 1), "setup_seconds": setup_seconds}
     if not held_out_history:
@@ -448,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     next_eval = elapsed() + args.eval_minutes * 60
     next_save = elapsed() + args.save_minutes * 60
     window = {"kl": 0.0, "hidden": 0.0, "ce": 0.0, "loss": 0.0, "grad": 0.0, "steps": 0, "tokens": 0,
-              "began": time.monotonic()}
+              "began": elapsed()}
     last_checkpoint: Path | None = None
     try:
         while lib.budget_progress(step, elapsed(), args.steps, args.minutes) < 1.0:
@@ -490,7 +491,7 @@ def main(argv: list[str] | None = None) -> int:
             window["tokens"] += step_tokens
             if step % args.log_steps == 0 or step == 1:
                 count = window["steps"]
-                rate = window["tokens"] / max(time.monotonic() - window["began"], 1e-9)
+                rate = window["tokens"] / max(elapsed() - window["began"], 1e-9)
                 memory = torch.cuda.max_memory_allocated() / 2 ** 30 if where == "cuda" else 0.0
                 entry = {"step": step, "seconds": round(elapsed(), 1), "epoch": round(epoch + position / len(plan), 3),
                          "tokens": tokens, "loss": round(window["loss"] / count, 5), "kl": round(window["kl"] / count, 5),
@@ -502,13 +503,13 @@ def main(argv: list[str] | None = None) -> int:
                         f"kl {entry['kl']:.4f} hidden {entry['hidden']:.4f} ce {entry['ce']:.4f} lr {entry['lr']:.2e} "
                         f"grad {entry['grad_norm']:.2f} tok/s {rate:,.0f} mem {memory:.1f} GiB")
                 window = {key: 0.0 for key in ("kl", "hidden", "ce", "loss", "grad")} | {
-                    "steps": 0, "tokens": 0, "began": time.monotonic()}
+                    "steps": 0, "tokens": 0, "began": elapsed()}
             if elapsed() >= next_eval:
                 evaluate()
                 next_eval = elapsed() + args.eval_minutes * 60
-            if elapsed() >= next_save:
-                last_checkpoint = save()
-                next_save = elapsed() + args.save_minutes * 60
+            if elapsed() >= next_save and lib.budget_progress(step, elapsed(), args.steps, args.minutes) < 1.0:
+                last_checkpoint, written = save()
+                next_save = lib.next_save_at(elapsed(), args.save_minutes, written)
     except torch.OutOfMemoryError:
         raise SystemExit(f"out of GPU memory at step {step + 1}: lower --batch-tokens (now {args.batch_tokens}) and raise "
                          f"--accumulate (now {args.accumulate}) to keep the tokens per step, or lower --max-seq; "
@@ -518,8 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     evaluate()
     run.update(ended_step=step, ended_seconds=round(elapsed(), 1),
                peak_memory_gib=round(torch.cuda.max_memory_allocated() / 2 ** 30, 2) if where == "cuda" else None)
-    if last_checkpoint is None or last_checkpoint.name != lib.checkpoint_name(step):
-        last_checkpoint = save()
+    last_checkpoint = save()[0]
     runs.append(run)
     trained = elapsed()
 

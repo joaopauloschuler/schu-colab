@@ -53,6 +53,8 @@ RESUME_FIXED = ("teacher", "student", "data", "max_seq", "batch_tokens", "accumu
                 "precision")
 #: The largest share of the budget the learning-rate warmup takes.
 WARMUP_SHARE = 0.05
+#: The largest share of the training time that periodic checkpoint writing takes (:func:`next_save_at`).
+SAVE_SHARE = 0.1
 #: Checkpoints ``train`` keeps.
 KEEP_CHECKPOINTS = 2
 #: Rows sorted by length together before they are packed into batches.
@@ -268,8 +270,8 @@ def train_parser() -> argparse.ArgumentParser:
                              "logged anyway)")
     optimizer = parser.add_argument_group("optimizer")
     optimizer.add_argument("--lr", type=_positive_float, default=2e-4,
-                           help="the peak learning rate (default 2e-4; a student of a 135M model trains faster at 5e-4, "
-                                "where students of 0.35B and 0.6B models learned slower or diverged)")
+                           help="the peak learning rate (default 2e-4); the best rate differs between models: compare "
+                                "short runs at a few rates (e.g. 1e-4, 2e-4, 5e-4) on the held-out loss")
     optimizer.add_argument("--min-lr-ratio", type=_not_negative_float, default=0.1, metavar="R",
                            help="the learning rate at the end of the budget, as a share of --lr (default 0.1)")
     optimizer.add_argument("--warmup-steps", type=_not_negative, default=100, metavar="N",
@@ -289,7 +291,8 @@ def train_parser() -> argparse.ArgumentParser:
                           help="the first ROWS held-out rows (default 64)")
     progress.add_argument("--save-minutes", type=_positive_float, metavar="M",
                           help="write a checkpoint every M minutes and at the end (default: a third of --minutes, "
-                               "at most 10; 10 with --steps alone)")
+                               "at most 10; 10 with --steps alone); after a slow write the next one waits longer, "
+                               f"so writing takes at most about {SAVE_SHARE * 100:.0f} %% of the training time")
     progress.add_argument("--resume", action="store_true",
                           help="continue from the newest readable checkpoint in OUT/checkpoints, with the same data, "
                                "batch and precision arguments; a larger budget than before moves the learning rate "
@@ -462,6 +465,12 @@ class BudgetClock:
             yield
         finally:
             self.left_out += self.now() - began
+
+
+def next_save_at(now: float, save_minutes: float, write_seconds: float, share: float = SAVE_SHARE) -> float:
+    """When (budget seconds) the periodic checkpoint after one written at ``now`` in ``write_seconds`` is due:
+    ``save_minutes`` later, or later still so writing takes at most ``share`` of the time."""
+    return now + max(save_minutes * 60.0, write_seconds / share)
 
 
 def warmup_factor(step: int, progress: float, warmup_steps: int) -> float:

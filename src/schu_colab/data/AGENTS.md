@@ -117,7 +117,8 @@ schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-
 
 The shipped recipes `recipes/distill-smollm2-135m.yaml`, `recipes/distill-qwen3-0.6b.yaml` and
 `recipes/distill-granite-4.0-350m.yaml` download the model to `/content/models/` and FineTome-100k. Qwen3
-needs `--template-arg enable_thinking=false` on `prune`, `train` and `evaluate` alike.
+takes `--template-arg enable_thinking=false` (it sets the generation prompt of `evaluate`'s answers);
+pass it to all three scripts.
 
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
 reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`

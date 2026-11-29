@@ -336,7 +336,8 @@ schu-colab pull gpu1 /content/students/eval.json
 ```
 
 `recipes/distill-qwen3-0.6b.yaml` and `recipes/distill-granite-4.0-350m.yaml` lay out Qwen3-0.6B and
-granite-4.0-350m the same way; Qwen3 takes `--template-arg enable_thinking=false` on all three scripts.
+granite-4.0-350m the same way. Qwen3 takes `--template-arg enable_thinking=false` (it sets the
+generation prompt of `evaluate`'s answers); pass it to all three scripts.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
 checks ARGS with the script's own parser on the local computer, and starts the job (id
@@ -365,11 +366,13 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   data, each with its weight flag. The hidden states are paired through `keep` in the student's
   `prune.json` (by default the state entering the first student layer after the removed block, and the
   last layer's output); `--hidden-weight 0` trains without `prune.json`. Teacher and student must share
-  the vocabulary. The budget is `--minutes` of the training loop (checkpoint writing not counted) and/or `--steps`,
-  whichever ends first;
-  the learning rate warms up, then follows a cosine over the rest of the budget. Checkpoints go to
-  `OUT/checkpoints/` (the last 2 kept); `--resume` continues the newest one that loads, with the time
-  already trained counted against `--minutes`. At the end the student is saved to `--out`
+  the vocabulary. The budget is `--minutes` of the training loop (checkpoint writing not counted)
+  and/or `--steps`, whichever ends first; the learning rate warms up, then follows a cosine over the
+  rest of the budget. The best `--lr` (default 2e-4) differs between models: compare short runs at a
+  few rates on the held-out loss. Checkpoints go to `OUT/checkpoints/` (the last 2 kept; after a slow
+  write the next one waits longer, so writing takes at most about a tenth of the training time);
+  `--resume` continues the newest one that loads, with the time already trained counted against
+  `--minutes`. At the end the student is saved to `--out`
   (`save_pretrained`, float32, with the tokenizer and `prune.json`) and `OUT/train.json` holds the
   arguments, the loss and held-out histories and the checkpoint paths.
   `schu-colab distill NAME train -- --help` lists every argument and its default.

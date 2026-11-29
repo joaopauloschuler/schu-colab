@@ -315,6 +315,13 @@ def test_the_budget_clock_leaves_checkpoint_writing_out() -> None:
     assert clock.elapsed() == 45.0
 
 
+def test_a_slow_checkpoint_write_pushes_the_next_one_back() -> None:
+    assert lib.SAVE_SHARE == 0.1
+    assert lib.next_save_at(100.0, 2.0, 5.0) == 220.0
+    assert lib.next_save_at(100.0, 2.0, 30.0) == 400.0
+    assert lib.next_save_at(0.0, 10.0, 150.0, share=0.5) == 600.0
+
+
 def test_logit_chunks_bound_the_float32_temporaries() -> None:
     assert lib.chunk_rows(49_152) == 682
     assert lib.chunk_rows(151_936) == 220
