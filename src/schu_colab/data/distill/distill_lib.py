@@ -19,11 +19,12 @@ torch, transformers or datasets import them when called.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import os
 import random
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -242,8 +243,8 @@ def train_parser() -> argparse.ArgumentParser:
                         help="where the trained student, train.json and checkpoints/ go")
     budget = parser.add_argument_group("budget (at least one; training ends at whichever comes first)")
     budget.add_argument("--minutes", type=_positive_float, metavar="M",
-                        help="wall-clock minutes of the training loop, evaluations and checkpoints included, "
-                             "loading excluded; a resumed run counts the minutes already trained")
+                        help="wall-clock minutes of the training loop, evaluations included, loading and checkpoint "
+                             "writing excluded; a resumed run counts the minutes already trained")
     budget.add_argument("--steps", type=_positive, metavar="N", help="optimizer steps in all")
     batch = parser.add_argument_group("batches")
     batch.add_argument("--batch-tokens", type=_positive, default=4096, metavar="TOKENS",
@@ -266,7 +267,9 @@ def train_parser() -> argparse.ArgumentParser:
                         help="weight of cross-entropy on the data (default 0: the teacher is the target; it is "
                              "logged anyway)")
     optimizer = parser.add_argument_group("optimizer")
-    optimizer.add_argument("--lr", type=_positive_float, default=5e-4, help="the peak learning rate (default 5e-4)")
+    optimizer.add_argument("--lr", type=_positive_float, default=2e-4,
+                           help="the peak learning rate (default 2e-4; a student of a 135M model trains faster at 5e-4, "
+                                "where students of 0.35B and 0.6B models learned slower or diverged)")
     optimizer.add_argument("--min-lr-ratio", type=_not_negative_float, default=0.1, metavar="R",
                            help="the learning rate at the end of the budget, as a share of --lr (default 0.1)")
     optimizer.add_argument("--warmup-steps", type=_not_negative, default=100, metavar="N",
@@ -438,6 +441,27 @@ def save_minutes_default(minutes: float | None) -> float:
     """The ``--save-minutes`` default: a third of ``minutes`` (so a short run checkpoints mid-run), at most 10;
     10 without a time budget."""
     return 10.0 if minutes is None else min(10.0, minutes / 3)
+
+
+class BudgetClock:
+    """The seconds counted against ``--minutes``: ``prior`` (trained before a resume) plus the time since the clock
+    was made, less the time spent in :meth:`excluded` blocks (checkpoint writing, whose speed is the disk's)."""
+
+    def __init__(self, prior: float = 0.0, now: Any = time.monotonic) -> None:
+        self.prior, self.now, self.began, self.left_out = prior, now, now(), 0.0
+
+    def elapsed(self) -> float:
+        """The counted seconds so far."""
+        return self.prior + self.now() - self.began - self.left_out
+
+    @contextlib.contextmanager
+    def excluded(self) -> Iterator[None]:
+        """Leave the ``with`` body's seconds out of :meth:`elapsed`."""
+        began = self.now()
+        try:
+            yield
+        finally:
+            self.left_out += self.now() - began
 
 
 def warmup_factor(step: int, progress: float, warmup_steps: int) -> float:

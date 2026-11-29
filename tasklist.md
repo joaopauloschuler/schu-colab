@@ -73,7 +73,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   that prune.json's `keep` pairs; length-packed batches by token budget, AdamW with warmup and a cosine
   over the time or step budget; checkpoints every `--save-minutes` and `--resume`; the student saved with
   `save_pretrained` and `train.json`. One hour on an L4 for SmolLM2-135M, then `evaluate`.
-- [ ] **Step 21 — distill on Qwen3-0.6B and Granite-4.0-350M.** The same prune, train and evaluate on
+- [x] **Step 21 — distill on Qwen3-0.6B and Granite-4.0-350M.** The same prune, train and evaluate on
   `unsloth/Qwen3-0.6B` and `ibm-granite/granite-4.0-350m` (`granitemoehybrid`), with their recipes.
 - [ ] **Step 22 — distill: more dataset layouts.** Accept datasets in the `messages` (`{role, content}`) and
   plain `text` layouts besides ShareGPT, detected per dataset, with `--format` and `--column` to override.

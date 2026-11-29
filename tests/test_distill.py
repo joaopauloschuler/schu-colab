@@ -161,7 +161,7 @@ def test_train_arguments_and_defaults() -> None:
     assert (parsed.kl_weight, parsed.temperature, parsed.hidden_weight, parsed.hidden_states, parsed.ce_weight) == (
         1.0, 1.0, 1.0, "boundary", 0.0)
     assert (parsed.lr, parsed.min_lr_ratio, parsed.warmup_steps, parsed.weight_decay, parsed.clip) == (
-        5e-4, 0.1, 100, 0.0, 1.0)
+        2e-4, 0.1, 100, 0.0, 1.0)
     assert (parsed.save_minutes, parsed.eval_minutes, parsed.eval_rows, parsed.log_steps, parsed.resume) == (
         10.0, 5.0, 64, 25, False)
     short = lib.train_parser().parse_args([*TRAIN_ARGS, "--minutes", "9"])
@@ -300,6 +300,21 @@ def test_hidden_states_follow_the_kept_layers() -> None:
             lib.hidden_pairs(bad, 9)
 
 
+def test_the_budget_clock_leaves_checkpoint_writing_out() -> None:
+    now = [100.0]
+    clock = lib.BudgetClock(30.0, lambda: now[0])
+    now[0] = 110.0
+    assert clock.elapsed() == 40.0
+    with clock.excluded():
+        now[0] = 200.0
+    assert clock.elapsed() == 40.0
+    now[0] = 205.0
+    with pytest.raises(OSError), clock.excluded():
+        now[0] = 215.0
+        raise OSError("disk full")
+    assert clock.elapsed() == 45.0
+
+
 def test_logit_chunks_bound_the_float32_temporaries() -> None:
     assert lib.chunk_rows(49_152) == 682
     assert lib.chunk_rows(151_936) == 220
@@ -308,11 +323,15 @@ def test_logit_chunks_bound_the_float32_temporaries() -> None:
 
 # -- the recipe -------------------------------------------------------------------------------------
 
-def test_the_smollm2_recipe_lays_out_the_model_and_the_dataset() -> None:
-    recipe = load_recipe(ROOT / "recipes" / "distill-smollm2-135m.yaml")
+@pytest.mark.parametrize(("name", "repo"), [
+    ("distill-smollm2-135m.yaml", "HuggingFaceTB/SmolLM2-135M-Instruct"),
+    ("distill-qwen3-0.6b.yaml", "unsloth/Qwen3-0.6B"),
+    ("distill-granite-4.0-350m.yaml", "ibm-granite/granite-4.0-350m")])
+def test_the_distill_recipes_lay_out_the_model_and_the_dataset(name: str, repo: str) -> None:
+    recipe = load_recipe(ROOT / "recipes" / name)
     assert recipe.description
     assert [(item.repo, item.type, item.file, item.dest) for item in recipe.hf] == [
-        ("HuggingFaceTB/SmolLM2-135M-Instruct", "model", None, "/content/models/"),
+        (repo, "model", None, "/content/models/"),
         ("mlabonne/FineTome-100k", "dataset", None, "/content/data/")]
 
 

@@ -12,8 +12,8 @@ of each model exists at a time and the float32 temporaries never span the whole 
 
 Rows come only from the part of the dataset before the held-out tail, in seeded epochs of
 length-packed batches (:func:`distill_lib.epoch_batches`). The budget is ``--minutes`` of the training
-loop and/or ``--steps``; the learning rate follows :func:`distill_lib.lr_factor` (a warmup, then a
-cosine over the rest of the budget share). Checkpoints (``OUT/checkpoints/step-N.pt``, written to ``.tmp``
+loop (checkpoint writing not counted, :class:`distill_lib.BudgetClock`) and/or ``--steps``; the learning
+rate follows :func:`distill_lib.lr_factor` (a warmup, then a cosine over the rest of the budget share). Checkpoints (``OUT/checkpoints/step-N.pt``, written to ``.tmp``
 and renamed) hold the weights, the optimizer, the scaler, the step, the end of the warmup, the seconds
 trained, the data position, the RNG states and the histories; ``--resume`` continues the newest one that
 loads. At the end the student goes to OUT (``save_pretrained``,
@@ -418,11 +418,8 @@ def main(argv: list[str] | None = None) -> int:
     if where == "cuda":
         torch.cuda.reset_peak_memory_stats()
 
-    loop_began = time.monotonic()
-    prior = seconds
-
-    def elapsed() -> float:
-        return prior + time.monotonic() - loop_began
+    clock = lib.BudgetClock(seconds)
+    elapsed = clock.elapsed
 
     def evaluate() -> None:
         found = distiller.held_out(evaluation)
@@ -432,13 +429,17 @@ def main(argv: list[str] | None = None) -> int:
                 f"hidden {found['hidden']:.4f} over {found['tokens']} tokens")
 
     def save() -> Path:
-        path = save_checkpoint(folder, {
-            "model": student.state_dict(), "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
-            "step": step, "warmup_end": warmup_end, "seconds": elapsed(), "tokens": tokens, "padded_tokens": padded,
-            "position": {"epoch": epoch, "batch": position}, "rng": rng_state(where), "history": history,
-            "held_out": held_out_history, "args": record,
-            "runs": runs + [{**run, "checkpoint_step": step, "checkpoint_seconds": round(elapsed(), 1)}]})
-        lib.say(f"checkpoint {path} (step {step}, {elapsed():.0f} s)")
+        writing = time.monotonic()
+        with clock.excluded():
+            path = save_checkpoint(folder, {
+                "model": student.state_dict(), "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
+                "step": step, "warmup_end": warmup_end, "seconds": elapsed(), "tokens": tokens, "padded_tokens": padded,
+                "position": {"epoch": epoch, "batch": position}, "rng": rng_state(where), "history": history,
+                "held_out": held_out_history, "args": record,
+                "runs": runs + [{**run, "checkpoint_step": step, "checkpoint_seconds": round(elapsed(), 1)}]})
+        written = time.monotonic() - writing
+        run["save_seconds"] = round(run.get("save_seconds", 0.0) + written, 1)
+        lib.say(f"checkpoint {path} (step {step}, {elapsed():.0f} s trained; written in {written:.0f} s)")
         return path
 
     run = {"began_step": step, "began_seconds": round(seconds, 1), "setup_seconds": setup_seconds}
@@ -448,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     next_save = elapsed() + args.save_minutes * 60
     window = {"kl": 0.0, "hidden": 0.0, "ce": 0.0, "loss": 0.0, "grad": 0.0, "steps": 0, "tokens": 0,
               "began": time.monotonic()}
-    last_checkpoint = None
+    last_checkpoint: Path | None = None
     try:
         while lib.budget_progress(step, elapsed(), args.steps, args.minutes) < 1.0:
             batches = []
@@ -517,7 +518,8 @@ def main(argv: list[str] | None = None) -> int:
     evaluate()
     run.update(ended_step=step, ended_seconds=round(elapsed(), 1),
                peak_memory_gib=round(torch.cuda.max_memory_allocated() / 2 ** 30, 2) if where == "cuda" else None)
-    last_checkpoint = save()
+    if last_checkpoint is None or last_checkpoint.name != lib.checkpoint_name(step):
+        last_checkpoint = save()
     runs.append(run)
     trained = elapsed()
 
