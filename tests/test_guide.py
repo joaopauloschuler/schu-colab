@@ -50,7 +50,8 @@ def assert_parses(lines: list[str]) -> None:
     for line in lines:
         own, _ = cli.split_command(shlex.split(line)[1:])
         args, extra = parser.parse_known_args(own)
-        assert not extra or getattr(args, "positional_tail", None), line
+        assert not extra or (getattr(args, "positional_tail", None)
+                             and not any(word.startswith("-") for word in extra)), line
         if args.command == "setup":
             for name in args.preset or []:
                 presets.registered(name)  # --preset has no argparse choices: a misspelled name raises here
@@ -66,5 +67,5 @@ def test_every_command_line_of_the_readme_lan_walkthrough_parses() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     section = readme.split(WALKTHROUGH, 1)[1].split("\n### ", 1)[0]
     lines = command_lines(section)
-    assert [line.split()[1] for line in lines] == ["new", "setup", "setup", "serve", "forward", "stop", "cost"]
+    assert [line.split()[1] for line in lines] == ["new", "setup", "setup", "serve", "forward", "forward", "stop", "cost"]
     assert_parses(lines)
