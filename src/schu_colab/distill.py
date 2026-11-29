@@ -5,8 +5,8 @@ need torch, transformers and datasets, so they run only on the VM. ``distill`` s
 :data:`REMOTE_DIR` (rsync over the master; files gone here are deleted there), checks ARGS with the
 script's own argument parser here (``distill_lib`` imports only the standard library at the top),
 and starts ``python3 -u REMOTE_DIR/SCRIPT.py ARGS`` as a job, so ``job logs|wait|kill`` work on it.
-``-- --help`` prints the script's help here and starts nothing. ``--wait`` follows the log until the
-job ends and exits with its exit code.
+``-- --help`` prints the script's help here and starts nothing. ``--wait`` waits until the job ends
+(printing its log, except under ``--json``) and exits with its exit code.
 """
 
 from __future__ import annotations
@@ -90,12 +90,17 @@ def command(script: str, args: list[str]) -> list[str]:
     return ["python3", "-u", f"{REMOTE_DIR}/{_known(script)}.py", *args]
 
 
-def start(session: Session, script: str, args: list[str], job_id: str | None = None) -> JobStatus:
+def launch(session: Session, script: str, args: list[str], job_id: str | None = None) -> tuple[JobStatus, argparse.Namespace]:
     """Check ``args``, sync the scripts and start ``script`` with them as a detached job (id ``SCRIPT-HHMMSS-xxxx``
-    unless ``job_id``); return its status."""
-    check_args(session.name, script, args)
+    unless ``job_id``); return its status and the parsed ``args``."""
+    parsed = check_args(session.name, script, args)
     upload(session)
-    return jobs.start(session, command(script, args), None, job_id or f"{script}-{jobs.new_id()}")
+    return jobs.start(session, command(script, args), None, job_id or f"{script}-{jobs.new_id()}"), parsed
+
+
+def start(session: Session, script: str, args: list[str], job_id: str | None = None) -> JobStatus:
+    """:func:`launch`, returning only the job's status."""
+    return launch(session, script, args, job_id)[0]
 
 
 # -- the command ------------------------------------------------------------------------------------
@@ -111,12 +116,12 @@ def _run_distill(args: argparse.Namespace) -> dict[str, Any]:
         return {"command": "distill", "ok": True, "script": script, "help": script_help(script)}
     from schu_colab.ssh import Session
     session = Session(args.name)
-    parsed = check_args(args.name, script, passed)
-    job = start(session, script, passed, args.id)
+    job, parsed = launch(session, script, passed, args.id)
     result: dict[str, Any] = {"command": "distill", "ok": True, "session": args.name, "script": script,
                               "out": str(parsed.out), "line": shlex.join(command(script, passed)), **job.as_dict()}
     if args.wait:
-        jobs.follow(session, job.id, 0, None if args.json else _write)
+        if not args.json:
+            jobs.follow(session, job.id, 0, _write)
         job = jobs.wait(session, job.id)
         result.update(job.as_dict(), ok=job.exit_code == 0, exit=int(job.exit_code or 0))
     return result
@@ -141,13 +146,13 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         usage="schu-colab distill NAME {" + ",".join(SCRIPTS) + "} [--id ID] [--wait] [--json] -- SCRIPT-ARGS...",
         description=f"Sync the shipped distillation scripts to {REMOTE_DIR} on the session NAME and start one as a "
                     "detached job (plain PyTorch and transformers from the Colab image, models read from local "
-                    "folders with HF_HUB_OFFLINE=1). prune: remove the block of transformer layers whose input and "
-                    "output hidden states differ least (or --layers A-B) and save the shorter model. evaluate: "
+                    "folders with HF_HUB_OFFLINE=1). prune: remove the block of transformer layers whose removal "
+                    "costs the least loss (or the least angular distance, or --layers A-B) and save the shorter model. evaluate: "
                     "loss, perplexity and greedy answers of models on the held-out rows of a chat dataset. "
                     "Everything after `--` goes to the script; `-- --help` prints its arguments here and starts "
                     "nothing. The job's log, wait and kill are `schu-colab job logs|wait|kill NAME ID`.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("script", choices=SCRIPTS, metavar="SCRIPT", help=f"one of {', '.join(SCRIPTS)}")
     parser.add_argument("--id", metavar="ID", help="the job id (default SCRIPT-HHMMSS-xxxx)")
-    parser.add_argument("--wait", action="store_true", help="print the log until the job ends; exit with its exit code")
+    parser.add_argument("--wait", action="store_true", help="wait until the job ends (printing its log, except under --json); exit with its exit code")
     parser.set_defaults(handler=_run_distill, render=render, takes_command=True)

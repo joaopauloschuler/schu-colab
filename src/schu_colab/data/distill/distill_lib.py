@@ -41,6 +41,10 @@ PROMPTS = (
     "Translate into Spanish: Good morning, how are you?",
 )
 PRECISIONS = ("fp32", "bf16", "fp16")
+#: How ``prune`` chooses the block.
+CHOICES = ("loss", "distance")
+#: End-of-turn tokens of common chat templates; with the tokenizer's eos token they close an assistant turn.
+END_OF_TURN = ("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "<|end_of_text|>", "</s>")
 
 
 def offline() -> None:
@@ -126,9 +130,11 @@ def prune_parser() -> argparse.ArgumentParser:
         prog="prune.py",
         description="Remove one contiguous block of transformer layers from a causal language model and save the "
                     "shorter model and its tokenizer (save_pretrained, float32) with prune.json. Without --layers, "
-                    "the block is the one whose input and output hidden states (last token, over --samples rows "
-                    "before the held-out tail) have the smallest mean angular distance, arccos(cos)/pi; the first "
-                    "--keep-first and the last --keep-last layers are never removed.")
+                    "the block is chosen among those that spare the first --keep-first and the last --keep-last "
+                    "layers: with --choose loss (default) the one whose removal gives the lowest mean token loss "
+                    "on --choose-rows rows before the held-out tail; with --choose distance the one whose input and "
+                    "output hidden states (last token, over --samples rows) have the smallest mean angular "
+                    "distance, arccos(cos)/pi. Both tables go to prune.json.")
     parser.add_argument("--model", required=True, type=Path, metavar="DIR", help="the model folder (the teacher)")
     parser.add_argument("--out", required=True, type=Path, metavar="DIR", help="where the pruned model goes")
     how = parser.add_mutually_exclusive_group()
@@ -136,13 +142,20 @@ def prune_parser() -> argparse.ArgumentParser:
                      help="the share of layers to remove, rounded to the nearest count, a half up (default 0.25)")
     how.add_argument("--remove", type=_positive, metavar="N", help="remove N layers")
     how.add_argument("--layers", type=parse_layer_range, metavar="A-B",
-                     help="remove exactly layers A..B (0-based, both included); distances are still measured")
-    parser.add_argument("--samples", type=_positive, default=256, help="rows measured (default 256)")
-    parser.add_argument("--keep-first", type=_not_negative, default=4, metavar="K",
-                        help="never remove the first K layers (default 4)")
+                     help="remove exactly layers A..B (0-based, both included); its loss and the distances are "
+                          "still measured")
+    parser.add_argument("--choose", choices=CHOICES, default="loss",
+                        help="how the block is chosen: loss (default; every allowed block is skipped in turn and "
+                             "scored) or distance")
+    parser.add_argument("--choose-rows", type=_positive, default=64, metavar="ROWS",
+                        help="rows the loss of each block is scored on (default 64)")
+    parser.add_argument("--samples", type=_positive, default=256,
+                        help="rows the angular distances are measured on (default 256)")
+    parser.add_argument("--keep-first", type=_not_negative, default=1, metavar="K",
+                        help="never remove the first K layers (default 1)")
     parser.add_argument("--keep-last", type=_positive, default=1, metavar="K",
                         help="never remove the last K layers (default 1, at least 1)")
-    parser.add_argument("--seed", type=int, default=0, help="the seed of the row sample (default 0)")
+    parser.add_argument("--seed", type=int, default=0, help="the seed of the row samples (default 0)")
     _common(parser)
     return parser
 
@@ -207,20 +220,30 @@ def to_messages(row: dict[str, Any]) -> list[dict[str, str]]:
     return messages
 
 
-def content_spans(text: str, messages: Sequence[dict[str, str]], role: str = "assistant") -> list[tuple[int, int]]:
-    """The character spans in the rendered ``text`` of the ``role`` messages' contents, found in order (a
-    content the template changed, so it is not found as it is, gets no span)."""
+def content_spans(text: str, messages: Sequence[dict[str, str]], ends: Sequence[str] = (),
+                  role: str = "assistant") -> tuple[list[tuple[int, int]], int]:
+    """``(spans, missing)``: the character spans in the rendered ``text`` of the ``role`` messages, found in
+    order, each running on over the first of ``ends`` (end-of-turn markers) that follows it after optional
+    whitespace, so the stop token is part of the turn; and how many ``role`` messages were not found (the
+    template changed their text)."""
     spans: list[tuple[int, int]] = []
+    missing = 0
     position = 0
     for message in messages:
         content = message["content"].strip()
         found = text.find(content, position) if content else -1
         if found < 0:
+            missing += message["role"] == role
             continue
         position = found + len(content)
+        rest = text[position:]
+        gap = len(rest) - len(rest.lstrip())
+        marker = next((end for end in ends if end and rest[gap:].startswith(end)), None)
+        if marker:
+            position += gap + len(marker)
         if message["role"] == role:
             spans.append((found, position))
-    return spans
+    return spans, missing
 
 
 def mask_from_offsets(offsets: Sequence[tuple[int, int]], spans: Sequence[tuple[int, int]]) -> list[bool]:
@@ -243,21 +266,24 @@ def candidate_starts(layers: int, count: int, keep_first: int, keep_last: int) -
     return list(range(keep_first, layers - keep_last - count + 1))
 
 
-def choose_block(distances: dict[int, float], layers: int, count: int, keep_first: int, keep_last: int) -> int:
-    """The start of the allowed block (:func:`candidate_starts`) with the smallest distance (the earliest on a tie)."""
-    allowed = [start for start in candidate_starts(layers, count, keep_first, keep_last) if start in distances]
+def choose_block(scores: dict[int, float], layers: int, count: int, keep_first: int, keep_last: int) -> int:
+    """The start of the allowed block (:func:`candidate_starts`) with the smallest score (loss or distance; the
+    earliest on a tie)."""
+    allowed = [start for start in candidate_starts(layers, count, keep_first, keep_last) if start in scores]
     if not allowed:
         raise ValueError(f"no block of {count} layers fits between the first {keep_first} and the last {keep_last} "
                          f"of {layers}; lower --keep-first or the count")
-    return min(allowed, key=lambda start: (distances[start], start))
+    return min(allowed, key=lambda start: (scores[start], start))
 
 
 def shorten_config(values: dict[str, Any], layers: int, keep: Sequence[int]) -> dict[str, Any]:
     """The config entries to change when only the layers ``keep`` (indices) of ``layers`` remain: the layer
-    count and every list with one entry per layer (``layer_types`` and the like), cut to the kept layers."""
+    count and every per-layer list, cut to the kept layers. A list is per-layer when its key names layers
+    (holds ``layer``, as ``layer_types`` does) and it has one entry per layer."""
     changed: dict[str, Any] = {}
     for key, value in values.items():
-        if isinstance(value, (list, tuple)) and len(value) == layers and key != "num_hidden_layers":
+        if ("layer" in key.lower() and key != "num_hidden_layers" and isinstance(value, (list, tuple))
+                and len(value) == layers):
             changed[key] = type(value)(value[index] for index in keep)
     changed["num_hidden_layers"] = len(keep)
     return changed
@@ -337,3 +363,12 @@ def count_parameters(model: Any) -> dict[str, Any]:
     if output is not None:
         tensors.setdefault(id(output.weight), output.weight.numel())
     return parameter_report(total, sum(tensors.values()))
+
+
+def end_markers(tokenizer: Any) -> list[str]:
+    """The tokenizer's eos token and the :data:`END_OF_TURN` tokens it knows, longest first."""
+    vocabulary = tokenizer.get_vocab()
+    found = {marker for marker in END_OF_TURN if marker in vocabulary}
+    if tokenizer.eos_token:
+        found.add(tokenizer.eos_token)
+    return sorted(found, key=len, reverse=True)

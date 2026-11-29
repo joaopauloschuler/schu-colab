@@ -43,13 +43,16 @@ def test_the_scripts_are_package_data_and_found_by_importlib() -> None:
 
 def test_prune_arguments_and_defaults() -> None:
     parsed = lib.prune_parser().parse_args(PRUNE_ARGS)
-    assert (parsed.fraction, parsed.remove, parsed.layers, parsed.samples, parsed.keep_first, parsed.keep_last,
-            parsed.max_seq, parsed.precision) == (0.25, None, None, 256, 4, 1, 512, "fp32")
+    assert (parsed.fraction, parsed.remove, parsed.layers, parsed.choose, parsed.choose_rows, parsed.samples,
+            parsed.keep_first, parsed.keep_last, parsed.max_seq, parsed.precision) == (
+        0.25, None, None, "loss", 64, 256, 1, 1, 512, "fp32")
+    assert lib.prune_parser().parse_args([*PRUNE_ARGS, "--choose", "distance"]).choose == "distance"
     assert lib.prune_parser().parse_args([*PRUNE_ARGS, "--layers", "12-19"]).layers == (12, 19)
     parsed = lib.prune_parser().parse_args([*PRUNE_ARGS, "--template-arg", "enable_thinking=false",
                                             "--template-arg", "n=3"])
     assert lib.template_kwargs(parsed.template_arg) == {"enable_thinking": False, "n": 3}
-    for bad in (["--fraction", "1.5"], ["--layers", "9-3"], ["--remove", "2", "--layers", "1-2"], ["--keep-last", "0"]):
+    for bad in (["--fraction", "1.5"], ["--layers", "9-3"], ["--remove", "2", "--layers", "1-2"], ["--keep-last", "0"],
+                ["--choose", "size"], ["--choose-rows", "0"]):
         with pytest.raises(SystemExit):
             lib.prune_parser().parse_args([*PRUNE_ARGS, *bad])
 
@@ -67,6 +70,7 @@ def test_held_out_rows_are_one_fixed_tail() -> None:
     assert picked == lib.sample_rows(train, 256, 0) == sorted(picked) and len(set(picked)) == 256
     assert max(picked) < held.start
     assert lib.sample_rows(range(5), 10, 0) == [0, 1, 2, 3, 4]
+    assert lib.split_rows(5) == (range(0, 5), range(5, 5))  # too small for a held-out row: evaluate refuses it
 
 
 def test_sharegpt_rows_become_chat_messages() -> None:
@@ -81,13 +85,32 @@ def test_sharegpt_rows_become_chat_messages() -> None:
         lib.to_messages({"conversations": [{"from": "human", "value": ""}]})
 
 
-def test_assistant_tokens_are_found_in_the_rendered_text() -> None:
+def test_assistant_tokens_are_found_in_the_rendered_text_with_their_end_of_turn_token() -> None:
     messages = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hello back"}]
-    text = "<u>Hello</u><a>Hello back</a>"
-    spans = lib.content_spans(text, messages)
-    assert spans == [(text.index("Hello back"), text.index("</a>"))]
-    offsets = [(0, 3), (3, 8), (8, 12), (12, 15), (15, 20), (20, 25), (25, 29), (29, 29)]
-    assert lib.mask_from_offsets(offsets, spans) == [False, False, False, False, True, True, False, False]
+    text = "<u>Hello</u><a>Hello back</a>\n"
+    assert lib.content_spans(text, messages) == ([(text.index("Hello back"), text.index("</a>"))], 0)
+    spans, missing = lib.content_spans(text, messages, ["</a>"])
+    assert (spans, missing) == ([(text.index("Hello back"), text.index("\n"))], 0)
+    offsets = [(0, 3), (3, 8), (8, 12), (12, 15), (15, 20), (20, 25), (25, 29), (29, 30), (30, 30)]
+    assert lib.mask_from_offsets(offsets, spans) == [False, False, False, False, True, True, True, False, False]
+
+
+def test_end_of_turn_after_whitespace_and_messages_not_found() -> None:
+    text = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nYes.  \n<|im_end|>\n"
+    messages = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": " Yes. "},
+                {"role": "assistant", "content": "rewritten by the template"}]
+    spans, missing = lib.content_spans(text, messages, ["<|im_end|>"])
+    assert [text[start:end] for start, end in spans] == ["Yes.  \n<|im_end|>"] and missing == 1
+
+
+def test_end_markers_are_the_eos_token_and_the_known_end_of_turn_tokens() -> None:
+    class Tokenizer:
+        eos_token = "<|endoftext|>"
+
+        def get_vocab(self) -> dict[str, int]:
+            return {"<|im_end|>": 2, "<|endoftext|>": 0, "a": 5}
+
+    assert lib.end_markers(Tokenizer()) == ["<|endoftext|>", "<|im_end|>"]
 
 
 def test_the_number_of_layers_to_remove() -> None:
@@ -98,7 +121,10 @@ def test_the_number_of_layers_to_remove() -> None:
         lib.remove_count(4, remove=4)
 
 
-def test_the_block_with_the_smallest_allowed_distance_is_chosen() -> None:
+def test_the_block_with_the_smallest_allowed_score_is_chosen() -> None:
+    losses = {start: 5.0 for start in range(1, 22)} | {12: 2.9, 2: 7.6}
+    assert lib.choose_block(losses, 30, 8, 1, 1) == 12  # 0-7 and 22-29 are protected and not scored
+    assert lib.choose_block({0: 0.1, **losses}, 30, 8, 1, 1) == 12
     assert lib.candidate_starts(30, 8, 4, 1) == list(range(4, 22))
     distances = {start: 0.5 - start * 0.01 for start in range(23)}
     distances[2] = 0.01  # smaller, but in the protected first layers
@@ -111,8 +137,11 @@ def test_the_block_with_the_smallest_allowed_distance_is_chosen() -> None:
 
 def test_the_config_loses_the_removed_layers_entries() -> None:
     values = {"num_hidden_layers": 6, "hidden_size": 6, "layer_types": ["m", "a", "m", "m", "a", "m"],
-              "pair": (1, 2), "name": "llama"}
-    assert lib.shorten_config(values, 6, [0, 1, 5]) == {"layer_types": ["m", "a", "m"], "num_hidden_layers": 3}
+              "pair": (1, 2), "name": "llama", "Layers_Block_Type": ("m",) * 6, "eos_token_id": [1, 2, 3, 4, 5, 6]}
+    assert lib.shorten_config(values, 6, [0, 1, 5]) == {"layer_types": ["m", "a", "m"],
+                                                        "Layers_Block_Type": ("m",) * 3, "num_hidden_layers": 3}
+    two = {"num_hidden_layers": 2, "eos_token_id": [7, 8], "layer_types": ["a", "b"], "layer_note": "ab"}
+    assert lib.shorten_config(two, 2, [1]) == {"layer_types": ["b"], "num_hidden_layers": 1}
 
 
 def test_parameter_report() -> None:
@@ -154,6 +183,13 @@ def fake_vm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(jobs, "start", start)
     monkeypatch.setattr(jobs, "follow", follow)
     monkeypatch.setattr(jobs, "wait", lambda session, job_id: JobStatus(job_id, "done", 3, seconds=9.0))
+    real_check = distill.check_args
+
+    def check_args(name: str, script: str, args: list[str]) -> Any:
+        calls["parses"] = calls.get("parses", 0) + 1
+        return real_check(name, script, args)
+
+    monkeypatch.setattr(distill, "check_args", check_args)
     return calls
 
 
@@ -162,6 +198,7 @@ def test_distill_syncs_the_scripts_and_starts_a_job(fake_vm: dict[str, Any],
     assert cli.main(["distill", "vm1", "prune", "--json", "--", *PRUNE_ARGS]) == 0
     document = json.loads(capsys.readouterr().out)
     assert document["ok"] and document["state"] == "running" and document["out"] == "/content/students/S"
+    assert fake_vm["parses"] == 1
     assert document["id"].startswith("prune-")
     local, remote, options = fake_vm["sync"]
     assert (local, remote) == (str(FOLDER), distill.REMOTE_DIR)
@@ -176,14 +213,23 @@ def test_distill_wait_prints_the_log_and_exits_with_the_job_code(fake_vm: dict[s
     code = cli.main(["distill", "vm1", "evaluate", "--id", "ev1", "--wait", "--", "--model", "a", "--data", "d",
                      "--out", "/content/r.json"])
     out = capsys.readouterr().out
-    assert code == 3 and fake_vm["start"][2] == "ev1" and fake_vm["follow"] == "ev1"
+    assert code == 3 and fake_vm["start"][2] == "ev1" and fake_vm["follow"] == "ev1" and fake_vm["parses"] == 1
     assert out.startswith("log text\nev1 done exit 3") and "output: vm1:/content/r.json" in out
+
+
+def test_distill_wait_json_waits_without_reading_the_log(fake_vm: dict[str, Any],
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    code = cli.main(["distill", "vm1", "prune", "--wait", "--json", "--", *PRUNE_ARGS])
+    document = json.loads(capsys.readouterr().out)
+    assert code == 3 and "follow" not in fake_vm and fake_vm["parses"] == 1
+    assert (document["ok"], document["state"], document["exit"]) == (False, "done", 3)
 
 
 def test_script_help_is_printed_here_and_starts_nothing(fake_vm: dict[str, Any],
                                                         capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["distill", "vm1", "prune", "--", "--help"]) == 0
-    assert "usage: prune.py" in capsys.readouterr().out and not fake_vm
+    assert "usage: prune.py" in capsys.readouterr().out and "--choose {loss,distance}" in distill.script_help("prune")
+    assert not fake_vm
 
 
 def test_bad_script_arguments_fail_before_anything_runs(fake_vm: dict[str, Any],
@@ -191,8 +237,8 @@ def test_bad_script_arguments_fail_before_anything_runs(fake_vm: dict[str, Any],
     assert cli.main(["distill", "vm1", "prune", "--json", "--", "--model", "m"]) == 2
     document = json.loads(capsys.readouterr().out)
     assert "the following arguments are required: --out, --data" in document["error"]
-    assert document["next"] == "schu-colab distill vm1 prune -- --help" and not fake_vm
-    assert cli.main(["distill", "vm1", "train", "--", "--help"]) == 2 and not fake_vm
+    assert document["next"] == "schu-colab distill vm1 prune -- --help" and set(fake_vm) == {"parses"}
+    assert cli.main(["distill", "vm1", "train", "--", "--help"]) == 2 and set(fake_vm) == {"parses"}
 
 
 def test_the_session_api_starts_the_same_job(fake_vm: dict[str, Any]) -> None:

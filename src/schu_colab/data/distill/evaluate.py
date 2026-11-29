@@ -1,8 +1,9 @@
 """Score causal language models on the held-out tail of a chat dataset (run on the VM).
 
 Per model: the mean next-token cross-entropy and perplexity over every token of each rendered
-conversation (``all``) and over the tokens inside its assistant messages (``assistant``; a token is
-one when its first character lies in an assistant message's text), the token counts, the parameter
+conversation (``all``) and over the tokens of its assistant turns (``assistant``: a token whose first
+character lies in an assistant message's text or in the end-of-turn token right after it), the token
+counts, the assistant messages not found in the rendered text, the parameter
 count, the seconds, and the greedy answers to :data:`distill_lib.PROMPTS`. Writes --out (JSON) and
 prints a table. ``python3 evaluate.py --help`` lists the arguments.
 """
@@ -19,19 +20,24 @@ from typing import Any
 import distill_lib as lib
 
 
-def encode_rows(tokenizer: Any, rows: Any, indices: range, max_seq: int, kwargs: dict[str, Any]) -> list[dict[str, Any]]:
-    """Each row as ``{"ids", "assistant"}`` (token ids and the assistant-token mask); a row that is not ShareGPT
-    or that the template refuses is left out."""
-    encoded = []
+def encode_rows(tokenizer: Any, rows: Any, indices: range, max_seq: int,
+                kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """``(encoded, missing)``: each row as ``{"ids", "assistant"}`` (token ids and the assistant-token mask), and
+    the count of assistant messages not found in the rendered text. A row that is not ShareGPT or that the
+    template refuses is left out."""
+    encoded, missing = [], 0
+    ends = lib.end_markers(tokenizer)
     for index in indices:
         try:
             tokens, text, messages = lib.tokenize_row(tokenizer, rows[index], max_seq, kwargs, offsets=True)
         except Exception:  # a row that is not ShareGPT, or a template that refuses its role order
             continue
-        mask = lib.mask_from_offsets(tokens["offset_mapping"], lib.content_spans(text, messages))
+        spans, lost = lib.content_spans(text, messages, ends)
+        missing += lost
         if len(tokens["input_ids"]) >= 2:
-            encoded.append({"row": index, "ids": tokens["input_ids"], "assistant": mask})
-    return encoded
+            encoded.append({"row": index, "ids": tokens["input_ids"],
+                            "assistant": lib.mask_from_offsets(tokens["offset_mapping"], spans)})
+    return encoded, missing
 
 
 def score(model: Any, encoded: list[dict[str, Any]], where: str, precision: str) -> dict[str, Any]:
@@ -97,18 +103,25 @@ def main(argv: list[str] | None = None) -> int:
     rows = lib.open_dataset(args.data)
     _, held_out = lib.split_rows(len(rows))
     indices = held_out[:args.rows]
+    if not indices:
+        raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows to score "
+                         f"(the held-out tail is the last {lib.HELD_OUT_ROWS} rows, at most a tenth of the dataset)")
     lib.say(f"{len(rows)} rows; scoring held-out rows {indices.start}-{indices.stop - 1} on {where}")
     models = []
     for folder in args.model:
         start = time.monotonic()
         model, tokenizer = lib.load_model(folder, where)
         loaded = time.monotonic()
-        encoded = encode_rows(tokenizer, rows, indices, args.max_seq, kwargs)
+        encoded, missing = encode_rows(tokenizer, rows, indices, args.max_seq, kwargs)
+        if not encoded:
+            raise SystemExit(f"{args.data}: none of the held-out rows {indices.start}-{indices.stop - 1} is a ShareGPT "
+                             f"conversation that the chat template of {folder} renders")
         scores = score(model, encoded, where, args.precision)
         scored = time.monotonic()
         answers = answer(model, tokenizer, where, args.max_new_tokens, kwargs)
         found = {"model": str(folder), "layers": model.config.num_hidden_layers,
-                 "parameters": lib.count_parameters(model), "rows": len(encoded), "scores": scores,
+                 "parameters": lib.count_parameters(model), "rows": len(encoded), "assistant_messages_not_found": missing,
+                 "scores": scores,
                  "answers": answers,
                  "seconds": {"load": round(loaded - start, 1), "score": round(scored - loaded, 1),
                              "answers": round(time.monotonic() - scored, 1)}}

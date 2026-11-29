@@ -62,13 +62,15 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   listed by `schu-colab presets`.
 - [x] **Step 19 — distill: pruning and evaluation.** `schu-colab distill NAME prune|evaluate [--id ID] [--wait] --
   ARGS`: shipped VM scripts (`src/schu_colab/data/distill/`) synced to `/content/.schu-colab/distill/` and
-  started as jobs. `prune` removes one contiguous block of layers (25 % by default) chosen by the smallest
-  angular distance between the block's input and output hidden states (or `--layers A-B`) and saves a
+  started as jobs. `prune` removes one contiguous block of layers (25 % by default): the one whose removal gives
+  the lowest loss on training rows (`--choose loss`), the smallest angular distance between the block's
+  input and output hidden states (`--choose distance`) or `--layers A-B`, and saves a
   standard `save_pretrained` folder with `prune.json`; `evaluate` scores models on the held-out tail
-  (loss, perplexity, greedy answers). Recipe `recipes/distill-smollm2-135m.yaml`; tested on SmolLM2-135M.
+  (loss, perplexity, greedy answers). Recipe `recipes/distill-smollm2-135m.yaml` for SmolLM2-135M.
 - [ ] **Step 20 — distill: full-weight distillation training.** `distill NAME train`: the pruned student,
   every weight trainable (float32, 16-bit autocast), trained to reproduce the teacher on the rows before the
   held-out tail; checkpoints and resume; one hour on an L4 for SmolLM2-135M, then `evaluate`.
 - [ ] **Step 21 — distill on Qwen3-0.6B and Granite-4.0-350M.** The same prune, train and evaluate on
   `unsloth/Qwen3-0.6B` and `ibm-granite/granite-4.0-350m` (`granitemoehybrid`), with their recipes.
-- [ ] Step 22 — distill: accept datasets in "messages" (role/content) and plain "text" layouts besides ShareGPT, with detection, --format and --column
+- [ ] **Step 22 — distill: more dataset layouts.** Accept datasets in the `messages` (`{role, content}`) and
+  plain `text` layouts besides ShareGPT, detected per dataset, with `--format` and `--column` to override.

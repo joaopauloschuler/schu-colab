@@ -7,6 +7,9 @@ only, Python >= 3.10; PyYAML (for setup recipes) is the one runtime dependency.
 In this document, "the local computer" is the computer where schu-colab is installed and run; "the
 VM" is the Colab machine it controls.
 
+Every command accepts `--json` and prints one JSON document. Every error ends with the next
+command to run. `schu-colab --version` prints the version.
+
 **Agents: read [`AGENTS.md`](AGENTS.md) first** (also printed by `schu-colab guide`): the rules
 and short recipes for a CPU session, an L4 with ComfyUI, detached jobs, and stopping. This README is
 the full reference of every command.
@@ -543,23 +546,24 @@ checks ARGS with the script's own parser here, and starts the job (id `SCRIPT-HH
 (at most a tenth of it) are held out: `prune` never reads them, `evaluate` reads only them.
 
 - `prune` removes `--fraction` (default 0.25, rounded to the nearest count, a half up: 30 layers lose 8)
-  or `--remove N` layers as one contiguous block. For every block of that length it measures the mean
-  angular distance, `arccos(cos)/pi`, between the last token's hidden state entering the block and
-  leaving it, over `--samples` rows (default 256), and removes the block with the smallest one, never
-  touching the first `--keep-first` (default 4) or the last `--keep-last` (default 1) layers.
+  or `--remove N` layers as one contiguous block, never one of the first `--keep-first` (default 1) or
+  the last `--keep-last` (default 1) layers. With `--choose loss` (the default) it runs the model with
+  each allowed block skipped in turn and removes the one that gives the lowest mean token loss on
+  `--choose-rows` rows (default 64). With `--choose distance` it removes the block with the smallest
+  mean angular distance, `arccos(cos)/pi`, between the last token's hidden state entering the block and
+  leaving it, over `--samples` rows (default 256); the distances are measured in both cases.
   `--layers A-B` removes that block instead. It saves the model (float32) and tokenizer with
   `save_pretrained`, loadable with `AutoModelForCausalLM` and no custom code, after updating
-  `num_hidden_layers` and every per-layer config list (such as `layer_types`), and writes `prune.json`:
-  the distance of every block, the chosen one, the layer and parameter counts before and after, and a
-  check that the saved folder reloads with the same loss.
+  `num_hidden_layers` and the per-layer config lists (keys holding `layer`, such as `layer_types`), and
+  writes `prune.json`: the distance and loss of every block, the chosen one and the rule that chose it,
+  `keep` (the original indices of the kept layers, in order), the layer and parameter counts before and
+  after, and a check that the saved folder loads every weight and equals the pruned model.
 - `evaluate` scores each `--model` on the first `--rows` (default 200) held-out rows: mean next-token
-  cross-entropy and perplexity over all tokens and over the tokens of assistant messages, token counts,
-  parameter counts and seconds, plus greedy answers to five fixed chat prompts. It writes `--out` (JSON)
-  and prints a table.
+  cross-entropy and perplexity over all tokens and over the tokens of assistant turns (each assistant
+  message and the end-of-turn token after it), token counts, assistant messages not found in the
+  rendered text, parameter counts and seconds, plus greedy answers to five fixed chat prompts. It writes
+  `--out` (JSON) and prints a table; a dataset too small for held-out rows is an error.
 
 Both take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32; weights stay float32)
 and `--template-arg KEY=VALUE` for the chat template (such as `enable_thinking=false`). In Python:
 `Session(NAME).distill("prune", [...args], id=None)` returns the job's `JobStatus`.
-
-Every command accepts `--json` and prints one JSON document. Every error ends with the next
-command to run. `schu-colab --version` prints the version.
