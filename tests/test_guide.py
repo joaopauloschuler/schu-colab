@@ -35,7 +35,8 @@ def test_guide_prints_it(capsys: pytest.CaptureFixture[str]) -> None:
     assert json.loads(capsys.readouterr().out) == {"command": "guide", "ok": True, "text": guide_text()}
 
 
-WALKTHROUGH = "### Walkthrough: ComfyUI on a Colab VM, opened from another computer on the local network"
+LAN_DOC = ROOT / "docs" / "comfyui-from-another-computer.md"
+WALKTHROUGH = "## Walkthrough"
 
 
 def command_lines(text: str) -> list[str]:
@@ -65,12 +66,20 @@ def test_every_command_line_in_the_guide_parses() -> None:
     assert_parses(lines)
 
 
-def test_every_command_line_of_the_readme_lan_walkthrough_parses() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    section = readme.split(WALKTHROUGH, 1)[1].split("\n### ", 1)[0]
+def test_every_command_line_of_the_lan_walkthrough_parses() -> None:
+    text = LAN_DOC.read_text(encoding="utf-8")
+    assert f"\n{WALKTHROUGH}\n" in text
+    section = text.split(f"\n{WALKTHROUGH}\n", 1)[1].split("\n## ", 1)[0]
     lines = command_lines(section)
     assert [line.split()[1] for line in lines] == ["new", "setup", "setup", "serve", "forward", "forward", "stop", "cost"]
     assert_parses(lines)
+    assert command_lines(text.split(f"\n{WALKTHROUGH}\n", 1)[1].split("\n## ", 1)[1]) == []
+
+
+def test_the_readme_links_the_lan_walkthrough_and_the_recipe_reference() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for doc in (LAN_DOC, ROOT / "docs" / "recipes.md"):
+        assert doc.is_file() and f"]({doc.relative_to(ROOT)})" in readme, doc
 
 
 def test_every_command_line_of_the_readme_distill_section_parses() -> None:

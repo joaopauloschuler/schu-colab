@@ -12,7 +12,8 @@ command to run. `schu-colab --version` prints the version.
 
 **Agents: read [`AGENTS.md`](AGENTS.md) first** (also printed by `schu-colab guide`): the rules
 and short recipes for a CPU session, an L4 with ComfyUI, detached jobs, and stopping. This README is
-the full reference of every command.
+the reference of every command; [`docs/`](docs/) holds the full recipe reference and a walkthrough of
+ComfyUI opened from another computer.
 
 ## Install
 
@@ -49,36 +50,32 @@ come back as `SessionInfo`).
 ## Keepalive
 
 ```bash
-schu-colab keepalive NAME [--every 7m] [--hours 8]   # start a background process here
+schu-colab keepalive NAME [--every 7m] [--hours 8]   # start a background process on the local computer
 schu-colab keepalive NAME --status                   # running, pid, settings, end time, last log line
 schu-colab keepalive NAME --stop                     # end it; the session keeps running (and billing)
 schu-colab keepalive NAME --foreground [--every 7m] [--hours 8]   # the same loop in this terminal
 ```
 
-Colab keeps a session while its kernel is active. Work over SSH (everything schu-colab does)
-does not touch the kernel, and Colab has ended L4 sessions used only over SSH (seen in
-schu-video-generator). The keepalive is a local process that, every `--every` (at least 30 s;
-`--hours` must be a finite number above 0),
-runs `colab sessions` and then one `colab exec` that prints `A + 1` for a random `A` and checks the
-answer. It skips the exec when the colab CLI's history file for NAME
-(`~/.config/colab-cli/history/NAME.jsonl`) changed within `--every`, that is, when another
-`colab exec` or `colab repl` finished in that time (the CLI writes the line when an execution ends,
-so one still running does not count). A round that runs past its slot skips the slots it missed.
+Colab keeps a session while its kernel is active, and work over SSH (everything schu-colab does)
+does not touch the kernel, so Colab can end a session used only over SSH. The keepalive is a local
+process that, every `--every` (at least 30 s; `--hours` is a finite number above 0), runs `colab
+sessions` and then one `colab exec` that prints `A + 1` for a random `A` and checks the answer. It
+skips the exec when the colab CLI's history file for NAME (`~/.config/colab-cli/history/NAME.jsonl`)
+changed within `--every`, that is, when another `colab exec` or `colab repl` finished in that time
+(one still running does not count). A round that runs past its slot skips the slots it missed.
 
-**It keeps a billed session billing**: an L4 kept alive for the default 8 hours is about 15.5
-units. Start it only for a session you are going to use again soon, and stop it when you are done.
-`start` prints the session's rate and the most units the run can cost.
+**It keeps a billed session billing.** Start it only for a session you will use again soon, and stop
+it when you are done. `start` prints the session's rate and the most units the run can cost.
 
-The keepalive ends after `--hours`, when `colab sessions` no longer lists NAME (`gone`), on
-`--stop`, on `schu-colab stop NAME`, or on SIGTERM; it never creates or stops a session. One line per
-round goes to `~/.cache/schu-colab/keepalive/<hash>.log`: `ok rtt=Ns`, `skip-recent (Ns ago)`,
-`wrong-answer`, `no-answer: ...`, `sessions-failed: ...`, `gone`, then a `stop ...` line. Its pid and
-settings are in `<hash>.json` next to it. `list` shows `keepalive on` for a session with a running
-keepalive (`"keepalive": true` under `--json`). `--stop` sends SIGTERM only when the pid's command line
-is `... keepalive NAME --foreground ...`, and after 5 s SIGKILLs its process group (an in-flight
-`colab exec` included). A missing or malformed state file means no keepalive; `stop NAME` always
-goes on to `colab stop`. Starting a second keepalive for NAME returns the running one, or is an
-error when `--every`/`--hours` differ.
+The keepalive ends after `--hours`, when `colab sessions` no longer lists NAME (`gone`), on `--stop`,
+on `schu-colab stop NAME`, or on SIGTERM; it never creates or stops a session. Each round logs one
+line to `~/.cache/schu-colab/keepalive/<hash>.log` (`ok rtt=Ns`, `skip-recent (Ns ago)`,
+`wrong-answer`, `no-answer: ...`, `sessions-failed: ...`, `gone`, then a `stop ...` line); its pid and
+settings are in `<hash>.json` beside it. `list` shows `keepalive on` (`"keepalive": true` under
+`--json`). `--stop` sends SIGTERM only when the pid's command line is `... keepalive NAME
+--foreground ...`, and after 5 s SIGKILLs its process group (an in-flight `colab exec` included). A
+missing or malformed state file means no keepalive; `stop NAME` always goes on to `colab stop`. A
+second start for NAME returns the running keepalive, or is an error when `--every`/`--hours` differ.
 
 In Python: `schu_colab.start_keepalive(name, every=420, hours=8)`, `stop_keepalive(name) -> bool`,
 `keepalive_status(name) -> KeepaliveStatus` (`running`, `pid`, `every_seconds`, `hours`, `started`,
@@ -152,11 +149,11 @@ target folder; a file lands at the target path, or inside it when the target is 
 `--sha256` hashes every file of the copy on both sides afterwards; it is on by default for a file
 and off for a folder (`--no-sha256` / `--sha256` override). A mismatch exits 1.
 
-`sync` sends new and changed files and deletes nothing unless `--delete` (then what is gone here
-is deleted there). `--protect PATTERN` paths are never deleted or overwritten on the VM;
+`sync` sends new and changed files and deletes nothing unless `--delete` (then what is gone from
+LOCAL_DIR is deleted from REMOTE_DIR). `--protect PATTERN` paths are never deleted or overwritten on the VM;
 `--exclude PATTERN` paths are neither sent nor deleted. Patterns are rsync patterns (`keep/**`,
-`*.ckpt`, `/top-only`). `--back` copies REMOTE_DIR here instead, with `--update` (a newer file here
-is kept); it never deletes here and takes neither `--delete` nor `--protect`.
+`*.ckpt`, `/top-only`). `--back` copies REMOTE_DIR into LOCAL_DIR instead, with `--update` (a newer
+local file is kept); it never deletes a local file and takes neither `--delete` nor `--protect`.
 
 `--json` prints `{direction, source, target, kind, files, bytes, seconds, mb_per_s, moved,
 deleted, sha256: {ok, checked, mismatched, seconds} | null}`; `seconds` is the whole command.
@@ -198,7 +195,7 @@ In Python: `Session(NAME).job_start(command, cwd=None, id=None)`, `.job_status(i
 ```bash
 schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] [--forward] [--bind ADDRESS] -- COMMAND...
 schu-colab services NAME               # each service: port, job state, answers now, local forward
-schu-colab forward NAME PORT [--local L] [--bind ADDRESS]   # ADDRESS:L here (default 127.0.0.1) -> 127.0.0.1:PORT on the VM
+schu-colab forward NAME PORT [--local L] [--bind ADDRESS]   # local ADDRESS:L (default 127.0.0.1) -> 127.0.0.1:PORT on the VM
 schu-colab forward NAME PORT --cancel
 schu-colab forward NAME --list
 ```
@@ -208,19 +205,18 @@ polls (0.5 s growing to 2 s, one ssh call each) until `127.0.0.1:PORT` on the VM
 connection, and prints the time that took. A job that ends first fails with its last 20 log lines;
 a port still silent after `--wait` (default 300 s) fails and leaves the job running (`job logs`,
 `job kill` work on it). Serving the same command again while it runs only waits for the port.
-`--forward` then forwards the port as `forward NAME PORT` does, and `--bind ADDRESS` forwards it
-bound to ADDRESS (it implies `--forward`; see the next section).
+`--forward` then forwards the port as `forward NAME PORT` does; `--bind ADDRESS` (it implies
+`--forward`) binds the forward to ADDRESS (next section).
 
 `forward` adds `-L 127.0.0.1:L:127.0.0.1:PORT` to the session's held SSH master (`ssh -O forward`;
 `-L ADDRESS:L:127.0.0.1:PORT` with `--bind ADDRESS`). L defaults to PORT, or the next free port on
-that address here when PORT is taken (a closed connection still in TIME-WAIT does not count as
-taken: ssh can listen there). By default the local side binds only to 127.0.0.1. One forward per VM
-port: forwarding it again with the same address returns its local port, and with another address
-is an error that names `forward NAME PORT --cancel`; `--cancel` removes it with the `-L` spec it was
-made with. The forward lives as long as the master: `stop` ends it, and the master ends by itself
-after 20 minutes with no ssh call and no open forwarded connection (a listening forward alone does
-not keep it up). `--list` reads a small record next to the master's known_hosts file and shows each
-forward's address (`0.0.0.0:8188 -> VM 127.0.0.1:8188`). The JSON result of `forward` and of `serve
+that local address when PORT is taken (a closed connection still in TIME-WAIT does not count as
+taken: ssh can listen there). One forward per VM port: forwarding it again with the same address
+returns its local port, and with another address is an error that names `forward NAME PORT
+--cancel`; `--cancel` removes it with the `-L` spec it was made with. The forward lives as long as
+the master: `stop` ends it, and the master ends by itself after 20 minutes with no ssh call and no
+open forwarded connection. `--list` reads a small record next to the master's known_hosts file and
+shows each forward's address (`0.0.0.0:8188 -> VM 127.0.0.1:8188`). The JSON result of `forward` and of `serve
 --forward` has `bind`, `url` (to open on the local computer), `lan_urls` (`[{"url", "interface"}]`, for
 other computers) and `warning` (null for a 127.x address).
 
@@ -232,295 +228,82 @@ bind)`.
 
 ## Reaching a forwarded service from another computer on the local network
 
-By default a forward listens on 127.0.0.1, so only the local computer opens it. To let another computer
-on the same network open a service on the VM through the local computer, bind the forward to a network
-address of the local computer:
+By default a forward listens on 127.0.0.1, so only the local computer can open it. To let another
+computer on the same network open a service on the VM through the local computer, bind the forward
+to one of its network addresses:
 
 ```bash
 schu-colab forward NAME 8188 --bind 0.0.0.0        # every IPv4 address of the local computer
-schu-colab forward NAME 8188 --bind 192.168.1.20   # only this address (one of the local computer's, see `ip -4 addr`)
+schu-colab forward NAME 8188 --bind 192.168.1.20   # only this one (see `ip -4 addr`)
 ```
 
-`serve ... --bind ADDRESS` does the same once the service answers (the walkthrough below). `--bind`
-takes an IPv4 address of the local computer or `0.0.0.0`; a host name, an IPv6 address, a multicast,
-broadcast or reserved address, or an address the local computer does not have is an error (with `serve
---bind`, before the job starts). A port below 1024 needs root here; give `--local` 1024 or more. No
+`serve ... --bind ADDRESS` does the same once the service answers. `--bind` takes an IPv4 address
+of the local computer or `0.0.0.0`; a host name, an IPv6 address, a multicast, broadcast or reserved
+address, or an address the local computer does not have is an error (with `serve --bind`, before
+the job starts). A port below 1024 needs root on the local computer; give `--local` 1024 or more. No
 `GatewayPorts` setting is needed (ssh honours an explicit bind address), and schu-colab changes no
 ssh configuration, firewall rule or system setting.
 
-**Warning.** The port is then open to every computer that can reach that address, not only yours.
-schu-colab does not protect the forwarded service: ComfyUI has no login, so anyone who reaches it
-can run workflows and code on the VM and spend your compute units. Use it only on a network you
-trust, and only while you need it. A local firewall may still block the port; schu-colab does not
-check or change that. The command prints this warning (and `--json` carries it in `warning`).
-`schu-colab forward NAME PORT --cancel` closes the port again (step 8 below).
+**Warning.** The port is then open to every computer that can reach that address. schu-colab does
+not protect the forwarded service: ComfyUI has no login, so anyone who reaches it can run workflows
+and code on the VM and spend your compute units. Use it only on a network you trust, and only while
+you need it. A local firewall may still block the port. The command prints this warning (`--json` carries it in `warning`).
+`schu-colab forward NAME PORT --cancel` closes the port again.
 
-### Walkthrough: ComfyUI on a Colab VM, opened from another computer on the local network
-
-"The other computer" has the browser. The session is `comfy1`.
-
-1. Create the session, with the GPU of your choice:
-
-   ```bash
-   schu-colab new comfy1 --gpu L4               # or T4, G4, A100, H100; --high-mem for a High-RAM shape (not L4)
-   ```
-
-   It bills from now until step 9 (`schu-colab list` shows the rate).
-
-2. Install ComfyUI and the models. `--preset comfyui` clones ComfyUI into `/content/ComfyUI` with its
-   requirements (without the torch lines) and the custom nodes of `--nodes`, each with its
-   requirements. It downloads no model and does not start ComfyUI. Models come from a recipe of
-   your own: an `hf` item per ungated file, with `dest` the ComfyUI model folder of its kind.
-
-   ```bash
-   printf 'hf:\n  - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}\n' > models.yaml
-   schu-colab setup comfy1 --preset comfyui models.yaml
-   schu-colab setup comfy1 --preset comfyui --nodes city96/ComfyUI-GGUF models.yaml   # the same, with a custom node
-   ```
-
-3. Start ComfyUI and forward its port on every address of the local computer. ComfyUI itself listens
-   only on the VM's 127.0.0.1; the forward is what other computers reach. On a CPU session add
-   `--cpu` to ComfyUI's command.
-
-   ```bash
-   schu-colab serve comfy1 --port 8188 --cwd /content/ComfyUI --bind 0.0.0.0 -- python main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch
-   ```
-
-   `serve` waits (up to 300 s) until port 8188 answers on the VM, then
-   forwards it and prints `forwarded 0.0.0.0:L -> VM 127.0.0.1:8188`, one `http://ADDRESS:L/
-   (INTERFACE)` line per address of the local computer it reads from the kernel (one per interface),
-   `this computer: http://127.0.0.1:L/`, and the warning. L, the port here, is 8188 when that port is
-   free here, otherwise the next free one; the steps below assume 8188. To bind one address only,
-   give it instead of `0.0.0.0` (`--bind 192.168.1.20`).
-
-4. Find the address of the local computer on the network the other computer is on. It is one of the
-   addresses step 3 printed; `ip -4 addr` lists all of them (several per interface too):
-
-   ```bash
-   ip -4 -br addr        # one line per interface: name, state, address/prefix, e.g. enp0s3 UP 192.168.1.20/24
-   ```
-
-   Pick the one on the other computer's network (same prefix as the other computer's address,
-   192.168.1.x in this example). These are the local computer's addresses; whether the other computer
-   reaches them depends on the network (see the next section).
-
-5. Check from the local computer first, on the loopback address and on the network address:
-
-   ```bash
-   curl -sS --max-time 10 http://127.0.0.1:8188/system_stats
-   curl -sS --max-time 10 http://192.168.1.20:8188/system_stats
-   ```
-
-   Each prints ComfyUI's JSON (`"system"`, `"devices"`); a failure prints curl's reason.
-   `schu-colab forward comfy1 --list` shows `0.0.0.0:8188 -> VM 127.0.0.1:8188`.
-
-6. On the other computer, open `http://192.168.1.20:8188/` in a browser (the local computer's address
-   from step 4). When it does not load while step 5 worked, the network or a firewall stops it; when
-   the local computer is a virtual machine, see the next section.
-
-7. Between uses, `schu-colab keepalive comfy1` keeps the kernel active (browser traffic goes over
-   SSH, which Colab does not count as activity); it also keeps the session billing. It does not keep
-   the forward: the keepalive uses `colab exec`, not SSH, and the SSH master, with its forwards,
-   ends 20 minutes after the last ssh call and the last connection through the forward close. Then
-   step 6 no longer loads, `schu-colab forward comfy1 --list` shows `no forwards` and step 8 says
-   the port is not forwarded. This makes the forward again, on a new master:
-
-   ```bash
-   schu-colab forward comfy1 8188 --bind 0.0.0.0
-   ```
-
-8. Undo the exposure when you are done with it:
-
-   ```bash
-   schu-colab forward comfy1 8188 --cancel
-   ```
-
-   A forward outlives the job it points to: `job kill` does not cancel it, `forward NAME PORT
-   --cancel` does. ComfyUI goes on running on the VM; `schu-colab forward comfy1 8188` reaches it
-   from the local computer only.
-
-9. Stop the session. It bills until this command; `stop` also ends the keepalive, the SSH master and
-   every forward of the session.
-
-   ```bash
-   schu-colab stop comfy1
-   schu-colab cost comfy1
-   ```
-
-### When the local computer is itself a virtual machine
-
-The other computer reaches the forward only when the local computer is reachable at ADDRESS. A VM guest
-behind NAT or a container is not, without a port-forward rule or bridged networking.
-
-**Recognising NAT.** In a VirtualBox guest with a NAT adapter, `ip -4 -br addr` shows `10.0.2.15/24`
-(the default address of VirtualBox NAT) and `ip route` shows `default via 10.0.2.2`. That network
-exists only between the guest and VirtualBox: the other computer cannot ping or open 10.0.2.15,
-though step 5 works inside the guest.
-
-**VirtualBox, option A: a NAT port-forward rule.** Run `VBoxManage` on the VirtualBox host, not in
-the guest. The rule is `NAME,PROTOCOL,HOST-IP,HOST-PORT,GUEST-IP,GUEST-PORT`. Put the host's LAN
-address in HOST-IP (192.168.1.10 here), so the host listens only there; an empty HOST-IP
-(`comfyui,tcp,,8188,,8188`) makes it listen on every address of the host. An empty GUEST-IP means
-the address VirtualBox's DHCP gave the guest (10.0.2.15 by default).
-
-```bash
-VBoxManage controlvm "VM NAME" natpf1 "comfyui,tcp,192.168.1.10,8188,,8188"    # the VM is running
-VBoxManage modifyvm "VM NAME" --natpf1 "comfyui,tcp,192.168.1.10,8188,,8188"   # the VM is powered off
-VBoxManage showvminfo "VM NAME" --machinereadable | grep '^Forwarding'         # the rules (Windows host: | findstr Forwarding)
-VBoxManage controlvm "VM NAME" natpf1 delete comfyui                           # remove it (running VM)
-VBoxManage modifyvm "VM NAME" --natpf1 delete comfyui                          # remove it (powered off)
-```
-
-In the VirtualBox window the same rule is under Settings → Network → Adapter 1 (Attached to: NAT)
-→ Advanced → Port Forwarding. VirtualBox delivers the connections to the guest's NAT address,
-10.0.2.15, not to its 127.0.0.1, so the guest's forward must listen there: `--bind 0.0.0.0` or
-`--bind 10.0.2.15`; the default 127.0.0.1 is not reached by the rule. The other computer then opens
-`http://192.168.1.10:8188/`, the VirtualBox host's address on the network, not the guest's.
-
-**VirtualBox, option B: a bridged adapter.** Settings → Network → Adapter 1 → Attached to: Bridged
-Adapter, Name: the host's network interface (or, powered off, `VBoxManage modifyvm "VM NAME" --nic1
-bridged --bridgeadapter1 HOST-INTERFACE`). The guest then gets its own address on the network
-(`ip -4 -br addr` shows it), and the walkthrough applies as written, with that address.
-
-### Without `--bind`: an ssh forward from the other computer
-
-A safer way needs no `--bind`: when the local computer runs an SSH server, the other computer makes its
-own forward to the local computer's 127.0.0.1 forward and opens it locally:
-
-```bash
-ssh -L 8188:127.0.0.1:8188 USER@THIS-COMPUTER    # run on the other computer
-# then open http://127.0.0.1:8188 there
-```
-
-Only someone who can log in to the local computer reaches the service that way.
+[docs/comfyui-from-another-computer.md](docs/comfyui-from-another-computer.md) walks through
+ComfyUI opened from another computer, a local computer that is itself a VirtualBox guest, and an
+ssh forward from the other computer that needs no `--bind`.
 
 ## Setting up a machine from a recipe
 
 ```bash
 schu-colab setup NAME RECIPE.yaml [RECIPE.yaml ...] [--only SECTION]... [--force]
 schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...] --preset gpu-webgl models.yaml
-schu-colab setup NAME --preset lazarus   # Free Pascal, Lazarus, git-lfs, subversion, zip, unzip
-schu-colab setup NAME --preset unsloth   # Unsloth for LLM fine-tuning (a GPU session)
-schu-colab presets [PRESET]   # the presets: what each is for, its setup options, what it installs
+schu-colab presets [PRESET]   # each preset: what it is for, its options, what it installs
 ```
 
-A recipe is a short YAML file (every key optional, any other key an error; see `recipes/example.yaml`):
+A recipe is a short YAML file; every key is optional, any other key is an error:
 
 ```yaml
-description: Tools and one VAE.   # optional, one line on what the recipe is for
+description: Tools and one VAE.
 apt: [ffmpeg]
-apt_recommends: false   # optional; true installs this recipe's apt packages with their recommended ones
 pip: ["huggingface_hub[hf_xet]"]
 git:
   - {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
-hf:   # ungated Hugging Face files or whole repos (no file), models or datasets, no token
+hf:
   - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
-  - {repo: OWNER/NAME, type: dataset, dest: /content/data/}
-url:  # https archives, sha256 required; extract: tar|zip|gz|none (default from the file name)
+url:
   - {url: https://example.org/data.tar.gz, dest: /content/data, sha256: <64 hex>}
 run:
   - ls -laL /content/ComfyUI/models/vae
 ```
 
-`setup` sends one bash script and runs it as the detached job `setup-<recipe names>` (presets
-first, then the files; an identical item appears once). The `hf` and `url` downloads run in the background
-while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). `apt`
-runs one `apt-get update` and one `apt-get install -y -qq --no-install-recommends` of every package
-not done before (`DEBIAN_FRONTEND=noninteractive`); the packages of a recipe with `apt_recommends:
-true` go to a second `apt-get install -y -qq --install-recommends`. A package that one recipe asks
-for with recommends and another without is installed once, with them; installed with recommends it
-also counts as done for a later setup that asks for it without them, but a package installed
-without them is installed again when a recipe asks for it with them (the log and `schu-colab
-presets` label it `apt NAME (with recommends)`). apt adds no recommended packages to a package that
-is already installed, so a package installed earlier without them (by the image or by a recipe
-without the flag) does not get them. A
-`git` item with `requirements: true` installs `DEST/requirements.txt` without its torch,
-torchvision and torchaudio lines, so pip does not reinstall them (pip can still change torch if
-another requirement demands it); a folder that already holds files gets the clone around them. An `hf` item
-has `type: model` (the default) or `type: dataset`, and downloads one `file` or, without `file`, the
-whole repo. A model goes to `/content/hf/<repo>/`, a dataset to `/content/hf/datasets/<repo>/` (so a
-model and a dataset of the same name never meet; `datasets` is refused as a model owner). `dest` is
-always a folder that gets one symlink: named like the file and pointing at it, or for a whole repo
-named like the repo (the part after `/`) and pointing at its folder (`{repo: o/d, type: dataset,
-dest: /content/data/}` gives `/content/data/d`). An old link there is replaced; a real file or
-folder of that name (a model copied there by hand, or ComfyUI's own `models/vae/` for a repo `o/vae`
-with `dest: /content/ComfyUI/models`) is kept and fails the item. Two `hf` items whose links would have the same path but point at different downloads (a
-model and a dataset `o/d`, the repos `a/x` and `b/x`, or two files of one name, in one `dest`) are an
-error before anything runs; `/content/m`, `/content//m`, `/content/./m` and the relative `m` (jobs run
-in `/content`) count as one `dest`. The item fails unless
-`https://huggingface.co/api/models/<repo>` (`/api/datasets/<repo>`) says `"gated": false`, and
-downloads run with every token variable removed (`hf download`, `--repo-type dataset` for a
-dataset, xet transfer); whole repos download before single files. A `url` item is downloaded with `curl`
-(fails on an HTTP error, follows redirects, retries, gives up after 120 s under 1 KiB/s) to a hidden
-file in `dest`; a partial file from an earlier run is resumed, and downloaded again from the start
-when the server cannot resume (curl exit 33 or 36) or the resumed file has the wrong hash; any other
-curl failure (a network outage, say) fails the item and keeps the partial file for the next run;
-the message names that file (delete it, or `--force`, to start from the start). It is checked with
-`sha256sum` (a mismatch prints both hashes, deletes the file and fails the item), then unpacked into
-`dest` (`tar -xf`; `unzip -q -o`, or `python3 -m zipfile -e` without `unzip`, which keeps no file
-modes; `gunzip` to `dest/<name without .gz>`) and deleted, or with `extract: none` moved to
-`dest/<name>`. `unzip` exits non-zero on warnings too (for example an absolute member path it
-strips), and the item then fails. `extract` defaults to `tar` for `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`,
-`.tar.zst`, `zip` for `.zip`, `gz` for another `.gz`, else `none`. A zstd tar needs `zstd`, which Colab
-does not have: without it the item fails, and since `apt` runs beside the downloads, `apt: [zstd]` in
-the same setup may come too late, so run the setup again (the checked download is kept). `url` must
-start with `https://`, `dest` must be an absolute folder. A `tar` or `zip` item counts as done while
-its marker exists and `dest` is not empty.
+- `apt`: Debian packages, `--no-install-recommends` unless the recipe sets `apt_recommends: true`.
+- `pip`: one pip argument per entry.
+- `git`: a clone into `dest`, `ref` checked out; `requirements: true` installs its
+  `requirements.txt` without the torch, torchvision and torchaudio lines.
+- `hf`: an ungated Hugging Face file, or without `file` the whole repo (`type: dataset` for a
+  dataset), downloaded without a token under `/content/hf/` and linked into the folder `dest`.
+- `url`: an https archive, checked against `sha256` and unpacked into `dest` (`extract: tar|zip|gz|none`,
+  default from the file name).
+- `run`: shell lines, run in order after everything else, none after a failure.
 
-Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT`; `setup` prints those lines
-as they come (`job logs --from`) and ends with a table of each item's start offset and seconds. A
-finished item leaves a marker in `/content/.schu-colab/setup/` (a hash of the item), so the same
-command again skips what is done (a `git`, `hf` or `url` item also needs its clone, file or unpacked
-`dest` still there; a whole `hf` repo needs its folder not empty, and `hf download` keeps a `.cache`
-folder in it, so delete that too to fetch the repo again);
-`--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
-the last log lines. A recipe's `description` is not part of any item, so adding or changing it
-redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the
-`--nodes` in its `custom_nodes/`, each with its requirements), `gpu-webgl` (the NVIDIA Vulkan and
-EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL on the GPU; nothing
-to do without `nvidia-smi`), `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
-`git-lfs`, `subversion`, `zip` and `unzip` with their recommended packages, as `apt-get -y install`
-does on Ubuntu; the preset runs `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq` and then
-one `apt-get install -y -qq --install-recommends` of the packages whose marker is not yet written (on a
-new VM all seven: `fpc fpc-source lazarus git-lfs subversion zip unzip`; no apt call when every one is
-done), so on a VM where they are not yet installed `gdb`, the Lazarus documentation and the `-dev` libraries
-Lazarus recommends come too) and `unsloth` (Unsloth, below).
-On the headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
-options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use).
-The `unsloth` preset installs Unsloth (https://github.com/unslothai/unsloth, LLM fine-tuning) into
-Colab's Python with the commands of the install cell of Unsloth's official Colab notebooks
-(github.com/unslothai/notebooks), one `run` item each. Its first item checks that `nvidia-smi -L` lists
-a GPU; when it lists none, the preset fails there, before installing any of its packages. The other six
-items run these commands, in this order:
-
-```bash
-pip install -q sentencepiece protobuf 'datasets==4.3.0' 'huggingface_hub>=0.34.0' hf_transfer
-pip install -q --no-deps unsloth_zoo bitsandbytes accelerate peft trl triton unsloth
-unsloth install-kernels
-pip install -q --no-deps --upgrade 'torchao>=0.16.0'
-pip install -q transformers==4.57.6
-pip install -q --no-deps trl==0.22.2
-```
-
-`--no-deps` keeps pip from replacing the torch and CUDA build of the Colab image or pulling other
-xformers, bitsandbytes or transformers versions; `unsloth install-kernels` installs prebuilt kernel wheels
-(xformers among them) that match the installed torch and skips a kernel that has no matching wheel. The
-image's torch, torchvision and torchaudio stay as they are. It needs a GPU session
-and downloads no model; `FastLanguageModel.from_pretrained` fetches one when your code asks for it. For
-example:
-
-```bash
-schu-colab new tune1 --gpu T4
-schu-colab setup tune1 --preset unsloth
-schu-colab run tune1 -- python3 -c "import unsloth, torch; print(unsloth.__version__, torch.__version__, torch.cuda.is_available())"
-```
-
-Presets combine with each other and with recipe files in one `setup` command.
-`schu-colab presets` lists each preset's name, description, the `setup` options it takes (`--nodes`
-for `comfyui` only), the items it installs and the `setup` line that uses it; `schu-colab presets
-PRESET` shows one, `--json` gives `{"command": "presets", "ok": true, "presets": [{"name", "description",
-"options", "items"}]}`. It needs no session and runs nothing. In Python:
+`setup` runs presets first, then the files, as one detached job `setup-<recipe names>`; the `hf` and
+`url` downloads run while `apt`, `pip` and `git` do. It prints each item's `###` log line as it comes
+and ends with a timing table; a failed setup exits 1 and shows the last log lines. A finished item
+leaves a marker on the VM, so the same command again skips what is done; `--force` runs everything
+again, and `--only hf` applies one section. In Python:
 `Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")])` returns a `SetupReport`.
+
+Presets (they combine with each other and with recipe files; `schu-colab presets NAME` describes one):
+
+- `comfyui`: ComfyUI in `/content/ComfyUI`, plus the custom nodes of `--nodes`, each with its requirements.
+- `gpu-webgl`: the NVIDIA Vulkan and EGL vendor files, so Chromium can render WebGL on the GPU.
+- `lazarus`: Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages.
+- `unsloth`: Unsloth for LLM fine-tuning, as its official Colab notebooks install it (a GPU session).
+
+[docs/recipes.md](docs/recipes.md) is the full reference: every key's fields and rules, download,
+checksum and unpack behaviour, the `hf` layout and links, markers and reruns, and each preset's items.
 
 ## Distilling small language models
 
@@ -531,7 +314,7 @@ the Colab image's PyTorch, transformers and datasets, read models and data from 
 
 ```bash
 schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml   # /content/models/SmolLM2-135M-Instruct, /content/data/FineTome-100k
-schu-colab distill gpu1 prune -- --help                    # the script's arguments, printed here
+schu-colab distill gpu1 prune -- --help                    # the script's arguments
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-pruned
 schu-colab distill gpu1 evaluate --id eval1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/eval.json
 schu-colab job wait gpu1 eval1
@@ -539,7 +322,7 @@ schu-colab pull gpu1 /content/students/eval.json
 ```
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
-checks ARGS with the script's own parser here, and starts the job (id `SCRIPT-HHMMSS-xxxx` by default;
+checks ARGS with the script's own parser on the local computer, and starts the job (id `SCRIPT-HHMMSS-xxxx` by default;
 `job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
 `-- --help` prints the script's arguments and starts nothing. The dataset holds ShareGPT rows (a
 `conversations` list of `{from, value}`), rendered with each model's chat template; its last 1000 rows
