@@ -5,15 +5,18 @@ of the forward passes (bf16 by default; fp16 adds a GradScaler). Per real (non-p
 ``kl_weight * T^2 * KL(teacher_T || student_T)`` of the next-token distributions, plus ``hidden_weight``
 times the mean cosine distance ``1 - cos`` between the student and teacher hidden states that
 :func:`distill_lib.hidden_pairs` maps through prune.json's ``keep``, plus ``ce_weight`` times the
-cross-entropy on the data. The logit terms run in chunks of token positions with a backward pass
-that recomputes the softmaxes, so their float32 temporaries never span the whole batch.
+cross-entropy on the data. The logit terms run in chunks of token positions and compute their
+gradient in the forward pass, written over the teacher's logits, so one ``[tokens, vocabulary]`` tensor
+of each model exists at a time and the float32 temporaries never span the whole batch. When
+``--precision`` is 16-bit the frozen teacher's weights are held in that type.
 
 Rows come only from the part of the dataset before the held-out tail, in seeded epochs of
 length-packed batches (:func:`distill_lib.epoch_batches`). The budget is ``--minutes`` of the training
-loop and/or ``--steps``; the learning rate follows :func:`distill_lib.lr_factor` of the budget share
-used. Checkpoints (``OUT/checkpoints/step-N.pt``, written to ``.tmp`` and renamed) hold the weights, the
-optimizer, the scaler, the step, the seconds trained, the data position, the RNG states and the
-histories; ``--resume`` continues the newest. At the end the student goes to OUT (``save_pretrained``,
+loop and/or ``--steps``; the learning rate follows :func:`distill_lib.lr_factor` (a warmup, then a
+cosine over the rest of the budget share). Checkpoints (``OUT/checkpoints/step-N.pt``, written to ``.tmp``
+and renamed) hold the weights, the optimizer, the scaler, the step, the end of the warmup, the seconds
+trained, the data position, the RNG states and the histories; ``--resume`` continues the newest one that
+loads. At the end the student goes to OUT (``save_pretrained``,
 float32, with the tokenizer and a copy of prune.json), is reloaded and compared, and OUT/train.json is
 written. ``python3 train.py --help`` lists the arguments.
 """
@@ -78,57 +81,69 @@ def _logit_function() -> Any:
             return functional.log_softmax(logits, dim=-1, dtype=torch.float32)
         return functional.log_softmax(logits.float() / temperature, dim=-1)
 
-    def probs(logits: Any, temperature: float) -> Any:
-        if temperature == 1.0:
-            return functional.softmax(logits, dim=-1, dtype=torch.float32)
-        return functional.softmax(logits.float() / temperature, dim=-1)
-
     def label_loss(found: Any, labels: Any) -> Any:
         picked = found.gather(1, labels.clamp(min=0).unsqueeze(1)).squeeze(1)
-        return -(picked * (labels != -100)).sum()
+        return -torch.where(labels != -100, picked, 0.0).sum()
 
     class LogitLosses(torch.autograd.Function):
-        """The losses of :func:`logit_losses`; the backward pass recomputes the softmaxes from the 16-bit logits
-        instead of keeping float32 intermediates."""
+        """See :func:`logit_losses`."""
 
         @staticmethod
         def forward(ctx: Any, student: Any, teacher: Any, labels: Any, weights: Any, temperature: float,
-                    ce_gradient: bool) -> tuple[Any, Any, Any]:
-            log_student, log_teacher = log_probs(student, temperature), log_probs(teacher, temperature)
-            kl = ((log_teacher.exp() * (log_teacher - log_student)).sum(-1) * weights).sum() * temperature ** 2
-            if temperature != 1.0:
-                log_student, log_teacher = log_probs(student, 1.0), log_probs(teacher, 1.0)
-            ce, teacher_ce = label_loss(log_student, labels), label_loss(log_teacher, labels)
-            ctx.save_for_backward(student, teacher, labels, weights)
-            ctx.temperature, ctx.ce_gradient = temperature, ce_gradient
-            ctx.mark_non_differentiable(teacher_ce)
-            return kl, ce, teacher_ce
+                    kl_scale: float, ce_scale: float, chunk: int) -> tuple[Any, Any, Any, Any]:
+            gradient = ctx.needs_input_grad[0]
+            base = kl_scale or ce_scale or 1.0
+            sums = torch.zeros(3, device=student.device)
+            for begin in range(0, student.shape[0], chunk):
+                rows = slice(begin, begin + chunk)
+                log_student, log_teacher = log_probs(student[rows], temperature), log_probs(teacher[rows], temperature)
+                teacher_probs = log_teacher.exp()
+                terms = torch.where(teacher_probs > 0, teacher_probs * (log_teacher - log_student), 0.0)
+                sums[0] += (terms.sum(-1) * weights[rows]).sum() * temperature ** 2
+                del terms
+                if temperature != 1.0:
+                    log_student_1, log_teacher_1 = log_probs(student[rows], 1.0), log_probs(teacher[rows], 1.0)
+                else:
+                    log_student_1, log_teacher_1 = log_student, log_teacher
+                sums[1] += label_loss(log_student_1, labels[rows])
+                sums[2] += label_loss(log_teacher_1, labels[rows])
+                if not gradient:
+                    continue
+                part = log_student.exp_() if temperature != 1.0 or not ce_scale else log_student.exp()
+                part.sub_(teacher_probs).mul_((weights[rows] * (kl_scale * temperature / base)).unsqueeze(1))
+                if ce_scale:
+                    found = log_student_1.exp_()
+                    valid = labels[rows] != -100
+                    found.mul_(valid.unsqueeze(1))
+                    hit = valid.nonzero().squeeze(1)
+                    found[hit, labels[rows][hit]] -= 1.0
+                    part.add_(found.mul_(ce_scale / base))
+                teacher[rows].copy_(part)
+            if gradient:
+                ctx.save_for_backward(teacher)
+                ctx.base = base
+            kl, ce, teacher_ce = (value.clone() for value in sums)
+            ctx.mark_non_differentiable(kl, ce, teacher_ce)
+            return kl_scale * kl + ce_scale * ce, kl, ce, teacher_ce
 
         @staticmethod
-        def backward(ctx: Any, kl_grad: Any, ce_grad: Any, _: Any) -> tuple[Any, None, None, None, None, None]:
-            student, teacher, labels, weights = ctx.saved_tensors
-            temperature = ctx.temperature
-            grad = probs(student, temperature)
-            grad.sub_(probs(teacher, temperature)).mul_((weights * (kl_grad * temperature)).unsqueeze(1))
-            if ctx.ce_gradient:
-                ce_part = probs(student, 1.0)
-                valid = labels != -100
-                ce_part.mul_(valid.unsqueeze(1))
-                rows = valid.nonzero().squeeze(1)
-                ce_part[rows, labels[rows]] -= 1.0
-                grad.add_(ce_part.mul_(ce_grad))
-            return grad.to(student.dtype), None, None, None, None, None
+        def backward(ctx: Any, grad: Any, *_: Any) -> tuple[Any, ...]:
+            (found,) = ctx.saved_tensors
+            return (found.mul_((grad * ctx.base).to(found.dtype)),) + (None,) * 7
 
     return LogitLosses
 
 
-def logit_losses(student: Any, teacher: Any, labels: Any, weights: Any, temperature: float,
-                 ce_gradient: bool) -> tuple[Any, Any, Any]:
-    """Sums over the token positions of one chunk (``[positions, vocabulary]`` logits), in float32: ``T^2 *
-    KL(teacher_T || student_T)`` weighted per position by ``weights`` (1 for a real token, 0 for padding), the
-    student's cross-entropy on ``labels`` (-100 is no label) and the teacher's (both at temperature 1). The
-    gradient reaches ``student`` through the KL and, when ``ce_gradient``, the cross-entropy."""
-    return _logit_function().apply(student, teacher, labels, weights, temperature, ce_gradient)
+def logit_losses(student: Any, teacher: Any, labels: Any, weights: Any, temperature: float, kl_scale: float,
+                 ce_scale: float, chunk: int) -> tuple[Any, Any, Any, Any]:
+    """``(objective, kl, ce, teacher_ce)`` over ``[positions, vocabulary]`` logits, in float32, computed in chunks
+    of ``chunk`` positions: ``kl`` is ``T^2 * KL(teacher_T || student_T)`` summed over positions weighted by
+    ``weights`` (1 for a real token, 0 for padding; a teacher probability of 0 adds nothing), ``ce`` and
+    ``teacher_ce`` the cross-entropies on ``labels`` (-100 is no label) at temperature 1, and ``objective`` is
+    ``kl_scale * kl + ce_scale * ce``, the only output with a gradient. The gradient with respect to
+    ``student`` is computed in the forward pass and written over ``teacher`` (which is consumed), so no
+    other ``[positions, vocabulary]`` tensor outlives the forward pass."""
+    return _logit_function().apply(student, teacher, labels, weights, temperature, kl_scale, ce_scale, chunk)
 
 
 class Distiller:
@@ -154,10 +169,11 @@ class Distiller:
         labels[:, :-1] = torch.where(mask[:, 1:].bool(), ids[:, 1:], -100)
         return ids.to(self.where), mask.to(self.where), labels.to(self.where)
 
-    def losses(self, id_lists: list[list[int]]) -> dict[str, Any]:
+    def losses(self, id_lists: list[list[int]], scales: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> dict[str, Any]:
         """Loss sums over the real tokens of one batch: ``kl``, ``hidden`` (cosine distance summed over tokens, the
-        mean over the pairs), ``ce`` and ``teacher_ce``, with ``tokens`` and ``labels`` (positions with a next token).
-        With gradients on, ``kl``/``hidden``/``ce`` carry the student's graph."""
+        mean over the pairs), ``ce`` and ``teacher_ce`` as floats, with ``tokens`` and ``labels`` (positions with a
+        next token), and ``objective``: ``scales`` (KL, hidden, CE) times those sums, carrying the student's
+        graph when gradients are on."""
         import torch
         ids, mask, labels = self.tensors(id_lists)
         real = mask.bool()
@@ -169,27 +185,27 @@ class Distiller:
             with capturing(self.student_layers, student_states) as student_found:
                 student_logits = self.student(input_ids=ids, attention_mask=mask, use_cache=False).logits
         vocabulary = student_logits.shape[-1]
-        zero = torch.zeros((), device=self.where)
-        kl, ce, teacher_ce = zero, zero, zero
-        for part in zip(student_logits.view(-1, vocabulary).split(self.chunk),
-                        teacher_logits.view(-1, vocabulary).split(self.chunk), labels.view(-1).split(self.chunk),
-                        mask.view(-1).float().split(self.chunk)):
-            found = logit_losses(*part, self.args.temperature, self.args.ce_weight > 0)
-            kl, ce, teacher_ce = kl + found[0], ce + found[1], teacher_ce + found[2]
+        kl_scale, hidden_scale, ce_scale = scales
+        if teacher_logits.dtype != student_logits.dtype:
+            teacher_logits = teacher_logits.to(student_logits.dtype)
+        objective, kl, ce, teacher_ce = logit_losses(
+            student_logits.view(-1, vocabulary), teacher_logits.view(-1, vocabulary), labels.view(-1),
+            mask.view(-1).float(), self.args.temperature, kl_scale, ce_scale, self.chunk)
         del student_logits, teacher_logits
-        hidden = zero
+        hidden = torch.zeros((), device=self.where)
         for student_state, teacher_state in self.pairs:
             cosine = torch.nn.functional.cosine_similarity(student_found[student_state][real].float(),
                                                            teacher_found[teacher_state][real].float(), dim=-1)
             hidden = hidden + (1.0 - cosine).sum() / len(self.pairs)
-        return {"kl": kl, "hidden": hidden, "ce": ce, "teacher_ce": teacher_ce, "tokens": int(real.sum()),
+        return {"objective": objective + hidden_scale * hidden, "kl": float(kl), "hidden": float(hidden.detach()),
+                "ce": float(ce), "teacher_ce": float(teacher_ce), "tokens": int(real.sum()),
                 "labels": int((labels != -100).sum())}
 
-    def objective(self, found: dict[str, Any], tokens: int, labels: int) -> Any:
-        """The weighted loss of a batch's sums, per real token (``tokens``) and per label (``labels``) of the step."""
+    def scales(self, tokens: int, labels: int) -> tuple[float, float, float]:
+        """The factors of the KL, hidden and CE sums in the loss of a step of ``tokens`` real tokens and ``labels``
+        positions with a next token: each weight per token (per label for CE)."""
         args = self.args
-        return ((args.kl_weight * found["kl"] + args.hidden_weight * found["hidden"]) / max(tokens, 1)
-                + args.ce_weight * found["ce"] / max(labels, 1))
+        return (args.kl_weight / max(tokens, 1), args.hidden_weight / max(tokens, 1), args.ce_weight / max(labels, 1))
 
     def held_out(self, encoded: list[list[int]]) -> dict[str, float]:
         """Mean losses of the student (and the teacher's cross-entropy) on held-out rows, without gradients."""
@@ -201,7 +217,7 @@ class Distiller:
                 for batch in lib.pack_batches([len(ids) for ids in encoded], self.args.batch_tokens):
                     found = self.losses([encoded[position] for position in batch])
                     for key in totals:
-                        totals[key] += float(found[key])
+                        totals[key] += found[key]
         finally:
             self.student.train()
         return {"kl": totals["kl"] / max(totals["tokens"], 1), "hidden": totals["hidden"] / max(totals["tokens"], 1),
@@ -264,6 +280,26 @@ def save_checkpoint(folder: Path, state: dict[str, Any]) -> Path:
     return final
 
 
+def load_newest(folder: Path, names: list[str]) -> dict[str, Any]:
+    """The newest checkpoint among ``names`` in ``folder`` that loads, with its ``path``; one that does not load is
+    renamed with :func:`distill_lib.unreadable_name` and the next older one is tried."""
+    import torch
+    failed = []
+    for name in lib.resume_order(names):
+        try:
+            state = torch.load(folder / name, map_location="cpu", weights_only=False)
+        except Exception as error:  # a truncated or corrupt file: any unpickling or zip error
+            failed.append(name)
+            (folder / name).rename(folder / lib.unreadable_name(name))
+            lib.say(f"{folder / name} does not load ({type(error).__name__}: {error}); renamed to "
+                    f"{lib.unreadable_name(name)}, trying the next older checkpoint")
+            continue
+        state["path"] = str(folder / name)
+        return state
+    raise SystemExit(f"--resume: no checkpoint in {folder} loads ({', '.join(failed)}, now *.unreadable); start "
+                     "again without --resume and with another --out, or copy a good checkpoint back into the folder")
+
+
 def rng_state(where: str) -> dict[str, Any]:
     """The Python and torch random states."""
     import torch
@@ -294,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     """Distil, checkpoint, save and check; see the module docstring."""
     args = lib.train_parser().parse_args(argv)
     lib.offline()
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     began = time.monotonic()
     import torch
 
@@ -308,19 +345,21 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{folder} holds {existing[-1]}: pass --resume to continue that run, or choose another --out")
     state: dict[str, Any] | None = None
     if args.resume:
-        state = torch.load(folder / existing[-1], map_location="cpu", weights_only=False)
+        state = load_newest(folder, existing)
         conflicts = lib.resume_conflicts(state["args"], record)
         if conflicts:
             raise SystemExit("--resume needs the arguments of the run that wrote the checkpoint; these differ: "
                              + ", ".join(f"--{key.replace('_', '-')} {state['args'].get(key)!r} (now {record.get(key)!r})"
                                          for key in conflicts))
-        lib.say(f"resuming {folder / existing[-1]}: step {state['step']}, {state['seconds']:.0f} s trained")
-    for leftover in folder.glob("*.tmp") if folder.is_dir() else ():
-        leftover.unlink()
+        lib.say(f"resuming {state['path']}: step {state['step']}, {state['seconds']:.0f} s trained")
+    for name in lib.partial_checkpoints(path.name for path in folder.iterdir()) if folder.is_dir() else ():
+        (folder / name).unlink()
 
     lib.say(f"loading the teacher {args.teacher} and the student {args.student} on {where}")
     teacher, teacher_tokenizer = lib.load_model(args.teacher, where)
     teacher.requires_grad_(False)
+    if args.precision != "fp32":
+        teacher.to(torch.bfloat16 if args.precision == "bf16" else torch.float16)
     student, tokenizer = lib.load_model(args.student, where)
     student.requires_grad_(True)
     student.train()
@@ -360,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
 
     step, seconds, tokens, padded = 0, 0.0, 0, 0
     epoch, position = 0, 0
+    warmup_end: float | None = None
     history: list[dict[str, Any]] = []
     held_out_history: list[dict[str, Any]] = []
     runs: list[dict[str, Any]] = []
@@ -370,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         set_rng_state(state["rng"], where)
         step, seconds, tokens, padded = state["step"], state["seconds"], state["tokens"], state["padded_tokens"]
         epoch, position = state["position"]["epoch"], state["position"]["batch"]
+        warmup_end = state["warmup_end"]
         history, held_out_history, runs = state["history"], state["held_out"], state["runs"]
         del state
     plan = lib.epoch_batches(lengths, args.batch_tokens, args.seed, epoch)
@@ -393,9 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     def save() -> Path:
         path = save_checkpoint(folder, {
             "model": student.state_dict(), "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
-            "schedule": {"lr": args.lr, "min_lr_ratio": args.min_lr_ratio, "warmup_steps": args.warmup_steps,
-                         "minutes": args.minutes, "steps": args.steps},
-            "step": step, "seconds": elapsed(), "tokens": tokens, "padded_tokens": padded,
+            "step": step, "warmup_end": warmup_end, "seconds": elapsed(), "tokens": tokens, "padded_tokens": padded,
             "position": {"epoch": epoch, "batch": position}, "rng": rng_state(where), "history": history,
             "held_out": held_out_history, "args": record,
             "runs": runs + [{**run, "checkpoint_step": step, "checkpoint_seconds": round(elapsed(), 1)}]})
@@ -421,19 +460,20 @@ def main(argv: list[str] | None = None) -> int:
                 position += 1
             step_tokens = sum(len(ids) for batch in batches for ids in batch)
             step_labels = step_tokens - sum(len(batch) for batch in batches)
-            factor = lib.lr_factor(step, lib.budget_progress(step, elapsed(), args.steps, args.minutes),
-                                   args.warmup_steps, args.min_lr_ratio)
+            progress = lib.budget_progress(step, elapsed(), args.steps, args.minutes)
+            factor = lib.lr_factor(step, progress, args.warmup_steps, args.min_lr_ratio, warmup_end)
+            if warmup_end is None and factor >= 1.0:
+                warmup_end = progress
             for group in optimizer.param_groups:
                 group["lr"] = args.lr * factor
             sums = {"kl": 0.0, "hidden": 0.0, "ce": 0.0}
             for batch in batches:
-                found = distiller.losses(batch)
-                loss = distiller.objective(found, step_tokens, step_labels)
-                scaler.scale(loss).backward()
+                found = distiller.losses(batch, distiller.scales(step_tokens, step_labels))
+                scaler.scale(found["objective"]).backward()
                 for key in sums:
-                    sums[key] += float(found[key].detach())
+                    sums[key] += found[key]
                 padded += len(batch) * max(map(len, batch))
-                del found, loss
+                del found
             scaler.unscale_(optimizer)
             grad_norm = float(torch.nn.utils.clip_grad_norm_(student.parameters(), args.clip))
             scaler.step(optimizer)

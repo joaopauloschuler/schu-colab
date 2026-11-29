@@ -157,13 +157,16 @@ def test_parameter_report() -> None:
 def test_train_arguments_and_defaults() -> None:
     parsed = lib.train_parser().parse_args(TRAIN_ARGS)
     assert (parsed.minutes, parsed.steps, parsed.batch_tokens, parsed.accumulate, parsed.precision, parsed.max_seq) == (
-        60.0, None, 8192, 2, "bf16", 512)
+        60.0, None, 4096, 4, "bf16", 512)
     assert (parsed.kl_weight, parsed.temperature, parsed.hidden_weight, parsed.hidden_states, parsed.ce_weight) == (
         1.0, 1.0, 1.0, "boundary", 0.0)
     assert (parsed.lr, parsed.min_lr_ratio, parsed.warmup_steps, parsed.weight_decay, parsed.clip) == (
         5e-4, 0.1, 100, 0.0, 1.0)
     assert (parsed.save_minutes, parsed.eval_minutes, parsed.eval_rows, parsed.log_steps, parsed.resume) == (
         10.0, 5.0, 64, 25, False)
+    short = lib.train_parser().parse_args([*TRAIN_ARGS, "--minutes", "9"])
+    assert short.save_minutes == 3.0
+    assert lib.train_parser().parse_args([*TRAIN_ARGS, "--save-minutes", "2"]).save_minutes == 2.0
     steps_only = [word for word in TRAIN_ARGS if word not in ("--minutes", "60")] + ["--steps", "500"]
     assert lib.train_parser().parse_args(steps_only).steps == 500
     assert lib.train_parser().parse_args([*TRAIN_ARGS, "--resume", "--precision", "fp16"]).resume
@@ -188,15 +191,34 @@ def test_train_needs_a_budget() -> None:
     assert error.value.next_command == "schu-colab distill vm1 train -- --help"
 
 
-def test_the_schedule_warms_up_then_follows_the_budget_down() -> None:
-    assert lib.lr_factor(0, 0.0, 100, 0.1) == pytest.approx(0.01)
-    assert lib.lr_factor(99, 0.0, 100, 0.1) == pytest.approx(1.0)
-    assert lib.lr_factor(500, 0.5, 100, 0.1) == pytest.approx(0.55)
-    assert lib.lr_factor(500, 1.0, 100, 0.1) == pytest.approx(0.1)
-    assert lib.lr_factor(500, 1.7, 100, 0.1) == pytest.approx(0.1)  # past the budget: the floor
-    assert lib.lr_factor(0, 0.0, 0, 0.0) == 1.0
-    values = [lib.lr_factor(1000, share / 10, 100, 0.1) for share in range(11)]
-    assert values == sorted(values, reverse=True)
+def test_the_warmup_ends_at_its_steps_or_at_five_percent_of_the_budget() -> None:
+    assert lib.warmup_factor(0, 0.0, 100) == pytest.approx(0.01)
+    assert lib.warmup_factor(99, 0.0, 100) == 1.0
+    assert lib.warmup_factor(9, 0.025, 100) == pytest.approx(0.5)  # a short budget: the 5 % share is reached first
+    assert lib.warmup_factor(0, lib.WARMUP_SHARE, 100) == 1.0
+    assert lib.warmup_factor(0, 0.0, 0) == 1.0
+
+
+def test_the_cosine_starts_where_the_warmup_ended() -> None:
+    assert lib.lr_factor(3, 0.02, 100, 0.1, None) == pytest.approx(0.4)
+    assert lib.lr_factor(10, 0.05, 100, 0.1, 0.05) == pytest.approx(1.0)
+    assert lib.lr_factor(500, 0.525, 100, 0.1, 0.05) == pytest.approx(0.55)
+    assert lib.lr_factor(500, 1.0, 100, 0.1, 0.05) == pytest.approx(0.1)
+    assert lib.lr_factor(500, 1.7, 100, 0.1, 0.05) == pytest.approx(0.1)  # past the budget: the floor
+    assert lib.lr_factor(5, 1.0, 100, 0.1, 1.0) == pytest.approx(0.1)
+    values = [lib.lr_factor(1000, 0.05 + share * 0.095, 100, 0.1, 0.05) for share in range(11)]
+    assert values == sorted(values, reverse=True) and values[0] == pytest.approx(1.0)
+
+
+def test_a_twenty_step_budget_reaches_the_peak_rate() -> None:
+    warmup_end, factors = None, []
+    for step in range(20):
+        progress = lib.budget_progress(step, 0.0, 20, None)
+        factors.append(lib.lr_factor(step, progress, 100, 0.1, warmup_end))
+        if warmup_end is None and factors[-1] >= 1.0:
+            warmup_end = progress
+    assert factors[0] == pytest.approx(0.01) and factors[1] == 1.0 and warmup_end == 0.05
+    assert factors == [factors[0]] + sorted(factors[1:], reverse=True)
 
 
 def test_the_budget_is_the_larger_share_of_steps_and_time() -> None:
@@ -212,8 +234,8 @@ def test_a_resumed_run_counts_the_time_already_trained() -> None:
     saved_seconds = 40 * 60
     assert lib.budget_progress(900, saved_seconds, None, 60) == pytest.approx(2 / 3)
     assert lib.budget_progress(900, saved_seconds + 20 * 60, None, 60) == 1.0
-    fresh = lib.lr_factor(900, lib.budget_progress(900, saved_seconds, None, 60), 100, 0.1)
-    assert fresh == pytest.approx(0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * 2 / 3)))
+    resumed = lib.lr_factor(900, lib.budget_progress(900, saved_seconds, None, 60), 100, 0.1, 0.05)
+    assert resumed == pytest.approx(0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * (2 / 3 - 0.05) / 0.95)))
 
 
 def test_batches_pack_rows_by_padded_token_budget() -> None:
@@ -245,14 +267,23 @@ def test_checkpoints_rotate_and_the_newest_complete_one_is_chosen() -> None:
     assert lib.stale_checkpoints(names, keep=1) == ["step-00000300.pt", "step-00000600.pt"]
     assert lib.stale_checkpoints(["step-00000001.pt"]) == []
     assert lib.checkpoints_by_step([lib.checkpoint_name(9), lib.checkpoint_name(10)])[-1] == "step-00000010.pt"
+    assert lib.resume_order(names) == ["step-00000900.pt", "step-00000600.pt", "step-00000300.pt"]
+    assert lib.partial_checkpoints(names + ["notes.tmp", "step-00000007.pt.tmp"]) == [
+        "step-00000007.pt.tmp", "step-00001200.pt.tmp"]
+    bad = lib.unreadable_name("step-00000900.pt")
+    assert lib.resume_order([*names, bad]) == lib.resume_order(names) and bad not in lib.stale_checkpoints([*names, bad])
+    assert lib.save_minutes_default(None) == 10.0 and lib.save_minutes_default(60) == 10.0
+    assert lib.save_minutes_default(3) == 1.0
 
 
 def test_resume_refuses_changed_data_arguments_and_allows_a_new_budget() -> None:
     saved = vars(lib.train_parser().parse_args(TRAIN_ARGS))
     longer = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--minutes", "90", "--resume"]))
     assert lib.resume_conflicts(saved, longer) == []
-    other = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--seed", "3", "--batch-tokens", "4096"]))
+    other = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--seed", "3", "--batch-tokens", "2048"]))
     assert lib.resume_conflicts(saved, other) == ["batch_tokens", "seed"]
+    fp16 = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--precision", "fp16"]))
+    assert lib.resume_conflicts(saved, fp16) == ["precision"]
 
 
 def test_hidden_states_follow_the_kept_layers() -> None:
@@ -270,8 +301,8 @@ def test_hidden_states_follow_the_kept_layers() -> None:
 
 
 def test_logit_chunks_bound_the_float32_temporaries() -> None:
-    assert lib.chunk_rows(49_152) == 1365
-    assert lib.chunk_rows(151_936) == 441
+    assert lib.chunk_rows(49_152) == 682
+    assert lib.chunk_rows(151_936) == 220
     assert lib.chunk_rows(10 ** 9) == 16
 
 

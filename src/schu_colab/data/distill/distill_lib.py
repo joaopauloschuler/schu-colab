@@ -48,7 +48,10 @@ CHOICES = ("loss", "distance")
 #: Which hidden states ``train`` matches (:func:`hidden_pairs`).
 HIDDEN_STATES = ("boundary", "final", "all")
 #: Arguments a resumed training run must share with the run that wrote the checkpoint.
-RESUME_FIXED = ("teacher", "student", "data", "max_seq", "batch_tokens", "accumulate", "seed", "template_arg")
+RESUME_FIXED = ("teacher", "student", "data", "max_seq", "batch_tokens", "accumulate", "seed", "template_arg",
+                "precision")
+#: The largest share of the budget the learning-rate warmup takes.
+WARMUP_SHARE = 0.05
 #: Checkpoints ``train`` keeps.
 KEEP_CHECKPOINTS = 2
 #: Rows sorted by length together before they are packed into batches.
@@ -204,7 +207,8 @@ def evaluate_parser() -> argparse.ArgumentParser:
 
 
 class _TrainParser(argparse.ArgumentParser):
-    """Checks that argparse cannot express: a budget is given, and a batch holds the longest row."""
+    """Checks that argparse cannot express (a budget is given, a batch holds the longest row) and the
+    ``--save-minutes`` default that depends on ``--minutes``."""
 
     def parse_known_args(self, args: Sequence[str] | None = None,  # type: ignore[override]
                          namespace: argparse.Namespace | None = None) -> tuple[argparse.Namespace, list[str]]:
@@ -214,6 +218,8 @@ class _TrainParser(argparse.ArgumentParser):
         if parsed.batch_tokens < parsed.max_seq:
             self.error(f"--batch-tokens {parsed.batch_tokens} is below --max-seq {parsed.max_seq}: a batch must hold "
                        "the longest row")
+        if parsed.save_minutes is None:
+            parsed.save_minutes = save_minutes_default(parsed.minutes)
         return parsed, extra
 
 
@@ -240,11 +246,11 @@ def train_parser() -> argparse.ArgumentParser:
                              "loading excluded; a resumed run counts the minutes already trained")
     budget.add_argument("--steps", type=_positive, metavar="N", help="optimizer steps in all")
     batch = parser.add_argument_group("batches")
-    batch.add_argument("--batch-tokens", type=_positive, default=8192, metavar="TOKENS",
+    batch.add_argument("--batch-tokens", type=_positive, default=4096, metavar="TOKENS",
                        help="padded tokens (rows x longest row) per micro-batch, rows of similar length together "
-                            "(default 8192); lower it on an out-of-memory error")
-    batch.add_argument("--accumulate", type=_positive, default=2, metavar="K",
-                       help="micro-batches per optimizer step (default 2)")
+                            "(default 4096); lower it on an out-of-memory error")
+    batch.add_argument("--accumulate", type=_positive, default=4, metavar="K",
+                       help="micro-batches per optimizer step (default 4)")
     losses = parser.add_argument_group("losses")
     losses.add_argument("--kl-weight", type=_not_negative_float, default=1.0, metavar="W",
                         help="weight of KL(teacher || student), times temperature squared (default 1)")
@@ -264,7 +270,8 @@ def train_parser() -> argparse.ArgumentParser:
     optimizer.add_argument("--min-lr-ratio", type=_not_negative_float, default=0.1, metavar="R",
                            help="the learning rate at the end of the budget, as a share of --lr (default 0.1)")
     optimizer.add_argument("--warmup-steps", type=_not_negative, default=100, metavar="N",
-                           help="linear warmup over the first N steps (default 100)")
+                           help="linear warmup to --lr over the first N steps (default 100) or the first "
+                                f"{WARMUP_SHARE * 100:.0f} %% of the budget, whichever ends first; the cosine starts after it")
     optimizer.add_argument("--weight-decay", type=_not_negative_float, default=0.0, metavar="W",
                            help="AdamW weight decay (default 0)")
     optimizer.add_argument("--clip", type=_positive_float, default=1.0, metavar="NORM",
@@ -277,10 +284,13 @@ def train_parser() -> argparse.ArgumentParser:
                                "(default 5)")
     progress.add_argument("--eval-rows", type=_positive, default=64, metavar="ROWS",
                           help="the first ROWS held-out rows (default 64)")
-    progress.add_argument("--save-minutes", type=_positive_float, default=10.0, metavar="M",
-                          help="write a checkpoint every M minutes (default 10) and at the end")
+    progress.add_argument("--save-minutes", type=_positive_float, metavar="M",
+                          help="write a checkpoint every M minutes and at the end (default: a third of --minutes, "
+                               "at most 10; 10 with --steps alone)")
     progress.add_argument("--resume", action="store_true",
-                          help="continue from the newest checkpoint in OUT/checkpoints")
+                          help="continue from the newest readable checkpoint in OUT/checkpoints, with the same data, "
+                               "batch and precision arguments; a larger budget than before moves the learning rate "
+                               "back up along the curve")
     parser.add_argument("--seed", type=int, default=0, help="the seed of the row order (default 0)")
     _common(parser, precision="bf16")
     return parser
@@ -424,13 +434,31 @@ def hidden_pairs(keep: Sequence[int], teacher_layers: int, which: str = "boundar
     return [(j, keep[j]) for j in inner] + [(layers, teacher_layers)]
 
 
-def lr_factor(step: int, progress: float, warmup_steps: int, min_ratio: float) -> float:
-    """The learning rate of optimizer step ``step`` (0-based) as a share of the peak: a linear warmup over
-    ``warmup_steps`` steps times a cosine from 1 down to ``min_ratio`` over ``progress`` (0 to 1, the share of
-    the budget used). With a time budget the progress is the elapsed share, so the decay follows the clock."""
-    warmup = min(1.0, (step + 1) / warmup_steps) if warmup_steps else 1.0
-    progress = min(max(progress, 0.0), 1.0)
-    return warmup * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+def save_minutes_default(minutes: float | None) -> float:
+    """The ``--save-minutes`` default: a third of ``minutes`` (so a short run checkpoints mid-run), at most 10;
+    10 without a time budget."""
+    return 10.0 if minutes is None else min(10.0, minutes / 3)
+
+
+def warmup_factor(step: int, progress: float, warmup_steps: int) -> float:
+    """The warmup's share of the peak learning rate at optimizer step ``step`` (0-based) and budget share
+    ``progress``: linear to 1 over ``warmup_steps`` steps or over the first :data:`WARMUP_SHARE` of the budget,
+    whichever ends first."""
+    if not warmup_steps:
+        return 1.0
+    return min(1.0, max((step + 1) / warmup_steps, progress / WARMUP_SHARE))
+
+
+def lr_factor(step: int, progress: float, warmup_steps: int, min_ratio: float, warmup_end: float | None) -> float:
+    """The learning rate of optimizer step ``step`` (0-based) as a share of the peak. Until the warmup has ended
+    (``warmup_end`` is None) it is :func:`warmup_factor`; after it, a cosine from 1 down to ``min_ratio`` over the
+    rest of the budget, from ``warmup_end`` (the budget share at which the warmup reached 1) to 1. ``progress`` is
+    the budget share used (:func:`budget_progress`), so with a time budget the decay follows the clock."""
+    if warmup_end is None:
+        return warmup_factor(step, progress, warmup_steps)
+    share = 1.0 if warmup_end >= 1.0 else (progress - warmup_end) / (1.0 - warmup_end)
+    share = min(max(share, 0.0), 1.0)
+    return min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * share))
 
 
 def budget_progress(step: int, seconds: float, steps: int | None, minutes: float | None) -> float:
@@ -501,14 +529,29 @@ def stale_checkpoints(names: Iterable[str], keep: int = KEEP_CHECKPOINTS) -> lis
     return ordered[:max(len(ordered) - keep, 0)]
 
 
+def resume_order(names: Iterable[str]) -> list[str]:
+    """The complete checkpoint file names among ``names``, newest first: the order ``--resume`` tries them in."""
+    return checkpoints_by_step(names)[::-1]
+
+
+def partial_checkpoints(names: Iterable[str]) -> list[str]:
+    """The names among ``names`` of checkpoint files a killed save left behind (``step-N.pt.tmp``)."""
+    return sorted(name for name in names if name.endswith(".tmp") and _checkpoint_step(name[:-4]) is not None)
+
+
+def unreadable_name(name: str) -> str:
+    """The name a checkpoint that does not load is renamed to, so rotation and ``--resume`` pass it by."""
+    return f"{name}.unreadable"
+
+
 def resume_conflicts(saved: dict[str, Any], now: dict[str, Any]) -> list[str]:
     """The :data:`RESUME_FIXED` arguments whose values differ between the checkpoint's run and this one."""
     return [key for key in RESUME_FIXED if saved.get(key) != now.get(key)]
 
 
-def chunk_rows(vocabulary: int, elements: int = 1 << 26) -> int:
+def chunk_rows(vocabulary: int, elements: int = 1 << 25) -> int:
     """Token positions per chunk of the logit losses so one float32 ``[chunk, vocabulary]`` tensor holds about
-    ``elements`` values (256 MiB by default), at least 16."""
+    ``elements`` values (128 MiB by default), at least 16."""
     return max(16, elements // max(vocabulary, 1))
 
 

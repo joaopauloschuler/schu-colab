@@ -328,7 +328,7 @@ local folders made by `setup` (no Hub calls), and run as detached jobs.
 schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml   # /content/models/SmolLM2-135M-Instruct, /content/data/FineTome-100k
 schu-colab distill gpu1 prune -- --help                    # the script's arguments
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-pruned
-schu-colab distill gpu1 train --id train1 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 60
+schu-colab distill gpu1 train --id train1 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 10
 schu-colab job logs gpu1 train1 --follow
 schu-colab distill gpu1 evaluate --id eval1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --data /content/data/FineTome-100k --out /content/students/eval.json
 schu-colab job wait gpu1 eval1
@@ -356,31 +356,19 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   writes `prune.json`: the distance and loss of every block, the chosen one and the rule that chose it,
   `keep` (the original indices of the kept layers, in order), the layer and parameter counts before and
   after, and a check that the saved folder loads every weight and equals the pruned model.
-- `train` loads the teacher (frozen) and the student (`--student`, all weights trainable, float32) and
-  minimises, per real (non-padding) token, `--kl-weight` (default 1) times `T^2 KL(teacher || student)`
-  of the next-token distributions at `--temperature` T (default 1), plus `--hidden-weight` (default 1)
-  times the cosine distance between student and teacher hidden states, plus `--ce-weight` (default 0)
-  times cross-entropy on the data. The hidden states are paired through `keep` in the student's
-  `prune.json`: with `--hidden-states boundary` (the default) the state entering the first student layer
-  after the removed block and the last layer's output; `final` and `all` are the alternatives;
-  `--hidden-weight 0` trains without `prune.json`. Teacher and student must share the vocabulary (and
-  the hidden size when hidden states are matched). The forward passes run under `--precision` autocast
-  (default bf16; fp16 uses a gradient scaler); weights and optimizer state stay float32. Rows come
-  only from before the held-out tail, in
-  seeded epochs; rows of similar length are batched together up to `--batch-tokens` padded tokens
-  (default 8192, the memory bound), `--accumulate` (default 2) batches per step. AdamW (betas 0.9/0.95,
-  `--lr` 5e-4, `--weight-decay` 0) with `--warmup-steps` (100) of linear warmup, then a cosine down to
-  `--min-lr-ratio` (0.1) of `--lr` over the budget share used, and the gradient norm clipped to `--clip`
-  (1). The budget is `--minutes` of the training loop and/or `--steps`, whichever ends first. A line
-  every `--log-steps` steps gives the step, seconds, epoch, losses, learning rate, gradient norm,
-  tokens/s and peak GPU memory; every `--eval-minutes` (5) the student is scored on the first
-  `--eval-rows` (64) held-out rows, without gradients. Every `--save-minutes` (10) and at the end a
-  checkpoint goes to `OUT/checkpoints/` (weights, optimizer, scaler, step, seconds trained, data
-  position, RNG states, histories; written to a `.tmp` file and renamed; the last 2 kept).
-  `--resume` continues the newest one with the same data arguments, counting the minutes already
-  trained against `--minutes`. At the end the student is saved to `--out` (`save_pretrained`,
-  float32, with the tokenizer and `prune.json`), reloaded and compared, and `OUT/train.json` holds
-  the arguments, steps, tokens, seconds, loss and held-out histories and the checkpoint paths.
+- `train` trains every weight of the student (float32, under `--precision` autocast) against the frozen
+  teacher. Per real token the loss is `T^2 KL(teacher || student)` of the next-token distributions, plus
+  the cosine distance between student and teacher hidden states, plus optional cross-entropy on the
+  data, each with its weight flag. The hidden states are paired through `keep` in the student's
+  `prune.json` (by default the state entering the first student layer after the removed block, and the
+  last layer's output); `--hidden-weight 0` trains without `prune.json`. Teacher and student must share
+  the vocabulary. The budget is `--minutes` of the training loop and/or `--steps`, whichever ends first;
+  the learning rate warms up, then follows a cosine over the rest of the budget. Checkpoints go to
+  `OUT/checkpoints/` (the last 2 kept); `--resume` continues the newest one that loads, with the time
+  already trained counted against `--minutes`. At the end the student is saved to `--out`
+  (`save_pretrained`, float32, with the tokenizer and `prune.json`) and `OUT/train.json` holds the
+  arguments, the loss and held-out histories and the checkpoint paths.
+  `schu-colab distill NAME train -- --help` lists every argument and its default.
 - `evaluate` scores each `--model` on the first `--rows` (default 200) held-out rows: mean next-token
   cross-entropy and perplexity over all tokens and over the tokens of assistant turns (each assistant
   message and the end-of-turn token after it), token counts, assistant messages not found in the
@@ -399,7 +387,7 @@ session with the teacher, the student folder and the data in place (`setup`, the
 ```bash
 schu-colab sync gpu1 smol-checkpoints /content/students/smol-distilled/checkpoints --back
 schu-colab sync gpu2 smol-checkpoints /content/students/smol-distilled/checkpoints
-schu-colab distill gpu2 train --id train2 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 60 --resume
+schu-colab distill gpu2 train --id train2 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 10 --resume
 ```
 
 In Python:
