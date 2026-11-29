@@ -1,0 +1,18 @@
+# A messages-layout dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-smoltalk2.yaml`,
+# then `--data /content/data/smoltalk2` in prune, train and evaluate. Only data files (the repo's README
+# declares configs and no default, and the whole repo is very large): the general-chat no_think SFT subsets,
+# without tool turns, long-context, multilingual or reasoning rows; more SFT files can be added as items.
+# Files are read in name order, so `--max-rows N` takes the first files' rows.
+description: The general-chat no_think SFT files of HuggingFaceTB/smoltalk2 (smoltalk_smollm3_*, a messages column of {role, content}) in /content/data/smoltalk2/, for schu-colab distill.
+hf:
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_explore_instruct_rewriting_no_think-00000-of-00001.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-00000-of-00006.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-00001-of-00006.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-00002-of-00006.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-00003-of-00006.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-00004-of-00006.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_magpie_ultra_no_think-00005-of-00006.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_rewrite_no_think-00000-of-00001.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_smol_summarize_no_think-00000-of-00001.parquet, dest: /content/data/smoltalk2/}
+  - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_systemchats_30k_no_think-00000-of-00001.parquet, dest: /content/data/smoltalk2/}

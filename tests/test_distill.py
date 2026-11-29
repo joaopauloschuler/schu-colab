@@ -622,15 +622,47 @@ def test_the_distill_recipes_lay_out_the_model_and_the_dataset(name: str, repo: 
         ("mlabonne/FineTome-100k", "dataset", None, "/content/data/")]
 
 
-@pytest.mark.parametrize(("name", "repo", "file", "dest"), [
-    ("dataset-smol-smoltalk.yaml", "HuggingFaceTB/smol-smoltalk", "data/train-00000-of-00004.parquet",
-     "/content/data/smol-smoltalk/"),
-    ("dataset-cosmopedia-v2-textbook-and-howto.yaml", "schuler/cosmopedia-v2-textbook-and-howto-2.3m",
-     "cosmopedia-v2-textbook-and-howto-00-to-25-b.txt.zip", "/content/data/cosmopedia-v2-textbook-and-howto/")])
-def test_the_dataset_recipes_download_one_file_into_its_own_folder(name: str, repo: str, file: str, dest: str) -> None:
+# Each dataset recipe, the ungated repo it downloads (checked on its Hugging Face page) and the files it names
+# (None: the whole repo, linked into /content/data/).
+DATASET_RECIPES = {
+    "dataset-smol-smoltalk.yaml": ("HuggingFaceTB/smol-smoltalk", [None]),
+    "dataset-smoltalk2.yaml": ("HuggingFaceTB/smoltalk2", [
+        f"SFT/smoltalk_smollm3_{part}_no_think-{shard}.parquet" for part, shard in
+        [("everyday_conversations", "00000-of-00001"), ("explore_instruct_rewriting", "00000-of-00001")]
+        + [("smol_magpie_ultra", f"0000{index}-of-00006") for index in range(6)]
+        + [("smol_rewrite", "00000-of-00001"), ("smol_summarize", "00000-of-00001"),
+           ("systemchats_30k", "00000-of-00001")]]),
+    "dataset-smoltalk.yaml": ("HuggingFaceTB/smoltalk", [None]),
+    "dataset-the-tome.yaml": ("arcee-ai/The-Tome", ["the_tome.jsonl"]),
+    "dataset-cosmopedia-v2-textbook-and-howto.yaml": ("schuler/cosmopedia-v2-textbook-and-howto-2.3m",
+                                                      ["cosmopedia-v2-textbook-and-howto-00-to-25-b.txt.zip"]),
+    "dataset-cosmopedia-v2-textbook-and-howto-4.5m.yaml": ("schuler/cosmopedia-v2-textbook-and-howto-4.5m", [None]),
+    "dataset-cosmopedia-v2-textbook-and-howto-8.3m.yaml": ("schuler/cosmopedia-v2-textbook-and-howto-8.3m", [None]),
+    "dataset-slimorca-pascal-txt.yaml": ("schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt",
+                                         ["slimorca-deduped-cleaned-corrected-for-pascal.zip"]),
+    "dataset-tinystories4pascaltxt.yaml": ("schuler/TinyStories4PascalTxt", ["tinystories.txt.zip"]),
+}
+
+
+def test_every_dataset_recipe_is_checked() -> None:
+    assert sorted(path.name for path in (ROOT / "recipes").glob("dataset-*.yaml")) == sorted(DATASET_RECIPES)
+
+
+@pytest.mark.parametrize("name", sorted(DATASET_RECIPES))
+def test_the_dataset_recipes_download_only_ungated_dataset_files_into_content_data(name: str) -> None:
     recipe = load_recipe(ROOT / "recipes" / name)
+    repo, files_ = DATASET_RECIPES[name]
     assert recipe.description
-    assert [(item.repo, item.type, item.file, item.dest) for item in recipe.hf] == [(repo, "dataset", file, dest)]
+    assert not (recipe.apt or recipe.pip or recipe.git or recipe.url or recipe.run)
+    assert [(item.repo, item.type, item.file) for item in recipe.hf] == [(repo, "dataset", file) for file in files_]
+    dests = {item.dest for item in recipe.hf}
+    assert len(dests) == 1
+    dest = dests.pop()
+    assert dest is not None and dest.startswith("/content/data/")
+    if files_ == [None]:
+        assert dest == "/content/data/"
+    else:
+        assert dest != "/content/data/" and all(not file.endswith("README.md") for file in files_)
 
 
 # -- the command ------------------------------------------------------------------------------------

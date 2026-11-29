@@ -336,10 +336,26 @@ schu-colab pull gpu1 /content/students/eval.json
 ```
 
 `recipes/distill-qwen3-0.6b.yaml` and `recipes/distill-granite-4.0-350m.yaml` lay out Qwen3-0.6B and
-granite-4.0-350m the same way. `recipes/dataset-smol-smoltalk.yaml` (one train shard, `messages` layout) and
-`recipes/dataset-cosmopedia-v2-textbook-and-howto.yaml` (a zipped text file, one document per line; use
-`--max-rows`) download two more datasets to `/content/data/`. Qwen3 takes `--template-arg enable_thinking=false` (it sets the
+granite-4.0-350m the same way. Qwen3 takes `--template-arg enable_thinking=false` (it sets the
 generation prompt of `evaluate`'s answers); pass it to all three scripts.
+
+The dataset recipes download one dataset each to `/content/data/` (the folder for `--data` is in each
+recipe's comment). For the large ones, give `--max-rows N`:
+
+| recipe | dataset and files | layout |
+|---|---|---|
+| `dataset-smol-smoltalk.yaml` | HuggingFaceTB/smol-smoltalk, the whole repo | `messages` |
+| `dataset-smoltalk.yaml` | HuggingFaceTB/smoltalk, the whole repo, one folder per config: `--data /content/data/smoltalk/data/all` (or `data/<config>`) | `messages` |
+| `dataset-smoltalk2.yaml` | HuggingFaceTB/smoltalk2, the general-chat `smoltalk_smollm3_*` no_think SFT files (no tool turns) | `messages` |
+| `dataset-the-tome.yaml` | arcee-ai/The-Tome, its one jsonl file (`--max-rows`) | `sharegpt` |
+| `dataset-cosmopedia-v2-textbook-and-howto.yaml` | schuler/cosmopedia-v2-textbook-and-howto-2.3m, a zipped text file, one document per line (`--max-rows`) | `text` |
+| `dataset-cosmopedia-v2-textbook-and-howto-4.5m.yaml` | schuler/cosmopedia-v2-textbook-and-howto-4.5m, the whole repo, one document per row (`--max-rows`) | `text` |
+| `dataset-cosmopedia-v2-textbook-and-howto-8.3m.yaml` | schuler/cosmopedia-v2-textbook-and-howto-8.3m, the whole repo, one document per row (`--max-rows`) | `text` |
+| `dataset-slimorca-pascal-txt.yaml` | schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt, zipped text, one `<human>...</human><gpt>...</gpt>` exchange per line | `text` |
+| `dataset-tinystories4pascaltxt.yaml` | schuler/TinyStories4PascalTxt, a zipped text file, one story per line (`--max-rows`) | `text` |
+
+A folder of several files is read in file-name order, so `--max-rows N` takes its first N rows from the
+first files.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
 checks ARGS with the script's own parser on the local computer, and starts the job (id

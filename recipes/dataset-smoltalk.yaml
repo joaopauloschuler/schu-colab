@@ -1,0 +1,7 @@
+# A messages-layout dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-smoltalk.yaml`,
+# then `--data /content/data/smoltalk/data/all` in prune, train and evaluate. The whole repo; its README
+# declares a config per folder and no default, so `--data` names a config folder: `data/all` (the mix of
+# every subset) or `data/<config>`.
+description: HuggingFaceTB/smoltalk (the whole repo, a parquet folder per config, a messages column of {role, content}) in /content/data/smoltalk, for schu-colab distill.
+hf:
+  - {repo: HuggingFaceTB/smoltalk, type: dataset, dest: /content/data/}

@@ -78,3 +78,11 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 22 — distill: more dataset layouts.** Accept datasets in the `messages` (`{role, content}`) and
   plain `text` layouts besides ShareGPT, detected per dataset, with `--format` and `--column` to override,
   and `--max-rows N` for large datasets; recipes for smol-smoltalk and cosmopedia-v2-textbook-and-howto.
+- [x] **Step 23 — dataset recipes.** One recipe per chosen dataset, each downloading it in full except
+  smoltalk2 (its general-chat no_think SFT files): smol-smoltalk and smoltalk (whole repos; smoltalk is read
+  per config folder, `data/all`), smoltalk2, The-Tome, cosmopedia-v2-textbook-and-howto 4.5m and 8.3m,
+  slimorca for Pascal and TinyStories for Pascal; each loaded by the reader on a VM and used by a short
+  `train`; the recipe test covers every `recipes/dataset-*.yaml`.
+- [ ] **Step 24 — distill: benchmarks.** A benchmark script under `distill` with the lm-evaluation-harness
+  as engine, an `lm-eval` preset, task groups quick/long, gated tasks refused, a side-by-side report with
+  paired differences.

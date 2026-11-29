@@ -124,8 +124,10 @@ The scripts read three dataset layouts, detected from the columns: `sharegpt` (`
 `messages` (`{role, content}` lists) and plain `text` (no chat template; `evaluate`'s assistant score is
 null). `--format sharegpt|messages|text` and `--column NAME` override the detection; `--max-rows N` reads
 only the first N rows (give all three scripts the same N; `train` and `evaluate` refuse a model from a run
-on other rows). Chat rows with other speakers (such as `tool`) are skipped and counted. `recipes/dataset-smol-smoltalk.yaml` and
-`recipes/dataset-cosmopedia-v2-textbook-and-howto.yaml` download one of each to `/content/data/`:
+on other rows). Chat rows with other speakers (such as `tool`) are skipped and counted. The
+`recipes/dataset-*.yaml` recipes each download one dataset to `/content/data/` (smol-smoltalk, smoltalk,
+smoltalk2, The-Tome, three cosmopedia-v2 sizes, slimorca and TinyStories); the README lists their layouts.
+smoltalk has one folder per config: `--data /content/data/smoltalk/data/all` (or `data/<config>`).
 
 ```bash
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned
