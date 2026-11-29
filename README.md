@@ -503,13 +503,7 @@ pip install -q --no-deps trl==0.22.2
 `--no-deps` keeps pip from replacing the torch and CUDA build of the Colab image or pulling other
 xformers, bitsandbytes or transformers versions; `unsloth install-kernels` installs prebuilt kernel wheels
 (xformers among them) that match the installed torch and skips a kernel that has no matching wheel. The
-image's torch, torchvision and torchaudio stay as they are. The preset does replace the image's
-transformers, huggingface_hub and datasets with the versions the notebooks pin: transformers 4.57.6,
-datasets 4.3.0 and huggingface_hub below 1.0 (transformers 4.57.6 requires it); on a T4 VM that changed
-transformers 5.22.1 to 4.57.6, huggingface_hub 1.33.0 to 0.36.2 and datasets 4.8.5 to 4.3.0, and `pip
-check` then reports that the image's gradio, gradio-client and diffusers require a newer huggingface_hub.
-`run` items run after every apt, pip, git and download item of the same `setup`, so these pins win over
-the `pip` items of a recipe given with the preset. On a new T4 VM (torch 2.14.1+cu130) the preset took
+image's torch, torchvision and torchaudio stay as they are. On a new T4 VM (torch 2.14.1+cu130) the preset took
 64 s and added about 0.8 GiB of disk; the same command again skips all 7 items. It needs a GPU session
 and downloads no model; `FastLanguageModel.from_pretrained` fetches one when your code asks for it. For
 example:
