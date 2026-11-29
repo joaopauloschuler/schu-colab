@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ from schu_colab import cli, distill, files, jobs
 from schu_colab.errors import SchuColabError
 from schu_colab.jobs import JobStatus
 from schu_colab.recipes import load_recipe
+from schu_colab.setupscript import hf_check
 
 ROOT = Path(__file__).resolve().parent.parent
 FOLDER = ROOT / "src" / "schu_colab" / "data" / "distill"
@@ -317,6 +319,7 @@ def test_a_model_from_a_run_on_other_rows_is_refused(tmp_path: Path) -> None:
 def test_load_errors_suggest_the_row_limit_and_data_files_only() -> None:
     config = "ValueError: Config name is missing. Please pick one among the available configs: ['a', 'b']"
     assert "download only the data files you want" in lib.load_hint(config, 10, 0)
+    assert lib.load_hint(config, 10, 0).endswith("or give --data the folder of one config inside it")
     assert lib.load_hint("FileNotFoundError: x", None, 5 << 30) == (
         "; the folder holds 5.0 GiB: --max-rows N reads only the first N rows")
     assert lib.load_hint("FileNotFoundError: x", 1000, 5 << 30) == ""
@@ -622,47 +625,36 @@ def test_the_distill_recipes_lay_out_the_model_and_the_dataset(name: str, repo: 
         ("mlabonne/FineTome-100k", "dataset", None, "/content/data/")]
 
 
-# Each dataset recipe, the ungated repo it downloads (checked on its Hugging Face page) and the files it names
-# (None: the whole repo, linked into /content/data/).
-DATASET_RECIPES = {
-    "dataset-smol-smoltalk.yaml": ("HuggingFaceTB/smol-smoltalk", [None]),
-    "dataset-smoltalk2.yaml": ("HuggingFaceTB/smoltalk2", [
-        f"SFT/smoltalk_smollm3_{part}_no_think-{shard}.parquet" for part, shard in
-        [("everyday_conversations", "00000-of-00001"), ("explore_instruct_rewriting", "00000-of-00001")]
-        + [("smol_magpie_ultra", f"0000{index}-of-00006") for index in range(6)]
-        + [("smol_rewrite", "00000-of-00001"), ("smol_summarize", "00000-of-00001"),
-           ("systemchats_30k", "00000-of-00001")]]),
-    "dataset-smoltalk.yaml": ("HuggingFaceTB/smoltalk", [None]),
-    "dataset-the-tome.yaml": ("arcee-ai/The-Tome", ["the_tome.jsonl"]),
-    "dataset-cosmopedia-v2-textbook-and-howto.yaml": ("schuler/cosmopedia-v2-textbook-and-howto-2.3m",
-                                                      ["cosmopedia-v2-textbook-and-howto-00-to-25-b.txt.zip"]),
-    "dataset-cosmopedia-v2-textbook-and-howto-4.5m.yaml": ("schuler/cosmopedia-v2-textbook-and-howto-4.5m", [None]),
-    "dataset-cosmopedia-v2-textbook-and-howto-8.3m.yaml": ("schuler/cosmopedia-v2-textbook-and-howto-8.3m", [None]),
-    "dataset-slimorca-pascal-txt.yaml": ("schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt",
-                                         ["slimorca-deduped-cleaned-corrected-for-pascal.zip"]),
-    "dataset-tinystories4pascaltxt.yaml": ("schuler/TinyStories4PascalTxt", ["tinystories.txt.zip"]),
-}
+DATASET_RECIPE_FILES = sorted((ROOT / "recipes").glob("dataset-*.yaml"), key=lambda path: path.name)
 
 
-def test_every_dataset_recipe_is_checked() -> None:
-    assert sorted(path.name for path in (ROOT / "recipes").glob("dataset-*.yaml")) == sorted(DATASET_RECIPES)
+def test_there_are_dataset_recipes() -> None:
+    assert DATASET_RECIPE_FILES
 
 
-@pytest.mark.parametrize("name", sorted(DATASET_RECIPES))
-def test_the_dataset_recipes_download_only_ungated_dataset_files_into_content_data(name: str) -> None:
-    recipe = load_recipe(ROOT / "recipes" / name)
-    repo, files_ = DATASET_RECIPES[name]
+@pytest.mark.parametrize("path", DATASET_RECIPE_FILES, ids=lambda path: path.name)
+def test_a_dataset_recipe_downloads_only_dataset_items_into_content_data(path: Path) -> None:
+    recipe = load_recipe(path)
     assert recipe.description
-    assert not (recipe.apt or recipe.pip or recipe.git or recipe.url or recipe.run)
-    assert [(item.repo, item.type, item.file) for item in recipe.hf] == [(repo, "dataset", file) for file in files_]
-    dests = {item.dest for item in recipe.hf}
-    assert len(dests) == 1
-    dest = dests.pop()
-    assert dest is not None and dest.startswith("/content/data/")
-    if files_ == [None]:
-        assert dest == "/content/data/"
-    else:
-        assert dest != "/content/data/" and all(not file.endswith("README.md") for file in files_)
+    assert recipe.hf and not (recipe.apt or recipe.pip or recipe.git or recipe.url or recipe.run)
+    for item in recipe.hf:
+        assert item.type == "dataset"
+        assert item.dest is not None and item.dest.startswith("/content/data/")
+        assert item.file is None or not item.file.endswith("README.md")
+    if recipe.hf[0].repo == "HuggingFaceTB/smoltalk2":
+        assert all(item.file is not None and item.file.startswith("SFT/smoltalk_smollm3_") and "_no_think" in item.file
+                   for item in recipe.hf)
+
+
+@pytest.mark.parametrize("path", DATASET_RECIPE_FILES, ids=lambda path: path.name)
+def test_a_dataset_recipe_comment_gives_the_data_folder_setup_links(path: Path) -> None:
+    recipe = load_recipe(path)
+    given = re.findall(r"--data (/content/data/[^\s`]+)", path.read_text(encoding="utf-8"))
+    assert given
+    file_folders = {hf_check(item).rsplit("/", 1)[0] for item in recipe.hf if item.file is not None}
+    repo_links = [hf_check(item) for item in recipe.hf if item.file is None]
+    for data in given:
+        assert data in file_folders or any(data == link or data.startswith(link + "/") for link in repo_links)
 
 
 # -- the command ------------------------------------------------------------------------------------

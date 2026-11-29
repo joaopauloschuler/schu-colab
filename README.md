@@ -355,7 +355,7 @@ recipe's comment). For the large ones, give `--max-rows N`:
 | `dataset-tinystories4pascaltxt.yaml` | schuler/TinyStories4PascalTxt, a zipped text file, one story per line (`--max-rows`) | `text` |
 
 A folder of several files is read in file-name order, so `--max-rows N` takes its first N rows from the
-first files.
+first files, and the held-out tail comes from the last file read.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
 checks ARGS with the script's own parser on the local computer, and starts the job (id

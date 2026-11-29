@@ -650,7 +650,8 @@ def load_hint(error: str, max_rows: int | None, folder_bytes: int) -> str:
     hints = []
     if "Config name is missing" in error:
         hints.append("the folder's README.md declares several configs and no default: download only the data "
-                     "files you want into a folder of their own (recipe hf items with file:)")
+                     "files you want into a folder of their own (recipe hf items with file:), or give --data "
+                     "the folder of one config inside it")
     if max_rows is None and folder_bytes > LARGE_FOLDER_BYTES:
         hints.append(f"the folder holds {folder_bytes / 2 ** 30:.1f} GiB: --max-rows N reads only the first N rows")
     return "".join(f"; {hint}" for hint in hints)

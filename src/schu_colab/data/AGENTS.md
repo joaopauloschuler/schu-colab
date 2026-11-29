@@ -127,7 +127,9 @@ only the first N rows (give all three scripts the same N; `train` and `evaluate`
 on other rows). Chat rows with other speakers (such as `tool`) are skipped and counted. The
 `recipes/dataset-*.yaml` recipes each download one dataset to `/content/data/` (smol-smoltalk, smoltalk,
 smoltalk2, The-Tome, three cosmopedia-v2 sizes, slimorca and TinyStories); the README lists their layouts.
-smoltalk has one folder per config: `--data /content/data/smoltalk/data/all` (or `data/<config>`).
+smoltalk has one folder per config: `--data /content/data/smoltalk/data/all` (or `data/<config>`). A
+dataset with several splits is read from its `train` split; a folder of several files is read in file-name
+order, so `--max-rows` takes rows from the first files and the held-out tail comes from the last file read.
 
 ```bash
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned

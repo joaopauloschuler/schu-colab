@@ -2,7 +2,8 @@
 # then `--data /content/data/smoltalk2` in prune, train and evaluate. Only data files (the repo's README
 # declares configs and no default, and the whole repo is very large): the general-chat no_think SFT subsets,
 # without tool turns, long-context, multilingual or reasoning rows; more SFT files can be added as items.
-# Files are read in name order, so `--max-rows N` takes the first files' rows.
+# Files are read in name order, so `--max-rows N` takes the first files' rows and the held-out tail comes
+# from the last file read.
 description: The general-chat no_think SFT files of HuggingFaceTB/smoltalk2 (smoltalk_smollm3_*, a messages column of {role, content}) in /content/data/smoltalk2/, for schu-colab distill.
 hf:
   - {repo: HuggingFaceTB/smoltalk2, type: dataset, file: SFT/smoltalk_smollm3_everyday_conversations_no_think-00000-of-00001.parquet, dest: /content/data/smoltalk2/}
