@@ -503,8 +503,7 @@ pip install -q --no-deps trl==0.22.2
 `--no-deps` keeps pip from replacing the torch and CUDA build of the Colab image or pulling other
 xformers, bitsandbytes or transformers versions; `unsloth install-kernels` installs prebuilt kernel wheels
 (xformers among them) that match the installed torch and skips a kernel that has no matching wheel. The
-image's torch, torchvision and torchaudio stay as they are. On a new T4 VM (torch 2.14.1+cu130) the preset took
-64 s and added about 0.8 GiB of disk; the same command again skips all 7 items. It needs a GPU session
+image's torch, torchvision and torchaudio stay as they are. It needs a GPU session
 and downloads no model; `FastLanguageModel.from_pretrained` fetches one when your code asks for it. For
 example:
 
