@@ -77,7 +77,9 @@ def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str
 def test_one_preset_unsloth(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["presets", "unsloth"]) == 0
     assert capsys.readouterr().out.splitlines()[:2] == ["unsloth", f"  {presets.UNSLOTH_DESCRIPTION}"]
-    for words in ("GPU session", "--no-deps", "Downloads no model", "install-kernels"):
+    for words in ("GPU session", "--no-deps", "Downloads no model", "install-kernels", "transformers 4.57.6",
+                  "datasets 4.3.0", "huggingface_hub below 1.0", "gradio, gradio-client and diffusers",
+                  "win over a recipe's pip items", "before installing any of its packages"):
         assert words in presets.UNSLOTH_DESCRIPTION
 
 

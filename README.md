@@ -487,10 +487,11 @@ On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project)
 options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use).
 The `unsloth` preset installs Unsloth (https://github.com/unslothai/unsloth, LLM fine-tuning) into
 Colab's Python with the commands of the install cell of Unsloth's official Colab notebooks
-(github.com/unslothai/notebooks), one `run` item each, in this order:
+(github.com/unslothai/notebooks), one `run` item each. Its first item checks that `nvidia-smi -L` lists
+a GPU; when it lists none, the preset fails there, before installing any of its packages. The other six
+items run these commands, in this order:
 
 ```bash
-nvidia-smi -L | grep -q '^GPU '   # no GPU listed: the preset fails here and installs nothing
 pip install -q sentencepiece protobuf 'datasets==4.3.0' 'huggingface_hub>=0.34.0' hf_transfer
 pip install -q --no-deps unsloth_zoo bitsandbytes accelerate peft trl triton unsloth
 unsloth install-kernels
@@ -501,9 +502,17 @@ pip install -q --no-deps trl==0.22.2
 
 `--no-deps` keeps pip from replacing the torch and CUDA build of the Colab image or pulling other
 xformers, bitsandbytes or transformers versions; `unsloth install-kernels` installs prebuilt kernel wheels
-(xformers among them) that match the installed torch and skips a kernel that has no matching wheel. It
-needs a GPU session and downloads no model; `FastLanguageModel.from_pretrained` fetches one when your
-code asks for it. For example:
+(xformers among them) that match the installed torch and skips a kernel that has no matching wheel. The
+image's torch, torchvision and torchaudio stay as they are. The preset does replace the image's
+transformers, huggingface_hub and datasets with the versions the notebooks pin: transformers 4.57.6,
+datasets 4.3.0 and huggingface_hub below 1.0 (transformers 4.57.6 requires it); on a T4 VM that changed
+transformers 5.22.1 to 4.57.6, huggingface_hub 1.33.0 to 0.36.2 and datasets 4.8.5 to 4.3.0, and `pip
+check` then reports that the image's gradio, gradio-client and diffusers require a newer huggingface_hub.
+`run` items run after every apt, pip, git and download item of the same `setup`, so these pins win over
+the `pip` items of a recipe given with the preset. On a new T4 VM (torch 2.14.1+cu130) the preset took
+64 s and added about 0.8 GiB of disk; the same command again skips all 7 items. It needs a GPU session
+and downloads no model; `FastLanguageModel.from_pretrained` fetches one when your code asks for it. For
+example:
 
 ```bash
 schu-colab new tune1 --gpu T4

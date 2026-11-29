@@ -68,7 +68,9 @@ its apt packages with their recommended ones); done items are skipped the next t
 subversion, zip and unzip from Ubuntu's apt packages, with their recommended packages (`gdb` among them).
 `schu-colab setup gpu1 --preset unsloth` (a GPU session) installs Unsloth for LLM fine-tuning as its
 official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsloth install-kernels`); it
-downloads no model.
+replaces the image's transformers, huggingface_hub and datasets with transformers 4.57.6, huggingface_hub
+below 1.0 and datasets 4.3.0 (these pins win over a recipe's pip items; `pip check` then flags the image's
+gradio, gradio-client and diffusers) and downloads no model.
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 

@@ -20,8 +20,12 @@
   Colab notebooks does it (:data:`UNSLOTH_RUN`, one ``run`` item per command): ``unsloth``, ``unsloth_zoo``
   and the libraries it builds on with ``pip install --no-deps``, so pip leaves Colab's torch and its CUDA
   build alone; then ``unsloth install-kernels`` (prebuilt kernel wheels matching that torch) and the
-  notebooks' pins of torchao, transformers and trl. The first item stops the preset on a VM whose
-  ``nvidia-smi -L`` lists no GPU. It downloads no model.
+  notebooks' pins of torchao, transformers and trl. It replaces the image's transformers, huggingface_hub and
+  datasets with the notebooks' versions (transformers 4.57.6, datasets 4.3.0, huggingface_hub below 1.0, which
+  transformers 4.57.6 requires); ``pip check`` then flags the image's gradio, gradio-client and diffusers, which
+  require a newer huggingface_hub. ``run`` items run after every apt, pip, git and download item of the same
+  ``setup``, so these pins win over a recipe's ``pip`` items. The first item stops the preset, before it
+  installs any of its packages, on a VM whose ``nvidia-smi -L`` lists no GPU. It downloads no model.
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
@@ -107,8 +111,12 @@ UNSLOTH_DESCRIPTION = (f"Unsloth ({UNSLOTH_URL}, LLM fine-tuning) in Colab's Pyt
                        "Colab notebooks do: unsloth, unsloth_zoo, bitsandbytes, accelerate, peft, trl and triton with "
                        "pip --no-deps so pip leaves Colab's torch and CUDA build alone, then `unsloth install-kernels` "
                        "(prebuilt xformers and other kernel wheels matching that torch), torchao>=0.16.0, transformers "
-                       "4.57.6 and trl 0.22.2. Needs a GPU session (it stops before installing anything when "
-                       "nvidia-smi -L lists no GPU). Downloads no model.")
+                       "4.57.6 and trl 0.22.2. It replaces the image's transformers, huggingface_hub and datasets "
+                       "with those pins (transformers 4.57.6, datasets 4.3.0, huggingface_hub below 1.0); pip check "
+                       "then flags the image's gradio, gradio-client and diffusers, which need a newer "
+                       "huggingface_hub. Its run items come after every apt, pip, git and download item of the same "
+                       "setup, so these pins win over a recipe's pip items. Needs a GPU session (it stops before "
+                       "installing any of its packages when nvidia-smi -L lists no GPU). Downloads no model.")
 
 
 def node_item(spec: str) -> GitItem:
