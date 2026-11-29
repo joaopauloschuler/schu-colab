@@ -322,7 +322,7 @@ class Session:
         return jobs.kill(self, id)
 
     def distill(self, script: str, args: Sequence[str] = (), id: str | None = None) -> JobStatus:
-        """Sync the shipped distillation scripts and start ``script`` (``prune`` or ``evaluate``) with ``args`` as a
+        """Sync the shipped distillation scripts and start ``script`` (``prune``, ``train`` or ``evaluate``) with ``args`` as a
         detached job; see :func:`schu_colab.distill.start`."""
         from schu_colab import distill
         return distill.start(self, script, list(args), id)

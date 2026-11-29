@@ -2,13 +2,15 @@
 
 This module imports only the standard library at the top: the argument parsers and the pure logic
 (held-out split, ShareGPT rows to chat messages, the block choice from a distance table, the layer
-count to remove, the per-layer config lists, parameter accounting) run without torch, so
-``schu-colab`` can check script arguments and print ``--help`` on a computer without torch. The
-functions that need torch, transformers or datasets import them when called.
+count to remove, the per-layer config lists, parameter accounting, the training schedule, batches,
+checkpoint names and the student-to-teacher hidden-state map) run without torch, so ``schu-colab`` can
+check script arguments and print ``--help`` on a computer without torch. The functions that need
+torch, transformers or datasets import them when called.
 
 - **Held-out rows**: the last :func:`held_out_count` rows of the dataset (in the order
   ``datasets.load_dataset`` gives them). ``prune`` measures on rows before them and ``evaluate`` reads
-  only them; a training script reads only the rows before them too.
+  only them; ``train`` trains only on the rows before them (and scores a few held-out rows, without
+  gradients, to log progress).
 - **Rows**: ShareGPT, a ``conversations`` list of ``{from, value}`` (``human``/``user``,
   ``gpt``/``assistant``, ``system``), become ``{"role", "content"}`` lists (:func:`to_messages`)
   rendered with the model's own chat template. A row that does not fit is skipped and counted.
@@ -43,6 +45,14 @@ PROMPTS = (
 PRECISIONS = ("fp32", "bf16", "fp16")
 #: How ``prune`` chooses the block.
 CHOICES = ("loss", "distance")
+#: Which hidden states ``train`` matches (:func:`hidden_pairs`).
+HIDDEN_STATES = ("boundary", "final", "all")
+#: Arguments a resumed training run must share with the run that wrote the checkpoint.
+RESUME_FIXED = ("teacher", "student", "data", "max_seq", "batch_tokens", "accumulate", "seed", "template_arg")
+#: Checkpoints ``train`` keeps.
+KEEP_CHECKPOINTS = 2
+#: Rows sorted by length together before they are packed into batches.
+WINDOW_ROWS = 4096
 #: End-of-turn tokens of common chat templates; with the tokenizer's eos token they close an assistant turn.
 END_OF_TURN = ("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "<|end_of_text|>", "</s>")
 
@@ -111,14 +121,28 @@ def parse_layer_range(text: str) -> tuple[int, int]:
     return start, end
 
 
-def _common(parser: argparse.ArgumentParser) -> None:
+def _positive_float(text: str) -> float:
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError(f"{value} is not above 0")
+    return value
+
+
+def _not_negative_float(text: str) -> float:
+    value = float(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{value} is less than 0")
+    return value
+
+
+def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
     parser.add_argument("--data", required=True, type=Path, metavar="DIR",
                         help="the dataset folder (datasets.load_dataset reads it) with a ShareGPT 'conversations' column: "
                              "a list of {from, value}")
     parser.add_argument("--max-seq", type=_positive, default=512, metavar="TOKENS",
                         help="cut each rendered conversation to this many tokens (default 512)")
-    parser.add_argument("--precision", choices=PRECISIONS, default="fp32",
-                        help="compute in float32 (default) or under 16-bit autocast; weights stay float32")
+    parser.add_argument("--precision", choices=PRECISIONS, default=precision,
+                        help=f"compute in float32 or under 16-bit autocast (default {precision}); weights stay float32")
     parser.add_argument("--template-arg", type=_template_arg, action="append", metavar="KEY=VALUE",
                         help="a keyword for the tokenizer's apply_chat_template (true/false/integers are typed), "
                              "e.g. enable_thinking=false; repeatable")
@@ -179,8 +203,91 @@ def evaluate_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _TrainParser(argparse.ArgumentParser):
+    """Checks that argparse cannot express: a budget is given, and a batch holds the longest row."""
+
+    def parse_known_args(self, args: Sequence[str] | None = None,  # type: ignore[override]
+                         namespace: argparse.Namespace | None = None) -> tuple[argparse.Namespace, list[str]]:
+        parsed, extra = super().parse_known_args(args, namespace)
+        if parsed.minutes is None and parsed.steps is None:
+            self.error("give the training budget: --minutes M, --steps N or both")
+        if parsed.batch_tokens < parsed.max_seq:
+            self.error(f"--batch-tokens {parsed.batch_tokens} is below --max-seq {parsed.max_seq}: a batch must hold "
+                       "the longest row")
+        return parsed, extra
+
+
+def train_parser() -> argparse.ArgumentParser:
+    """The arguments of ``train.py``."""
+    parser = _TrainParser(
+        prog="train.py",
+        description="Train every weight of a student (float32 weights and optimizer state, --precision autocast) to "
+                    "reproduce a frozen teacher on the dataset rows before the held-out tail: KL(teacher || student) "
+                    "of the next-token distributions over real tokens, the cosine distance between student and "
+                    "teacher hidden states at the layers prune.json's 'keep' maps, and optionally cross-entropy on "
+                    "the data. AdamW with warmup and a cosine decay over the budget (--minutes and/or --steps, "
+                    "whichever ends first), checkpoints every --save-minutes in OUT/checkpoints (the last 2 kept), "
+                    "--resume continues the newest. Ends with the student in OUT (save_pretrained, float32, with "
+                    "the tokenizer) and OUT/train.json.")
+    parser.add_argument("--teacher", required=True, type=Path, metavar="DIR", help="the teacher model folder")
+    parser.add_argument("--student", required=True, type=Path, metavar="DIR",
+                        help="the student model folder (prune's --out, with prune.json)")
+    parser.add_argument("--out", required=True, type=Path, metavar="DIR",
+                        help="where the trained student, train.json and checkpoints/ go")
+    budget = parser.add_argument_group("budget (at least one; training ends at whichever comes first)")
+    budget.add_argument("--minutes", type=_positive_float, metavar="M",
+                        help="wall-clock minutes of the training loop, evaluations and checkpoints included, "
+                             "loading excluded; a resumed run counts the minutes already trained")
+    budget.add_argument("--steps", type=_positive, metavar="N", help="optimizer steps in all")
+    batch = parser.add_argument_group("batches")
+    batch.add_argument("--batch-tokens", type=_positive, default=8192, metavar="TOKENS",
+                       help="padded tokens (rows x longest row) per micro-batch, rows of similar length together "
+                            "(default 8192); lower it on an out-of-memory error")
+    batch.add_argument("--accumulate", type=_positive, default=2, metavar="K",
+                       help="micro-batches per optimizer step (default 2)")
+    losses = parser.add_argument_group("losses")
+    losses.add_argument("--kl-weight", type=_not_negative_float, default=1.0, metavar="W",
+                        help="weight of KL(teacher || student), times temperature squared (default 1)")
+    losses.add_argument("--temperature", type=_positive_float, default=1.0, metavar="T",
+                        help="softmax temperature of both distributions in the KL term (default 1)")
+    losses.add_argument("--hidden-weight", type=_not_negative_float, default=1.0, metavar="W",
+                        help="weight of the hidden-state loss (default 1); 0 trains without it and without prune.json")
+    losses.add_argument("--hidden-states", choices=HIDDEN_STATES, default="boundary",
+                        help="which hidden states are matched: boundary (default: the state entering the first "
+                             "layer after each removed block, and the last layer's output), final (the last layer's "
+                             "output) or all (the state entering every student layer, and the last output)")
+    losses.add_argument("--ce-weight", type=_not_negative_float, default=0.0, metavar="W",
+                        help="weight of cross-entropy on the data (default 0: the teacher is the target; it is "
+                             "logged anyway)")
+    optimizer = parser.add_argument_group("optimizer")
+    optimizer.add_argument("--lr", type=_positive_float, default=5e-4, help="the peak learning rate (default 5e-4)")
+    optimizer.add_argument("--min-lr-ratio", type=_not_negative_float, default=0.1, metavar="R",
+                           help="the learning rate at the end of the budget, as a share of --lr (default 0.1)")
+    optimizer.add_argument("--warmup-steps", type=_not_negative, default=100, metavar="N",
+                           help="linear warmup over the first N steps (default 100)")
+    optimizer.add_argument("--weight-decay", type=_not_negative_float, default=0.0, metavar="W",
+                           help="AdamW weight decay (default 0)")
+    optimizer.add_argument("--clip", type=_positive_float, default=1.0, metavar="NORM",
+                           help="clip the gradient norm to NORM (default 1)")
+    progress = parser.add_argument_group("logging, evaluation and checkpoints")
+    progress.add_argument("--log-steps", type=_positive, default=25, metavar="N",
+                          help="one progress line every N steps (default 25)")
+    progress.add_argument("--eval-minutes", type=_positive_float, default=5.0, metavar="M",
+                          help="score the student on --eval-rows held-out rows every M minutes and at the end "
+                               "(default 5)")
+    progress.add_argument("--eval-rows", type=_positive, default=64, metavar="ROWS",
+                          help="the first ROWS held-out rows (default 64)")
+    progress.add_argument("--save-minutes", type=_positive_float, default=10.0, metavar="M",
+                          help="write a checkpoint every M minutes (default 10) and at the end")
+    progress.add_argument("--resume", action="store_true",
+                          help="continue from the newest checkpoint in OUT/checkpoints")
+    parser.add_argument("--seed", type=int, default=0, help="the seed of the row order (default 0)")
+    _common(parser, precision="bf16")
+    return parser
+
+
 #: The parser of each script, by the name ``schu-colab distill`` knows it under.
-PARSERS = {"prune": prune_parser, "evaluate": evaluate_parser}
+PARSERS = {"prune": prune_parser, "evaluate": evaluate_parser, "train": train_parser}
 
 
 # -- pure logic -------------------------------------------------------------------------------------
@@ -296,6 +403,115 @@ def parameter_report(total: int, embedding: int) -> dict[str, Any]:
             "embedding_share": round(embedding / total, 4) if total else 0.0}
 
 
+def hidden_pairs(keep: Sequence[int], teacher_layers: int, which: str = "boundary") -> list[tuple[int, int]]:
+    """``(student state, teacher state)`` pairs to match. State ``j`` of a model is the hidden state entering its
+    layer ``j``; state ``layers`` is the last layer's output. Student layer ``i`` is teacher layer ``keep[i]``, so
+    student state ``j`` corresponds to teacher state ``keep[j]``, and the last outputs correspond. ``boundary``:
+    the states entering the first student layer after each removed block (where the layers before it must
+    make up for the block) and the last outputs; ``final``: the last outputs; ``all``: every state but the
+    embeddings (state 0), and the last outputs."""
+    layers = len(keep)
+    if not keep or list(keep) != sorted(set(keep)) or keep[0] < 0 or keep[-1] >= teacher_layers:
+        raise ValueError(f"keep {list(keep)} is not an increasing list of layers of a {teacher_layers}-layer teacher")
+    if which not in HIDDEN_STATES:
+        raise ValueError(f"no hidden-state choice {which!r} (known: {', '.join(HIDDEN_STATES)})")
+    if which == "all":
+        inner = list(range(1, layers))
+    elif which == "boundary":
+        inner = [j for j in range(1, layers) if keep[j] != keep[j - 1] + 1]
+    else:
+        inner = []
+    return [(j, keep[j]) for j in inner] + [(layers, teacher_layers)]
+
+
+def lr_factor(step: int, progress: float, warmup_steps: int, min_ratio: float) -> float:
+    """The learning rate of optimizer step ``step`` (0-based) as a share of the peak: a linear warmup over
+    ``warmup_steps`` steps times a cosine from 1 down to ``min_ratio`` over ``progress`` (0 to 1, the share of
+    the budget used). With a time budget the progress is the elapsed share, so the decay follows the clock."""
+    warmup = min(1.0, (step + 1) / warmup_steps) if warmup_steps else 1.0
+    progress = min(max(progress, 0.0), 1.0)
+    return warmup * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+
+
+def budget_progress(step: int, seconds: float, steps: int | None, minutes: float | None) -> float:
+    """The share of the budget used after ``step`` optimizer steps and ``seconds`` of training: the larger of
+    the step share and the time share (the budget ends at whichever comes first)."""
+    shares = []
+    if steps is not None:
+        shares.append(step / steps)
+    if minutes is not None:
+        shares.append(seconds / (minutes * 60.0))
+    if not shares:
+        raise ValueError("no budget: give --minutes or --steps")
+    return max(shares)
+
+
+def pack_batches(lengths: Sequence[int], budget: int) -> list[list[int]]:
+    """Positions in ``lengths`` grouped into batches, longest rows first, each batch as many rows as fit with
+    rows x its longest row <= ``budget`` padded tokens (a row longer than ``budget`` gets a batch of its own)."""
+    order = sorted(range(len(lengths)), key=lambda position: (-lengths[position], position))
+    batches: list[list[int]] = []
+    for position in order:
+        if batches and (len(batches[-1]) + 1) * lengths[batches[-1][0]] <= budget:
+            batches[-1].append(position)
+        else:
+            batches.append([position])
+    return batches
+
+
+def epoch_batches(lengths: Sequence[int], budget: int, seed: int, epoch: int,
+                  window: int = WINDOW_ROWS) -> list[list[int]]:
+    """The batches of one epoch over the rows ``0..len(lengths)-1``: the rows shuffled with ``(seed, epoch)``, cut
+    into windows of ``window`` rows, each window packed by length (:func:`pack_batches`), and the batches of
+    every window shuffled together. The same arguments give the same batches, so a position in the list
+    marks where a resumed run goes on."""
+    generator = random.Random(f"{seed}/{epoch}")
+    order = list(range(len(lengths)))
+    generator.shuffle(order)
+    batches = []
+    for begin in range(0, len(order), window):
+        rows = order[begin:begin + window]
+        batches.extend([rows[position] for position in batch]
+                       for batch in pack_batches([lengths[row] for row in rows], budget))
+    generator.shuffle(batches)
+    return batches
+
+
+def checkpoint_name(step: int) -> str:
+    """The file name of the checkpoint after optimizer step ``step``."""
+    return f"step-{step:08d}.pt"
+
+
+def _checkpoint_step(name: str) -> int | None:
+    stem, dot, suffix = name.partition(".")
+    if dot and suffix == "pt" and stem.startswith("step-") and stem[5:].isdigit():
+        return int(stem[5:])
+    return None
+
+
+def checkpoints_by_step(names: Iterable[str]) -> list[str]:
+    """The complete checkpoint file names among ``names`` (partial ``.tmp`` files and others left out), oldest first."""
+    found = [name for name in names if _checkpoint_step(name) is not None]
+    return sorted(found, key=lambda name: _checkpoint_step(name) or 0)
+
+
+def stale_checkpoints(names: Iterable[str], keep: int = KEEP_CHECKPOINTS) -> list[str]:
+    """The checkpoint file names to delete so that the newest ``keep`` remain."""
+    ordered = checkpoints_by_step(names)
+    return ordered[:max(len(ordered) - keep, 0)]
+
+
+def resume_conflicts(saved: dict[str, Any], now: dict[str, Any]) -> list[str]:
+    """The :data:`RESUME_FIXED` arguments whose values differ between the checkpoint's run and this one."""
+    return [key for key in RESUME_FIXED if saved.get(key) != now.get(key)]
+
+
+def chunk_rows(vocabulary: int, elements: int = 1 << 26) -> int:
+    """Token positions per chunk of the logit losses so one float32 ``[chunk, vocabulary]`` tensor holds about
+    ``elements`` values (256 MiB by default), at least 16."""
+    return max(16, elements // max(vocabulary, 1))
+
+
 # -- torch, transformers, datasets (imported when called) -------------------------------------------
 
 def device() -> str:
@@ -343,6 +559,28 @@ def tokenize_row(tokenizer: Any, row: dict[str, Any], max_seq: int, kwargs: dict
     return tokens, text, messages
 
 
+def _tokenize_batch(batch: dict[str, list[Any]], tokenizer: Any, max_seq: int,
+                    kwargs: dict[str, Any]) -> dict[str, list[Any]]:
+    ids = []
+    for values in zip(*batch.values()):
+        try:
+            ids.append(tokenize_row(tokenizer, dict(zip(batch, values)), max_seq, kwargs)[0]["input_ids"])
+        except Exception:  # a row that is not ShareGPT, or a template that refuses its role order: length 0
+            ids.append([])
+    return {"input_ids": ids, "length": [len(found) for found in ids]}
+
+
+def tokenize_rows(rows: Any, indices: range, tokenizer: Any, max_seq: int, kwargs: dict[str, Any]) -> Any:
+    """The rows ``indices`` of the dataset ``rows`` as a dataset of ``input_ids`` and ``length`` (0 for a row
+    :func:`tokenize_row` refuses), one row each in the same order, made in parallel processes
+    (``datasets.map``, which caches the result for a later run)."""
+    subset = rows.select(indices)
+    return subset.map(_tokenize_batch, batched=True, batch_size=256, num_proc=min(8, os.cpu_count() or 1),
+                      remove_columns=subset.column_names,
+                      fn_kwargs={"tokenizer": tokenizer, "max_seq": max_seq, "kwargs": kwargs},
+                      desc="tokenizing")
+
+
 def decoder_layers(model: Any) -> tuple[str, Any]:
     """``(dotted name, module list)`` of the model's transformer layers: the ``nn.ModuleList`` with one entry
     per ``config.num_hidden_layers`` (the shortest name when there are several)."""
@@ -372,3 +610,24 @@ def end_markers(tokenizer: Any) -> list[str]:
     if tokenizer.eos_token:
         found.add(tokenizer.eos_token)
     return sorted(found, key=len, reverse=True)
+
+
+def reload_check(model: Any, folder: Any, samples: list[list[int]], where: str) -> dict[str, Any]:
+    """Load ``folder`` with AutoModelForCausalLM and compare it with ``model``: loading problems (missing,
+    unexpected or mismatched keys), whether every tensor of the state dicts is equal, and the largest logit
+    difference on ``samples``."""
+    import torch
+    from transformers import AutoModelForCausalLM
+    reloaded, info = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32, output_loading_info=True)
+    reloaded.to(where).eval()
+    problems = {key: [str(item) for item in value] for key, value in info.items() if value}
+    ours, theirs = model.state_dict(), reloaded.state_dict()
+    equal = ours.keys() == theirs.keys() and all(torch.equal(ours[key], theirs[key]) for key in ours)
+    difference = 0.0
+    with torch.no_grad():
+        for ids in samples:
+            batch = torch.tensor([ids], device=where)
+            difference = max(difference, float((model(input_ids=batch, use_cache=False).logits
+                                                - reloaded(input_ids=batch, use_cache=False).logits).abs().max()))
+    return {"loading_problems": problems, "state_dict_equal": equal, "max_logit_difference": difference,
+            "ok": not problems and equal}

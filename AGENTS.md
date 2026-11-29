@@ -100,17 +100,27 @@ schu-colab cost gpu1                                # hours, units, account bala
 schu-colab list                                     # "no sessions" when nothing is left
 ```
 
-(f) Prune a small language model (below 1B parameters) and compare it with the original on held-out rows:
+(f) Distil a small language model (below 1B parameters): prune a block of its layers, train the shorter
+model to reproduce the original, and compare them on held-out rows:
 
 ```bash
 schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml
-schu-colab distill gpu1 prune -- --help              # the script's arguments
+schu-colab distill gpu1 prune -- --help              # the script's arguments (also train, evaluate)
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-pruned
-schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/eval.json
+schu-colab distill gpu1 train --id train1 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 60
+schu-colab job wait gpu1 train1 --timeout 540        # repeat until it ends; job logs gpu1 train1 shows progress
+schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --data /content/data/FineTome-100k --out /content/students/eval.json
 ```
 
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
-reports are `OUT/prune.json` and the `--out` JSON of `evaluate` on the VM (`pull` them).
+reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`
+them). `train` writes a checkpoint to `OUT/checkpoints/` every `--save-minutes` (default 10); after a
+`job kill` or a crash, the same `distill ... train` line with `--resume` added continues it, the
+minutes already trained counted against `--minutes`. To keep the checkpoints if the VM is lost, copy them to the local computer:
+
+```bash
+schu-colab sync gpu1 smol-checkpoints /content/students/smol-distilled/checkpoints --back
+```
 
 ## Python API
 

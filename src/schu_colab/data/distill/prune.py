@@ -136,27 +136,6 @@ def encode_samples(tokenizer: Any, rows: Any, indices: list[int], max_seq: int,
     return samples, skipped
 
 
-def reload_check(model: Any, folder: Any, samples: list[list[int]], where: str) -> dict[str, Any]:
-    """Load ``folder`` with AutoModelForCausalLM and compare it with ``model``: loading problems (missing,
-    unexpected or mismatched keys), whether every tensor of the state dicts is equal, and the largest logit
-    difference on ``samples``."""
-    import torch
-    from transformers import AutoModelForCausalLM
-    reloaded, info = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32, output_loading_info=True)
-    reloaded.to(where).eval()
-    problems = {key: [str(item) for item in value] for key, value in info.items() if value}
-    ours, theirs = model.state_dict(), reloaded.state_dict()
-    equal = ours.keys() == theirs.keys() and all(torch.equal(ours[key], theirs[key]) for key in ours)
-    difference = 0.0
-    with torch.no_grad():
-        for ids in samples:
-            batch = torch.tensor([ids], device=where)
-            difference = max(difference, float((model(input_ids=batch, use_cache=False).logits
-                                                - reloaded(input_ids=batch, use_cache=False).logits).abs().max()))
-    return {"loading_problems": problems, "state_dict_equal": equal, "max_logit_difference": difference,
-            "ok": not problems and equal}
-
-
 def main(argv: list[str] | None = None) -> int:
     """Measure, choose, remove, save and check; see the module docstring."""
     args = lib.prune_parser().parse_args(argv)
@@ -225,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(args.out)
     tokenizer.save_pretrained(args.out)
-    check = reload_check(model, args.out, choose_samples[:4], where)
+    check = lib.reload_check(model, args.out, choose_samples[:4], where)
     report = {
         "model": str(args.model), "out": str(args.out), "layer_list": name,
         "layers_before": total_layers, "layers_after": len(keep), "keep": keep,

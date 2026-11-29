@@ -4,6 +4,7 @@ recipe, and the command with faked transfer and job functions. No torch here: th
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -20,6 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FOLDER = ROOT / "src" / "schu_colab" / "data" / "distill"
 lib = distill.script_library()
 PRUNE_ARGS = ["--model", "/content/models/M", "--data", "/content/data/D", "--out", "/content/students/S"]
+TRAIN_ARGS = ["--teacher", "/content/models/M", "--student", "/content/students/S", "--data", "/content/data/D",
+              "--out", "/content/students/T", "--minutes", "60"]
 
 
 # -- the scripts' standard-library part --------------------------------------------------------------
@@ -149,6 +152,129 @@ def test_parameter_report() -> None:
                                                "embedding_share": 0.25}
 
 
+# -- train: arguments and pure logic -----------------------------------------------------------------
+
+def test_train_arguments_and_defaults() -> None:
+    parsed = lib.train_parser().parse_args(TRAIN_ARGS)
+    assert (parsed.minutes, parsed.steps, parsed.batch_tokens, parsed.accumulate, parsed.precision, parsed.max_seq) == (
+        60.0, None, 8192, 2, "bf16", 512)
+    assert (parsed.kl_weight, parsed.temperature, parsed.hidden_weight, parsed.hidden_states, parsed.ce_weight) == (
+        1.0, 1.0, 1.0, "boundary", 0.0)
+    assert (parsed.lr, parsed.min_lr_ratio, parsed.warmup_steps, parsed.weight_decay, parsed.clip) == (
+        5e-4, 0.1, 100, 0.0, 1.0)
+    assert (parsed.save_minutes, parsed.eval_minutes, parsed.eval_rows, parsed.log_steps, parsed.resume) == (
+        10.0, 5.0, 64, 25, False)
+    steps_only = [word for word in TRAIN_ARGS if word not in ("--minutes", "60")] + ["--steps", "500"]
+    assert lib.train_parser().parse_args(steps_only).steps == 500
+    assert lib.train_parser().parse_args([*TRAIN_ARGS, "--resume", "--precision", "fp16"]).resume
+
+
+@pytest.mark.parametrize(("bad", "message"), [
+    (["--minutes", "0"], "is not above 0"),
+    (["--hidden-states", "middle"], "invalid choice"),
+    (["--batch-tokens", "256"], "--batch-tokens 256 is below --max-seq 512"),
+    (["--kl-weight", "-1"], "is less than 0"),
+    (["--precision", "fp8"], "invalid choice"),
+])
+def test_train_refuses_bad_arguments(bad: list[str], message: str) -> None:
+    with pytest.raises(SchuColabError, match=message):
+        distill.check_args("vm1", "train", [*TRAIN_ARGS, *bad])
+
+
+def test_train_needs_a_budget() -> None:
+    no_budget = [word for word in TRAIN_ARGS if word not in ("--minutes", "60")]
+    with pytest.raises(SchuColabError, match="give the training budget: --minutes M, --steps N or both") as error:
+        distill.check_args("vm1", "train", no_budget)
+    assert error.value.next_command == "schu-colab distill vm1 train -- --help"
+
+
+def test_the_schedule_warms_up_then_follows_the_budget_down() -> None:
+    assert lib.lr_factor(0, 0.0, 100, 0.1) == pytest.approx(0.01)
+    assert lib.lr_factor(99, 0.0, 100, 0.1) == pytest.approx(1.0)
+    assert lib.lr_factor(500, 0.5, 100, 0.1) == pytest.approx(0.55)
+    assert lib.lr_factor(500, 1.0, 100, 0.1) == pytest.approx(0.1)
+    assert lib.lr_factor(500, 1.7, 100, 0.1) == pytest.approx(0.1)  # past the budget: the floor
+    assert lib.lr_factor(0, 0.0, 0, 0.0) == 1.0
+    values = [lib.lr_factor(1000, share / 10, 100, 0.1) for share in range(11)]
+    assert values == sorted(values, reverse=True)
+
+
+def test_the_budget_is_the_larger_share_of_steps_and_time() -> None:
+    assert lib.budget_progress(50, 600, 100, None) == 0.5
+    assert lib.budget_progress(50, 600, None, 60) == pytest.approx(1 / 6)
+    assert lib.budget_progress(50, 1800, 100, 60) == 0.5
+    assert lib.budget_progress(10, 3600, 100, 60) == 1.0  # the clock ends it first
+    with pytest.raises(ValueError, match="no budget"):
+        lib.budget_progress(1, 1, None, None)
+
+
+def test_a_resumed_run_counts_the_time_already_trained() -> None:
+    saved_seconds = 40 * 60
+    assert lib.budget_progress(900, saved_seconds, None, 60) == pytest.approx(2 / 3)
+    assert lib.budget_progress(900, saved_seconds + 20 * 60, None, 60) == 1.0
+    fresh = lib.lr_factor(900, lib.budget_progress(900, saved_seconds, None, 60), 100, 0.1)
+    assert fresh == pytest.approx(0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * 2 / 3)))
+
+
+def test_batches_pack_rows_by_padded_token_budget() -> None:
+    lengths = [100, 400, 120, 390, 50, 512, 110]
+    batches = lib.pack_batches(lengths, 1024)
+    assert batches == [[5, 1], [3, 2], [6, 0, 4]]
+    for batch in batches:
+        assert len(batch) * max(lengths[position] for position in batch) <= 1024
+    assert sorted(position for batch in batches for position in batch) == list(range(len(lengths)))
+    assert lib.pack_batches([900, 10], 512) == [[0], [1]]  # an over-long row gets a batch of its own
+
+
+def test_epoch_batches_are_seeded_complete_and_differ_by_epoch() -> None:
+    lengths = [((index * 37) % 500) + 2 for index in range(1000)]
+    first = lib.epoch_batches(lengths, 2048, seed=0, epoch=0, window=256)
+    assert first == lib.epoch_batches(lengths, 2048, seed=0, epoch=0, window=256)
+    assert sorted(row for batch in first for row in batch) == list(range(1000))
+    assert all(len(batch) * max(lengths[row] for row in batch) <= 2048 for batch in first)
+    assert first != lib.epoch_batches(lengths, 2048, seed=0, epoch=1, window=256)
+    assert first != lib.epoch_batches(lengths, 2048, seed=1, epoch=0, window=256)
+
+
+def test_checkpoints_rotate_and_the_newest_complete_one_is_chosen() -> None:
+    assert lib.checkpoint_name(42) == "step-00000042.pt"
+    names = ["step-00000900.pt", "step-00000300.pt", "step-00001200.pt.tmp", "step-00000600.pt", "notes.txt",
+             "step-x.pt"]
+    assert lib.checkpoints_by_step(names) == ["step-00000300.pt", "step-00000600.pt", "step-00000900.pt"]
+    assert lib.stale_checkpoints(names) == ["step-00000300.pt"]
+    assert lib.stale_checkpoints(names, keep=1) == ["step-00000300.pt", "step-00000600.pt"]
+    assert lib.stale_checkpoints(["step-00000001.pt"]) == []
+    assert lib.checkpoints_by_step([lib.checkpoint_name(9), lib.checkpoint_name(10)])[-1] == "step-00000010.pt"
+
+
+def test_resume_refuses_changed_data_arguments_and_allows_a_new_budget() -> None:
+    saved = vars(lib.train_parser().parse_args(TRAIN_ARGS))
+    longer = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--minutes", "90", "--resume"]))
+    assert lib.resume_conflicts(saved, longer) == []
+    other = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--seed", "3", "--batch-tokens", "4096"]))
+    assert lib.resume_conflicts(saved, other) == ["batch_tokens", "seed"]
+
+
+def test_hidden_states_follow_the_kept_layers() -> None:
+    keep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]  # 12-19 removed of 30
+    assert lib.hidden_pairs(keep, 30) == [(12, 20), (22, 30)]
+    assert lib.hidden_pairs(keep, 30, "final") == [(22, 30)]
+    every = lib.hidden_pairs(keep, 30, "all")
+    assert every[0] == (1, 1) and (11, 11) in every and (12, 20) in every and every[-1] == (22, 30)
+    assert len(every) == 22
+    assert lib.hidden_pairs([0, 3, 4, 7], 9) == [(1, 3), (3, 7), (4, 9)]  # two removed blocks, the last layer too
+    assert lib.hidden_pairs([4, 5, 6], 7) == [(3, 7)]  # a block removed at the start has no state to match
+    for bad in ([], [3, 2], [0, 0, 1], [0, 9]):
+        with pytest.raises(ValueError, match="not an increasing list"):
+            lib.hidden_pairs(bad, 9)
+
+
+def test_logit_chunks_bound_the_float32_temporaries() -> None:
+    assert lib.chunk_rows(49_152) == 1365
+    assert lib.chunk_rows(151_936) == 441
+    assert lib.chunk_rows(10 ** 9) == 16
+
+
 # -- the recipe -------------------------------------------------------------------------------------
 
 def test_the_smollm2_recipe_lays_out_the_model_and_the_dataset() -> None:
@@ -238,12 +364,21 @@ def test_bad_script_arguments_fail_before_anything_runs(fake_vm: dict[str, Any],
     document = json.loads(capsys.readouterr().out)
     assert "the following arguments are required: --out, --data" in document["error"]
     assert document["next"] == "schu-colab distill vm1 prune -- --help" and set(fake_vm) == {"parses"}
-    assert cli.main(["distill", "vm1", "train", "--", "--help"]) == 2 and set(fake_vm) == {"parses"}
+    assert cli.main(["distill", "vm1", "tune", "--", "--help"]) == 2 and set(fake_vm) == {"parses"}
 
 
 def test_the_session_api_starts_the_same_job(fake_vm: dict[str, Any]) -> None:
     from schu_colab.ssh import Session
     job = Session("vm1").distill("prune", PRUNE_ARGS, id="p1")
     assert job.id == "p1" and fake_vm["start"][0][2].endswith("/prune.py")
-    with pytest.raises(SchuColabError, match="no distill script 'train'"):
-        Session("vm1").distill("train")
+    with pytest.raises(SchuColabError, match="no distill script 'tune'"):
+        Session("vm1").distill("tune")
+
+
+def test_distill_starts_train_with_its_arguments(fake_vm: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["distill", "vm1", "train", "--id", "t1", "--json", "--", *TRAIN_ARGS, "--resume"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["ok"] and document["id"] == "t1" and document["out"] == "/content/students/T"
+    assert fake_vm["start"][0] == ["python3", "-u", f"{distill.REMOTE_DIR}/train.py", *TRAIN_ARGS, "--resume"]
+    assert cli.main(["distill", "vm1", "train", "--", "--help"]) == 0
+    assert "usage: train.py" in capsys.readouterr().out and set(fake_vm) == {"parses", "sync", "start"}
