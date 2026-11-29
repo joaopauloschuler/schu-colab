@@ -1,0 +1,339 @@
+"""Shared parts of the distillation scripts that ``schu-colab distill`` runs on a Colab VM.
+
+This module imports only the standard library at the top: the argument parsers and the pure logic
+(held-out split, ShareGPT rows to chat messages, the block choice from a distance table, the layer
+count to remove, the per-layer config lists, parameter accounting) run without torch, so
+``schu-colab`` can check script arguments and print ``--help`` on a computer without torch. The
+functions that need torch, transformers or datasets import them when called.
+
+- **Held-out rows**: the last :func:`held_out_count` rows of the dataset (in the order
+  ``datasets.load_dataset`` gives them). ``prune`` measures on rows before them and ``evaluate`` reads
+  only them; a training script reads only the rows before them too.
+- **Rows**: ShareGPT, a ``conversations`` list of ``{from, value}`` (``human``/``user``,
+  ``gpt``/``assistant``, ``system``), become ``{"role", "content"}`` lists (:func:`to_messages`)
+  rendered with the model's own chat template. A row that does not fit is skipped and counted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import random
+import time
+from collections.abc import Iterable, Sequence
+from pathlib import Path
+from typing import Any
+
+#: Rows at the end of the dataset that measurement and training never read.
+HELD_OUT_ROWS = 1000
+#: The share of the dataset the held-out tail may take at most (a small dataset keeps most rows).
+HELD_OUT_SHARE = 0.1
+#: ShareGPT speaker names and the chat roles they become.
+ROLES = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant",
+         "system": "system", "chatgpt": "assistant", "bing": "assistant", "bard": "assistant"}
+#: The chat prompts ``evaluate`` answers with every model (greedy decoding).
+PROMPTS = (
+    "What is the capital of France?",
+    "Write a Python function that returns the factorial of n.",
+    "Explain photosynthesis in two sentences.",
+    "Give three tips for staying focused while studying.",
+    "Translate into Spanish: Good morning, how are you?",
+)
+PRECISIONS = ("fp32", "bf16", "fp16")
+
+
+def offline() -> None:
+    """Make Hugging Face libraries read only local folders (no Hub calls, no token)."""
+    for name in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        os.environ.setdefault(name, "1")
+
+
+def say(text: str) -> None:
+    """One progress line on stdout, flushed (the job log shows it at once)."""
+    print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
+
+
+# -- arguments --------------------------------------------------------------------------------------
+
+def _template_arg(text: str) -> tuple[str, Any]:
+    key, sep, value = text.partition("=")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError(f"{text!r} is not KEY=VALUE")
+    lowered = value.lower()
+    if lowered in ("true", "false"):
+        return key, lowered == "true"
+    try:
+        return key, int(value)
+    except ValueError:
+        return key, value
+
+
+def template_kwargs(pairs: Iterable[tuple[str, Any]] | None) -> dict[str, Any]:
+    """The ``--template-arg`` pairs as keyword arguments of ``apply_chat_template``."""
+    return dict(pairs or ())
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not 1 or more")
+    return value
+
+
+def _not_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{value} is less than 0")
+    return value
+
+
+def _fraction(text: str) -> float:
+    value = float(text)
+    if not 0 < value < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not between 0 and 1")
+    return value
+
+
+def parse_layer_range(text: str) -> tuple[int, int]:
+    """``A-B`` (0-based, both included) as ``(A, B)``; a single ``A`` is ``(A, A)``."""
+    first, sep, last = text.partition("-")
+    try:
+        start, end = int(first), int(last) if sep else int(first)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a layer range like 12-19") from None
+    if start < 0 or end < start:
+        raise argparse.ArgumentTypeError(f"{text!r}: the range must be A-B with 0 <= A <= B")
+    return start, end
+
+
+def _common(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--data", required=True, type=Path, metavar="DIR",
+                        help="the dataset folder (datasets.load_dataset reads it) with a ShareGPT 'conversations' column: "
+                             "a list of {from, value}")
+    parser.add_argument("--max-seq", type=_positive, default=512, metavar="TOKENS",
+                        help="cut each rendered conversation to this many tokens (default 512)")
+    parser.add_argument("--precision", choices=PRECISIONS, default="fp32",
+                        help="compute in float32 (default) or under 16-bit autocast; weights stay float32")
+    parser.add_argument("--template-arg", type=_template_arg, action="append", metavar="KEY=VALUE",
+                        help="a keyword for the tokenizer's apply_chat_template (true/false/integers are typed), "
+                             "e.g. enable_thinking=false; repeatable")
+
+
+def prune_parser() -> argparse.ArgumentParser:
+    """The arguments of ``prune.py``."""
+    parser = argparse.ArgumentParser(
+        prog="prune.py",
+        description="Remove one contiguous block of transformer layers from a causal language model and save the "
+                    "shorter model and its tokenizer (save_pretrained, float32) with prune.json. Without --layers, "
+                    "the block is the one whose input and output hidden states (last token, over --samples rows "
+                    "before the held-out tail) have the smallest mean angular distance, arccos(cos)/pi; the first "
+                    "--keep-first and the last --keep-last layers are never removed.")
+    parser.add_argument("--model", required=True, type=Path, metavar="DIR", help="the model folder (the teacher)")
+    parser.add_argument("--out", required=True, type=Path, metavar="DIR", help="where the pruned model goes")
+    how = parser.add_mutually_exclusive_group()
+    how.add_argument("--fraction", type=_fraction, default=0.25,
+                     help="the share of layers to remove, rounded to the nearest count, a half up (default 0.25)")
+    how.add_argument("--remove", type=_positive, metavar="N", help="remove N layers")
+    how.add_argument("--layers", type=parse_layer_range, metavar="A-B",
+                     help="remove exactly layers A..B (0-based, both included); distances are still measured")
+    parser.add_argument("--samples", type=_positive, default=256, help="rows measured (default 256)")
+    parser.add_argument("--keep-first", type=_not_negative, default=4, metavar="K",
+                        help="never remove the first K layers (default 4)")
+    parser.add_argument("--keep-last", type=_positive, default=1, metavar="K",
+                        help="never remove the last K layers (default 1, at least 1)")
+    parser.add_argument("--seed", type=int, default=0, help="the seed of the row sample (default 0)")
+    _common(parser)
+    return parser
+
+
+def evaluate_parser() -> argparse.ArgumentParser:
+    """The arguments of ``evaluate.py``."""
+    parser = argparse.ArgumentParser(
+        prog="evaluate.py",
+        description="Score one or more causal language models on the held-out tail of a chat dataset: mean token "
+                    "cross-entropy and perplexity over every token of each rendered conversation and over the "
+                    "tokens of its assistant messages, the token counts, seconds and parameter counts, and the "
+                    "greedy answers to a fixed set of chat prompts. Writes --out (JSON) and prints a table.")
+    parser.add_argument("--model", required=True, action="append", type=Path, metavar="DIR",
+                        help="a model folder (repeat for several; the first is the reference in the table)")
+    parser.add_argument("--out", required=True, type=Path, metavar="FILE.json", help="the report file")
+    parser.add_argument("--rows", type=_positive, default=200,
+                        help="score the first ROWS held-out rows (default 200)")
+    parser.add_argument("--max-new-tokens", type=_positive, default=96, metavar="TOKENS",
+                        help="the answer length cap of each prompt (default 96)")
+    _common(parser)
+    return parser
+
+
+#: The parser of each script, by the name ``schu-colab distill`` knows it under.
+PARSERS = {"prune": prune_parser, "evaluate": evaluate_parser}
+
+
+# -- pure logic -------------------------------------------------------------------------------------
+
+def held_out_count(total: int) -> int:
+    """How many rows at the end of a ``total``-row dataset are held out."""
+    return min(HELD_OUT_ROWS, int(total * HELD_OUT_SHARE))
+
+
+def split_rows(total: int) -> tuple[range, range]:
+    """``(train, held_out)`` row index ranges of a ``total``-row dataset; held-out is the tail."""
+    cut = total - held_out_count(total)
+    return range(0, cut), range(cut, total)
+
+
+def sample_rows(rows: range, count: int, seed: int) -> list[int]:
+    """``count`` row indices drawn from ``rows`` with ``seed`` (all of them when there are fewer), sorted."""
+    if count >= len(rows):
+        return list(rows)
+    return sorted(random.Random(seed).sample(rows, count))
+
+
+def to_messages(row: dict[str, Any]) -> list[dict[str, str]]:
+    """The chat messages of a ShareGPT row (a ``conversations`` list of ``{from, value}``) as ``{"role",
+    "content"}``; turns with an unknown speaker or empty text are left out. A row without such a list, or
+    with no message left, raises ``ValueError``."""
+    value = row.get("conversations")
+    if not isinstance(value, (list, tuple)) or not all(isinstance(turn, dict) and "from" in turn for turn in value):
+        raise ValueError(f"the row has no 'conversations' list of {{from, value}} (its keys: {', '.join(map(str, row))})")
+    messages = []
+    for turn in value:
+        role, text = ROLES.get(str(turn.get("from")).lower()), turn.get("value")
+        if role and isinstance(text, str) and text.strip():
+            messages.append({"role": role, "content": text})
+    if not messages:
+        raise ValueError("the row holds no message with text")
+    return messages
+
+
+def content_spans(text: str, messages: Sequence[dict[str, str]], role: str = "assistant") -> list[tuple[int, int]]:
+    """The character spans in the rendered ``text`` of the ``role`` messages' contents, found in order (a
+    content the template changed, so it is not found as it is, gets no span)."""
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for message in messages:
+        content = message["content"].strip()
+        found = text.find(content, position) if content else -1
+        if found < 0:
+            continue
+        position = found + len(content)
+        if message["role"] == role:
+            spans.append((found, position))
+    return spans
+
+
+def mask_from_offsets(offsets: Sequence[tuple[int, int]], spans: Sequence[tuple[int, int]]) -> list[bool]:
+    """Per token (``(start, end)`` character offsets), whether it starts inside one of ``spans``."""
+    return [any(start <= begin < end for start, end in spans) and finish > begin for begin, finish in offsets]
+
+
+def remove_count(layers: int, fraction: float | None = None, remove: int | None = None) -> int:
+    """How many of ``layers`` layers to remove: ``remove``, or ``fraction`` of them rounded to the nearest
+    count (a half rounds up, so 25 % of 30 is 8)."""
+    count = remove if remove is not None else math.floor(layers * (fraction or 0.0) + 0.5)
+    if not 1 <= count < layers:
+        raise ValueError(f"removing {count} of {layers} layers leaves no model; choose 1 to {layers - 1}")
+    return count
+
+
+def candidate_starts(layers: int, count: int, keep_first: int, keep_last: int) -> list[int]:
+    """The first layer of every block of ``count`` layers that spares the first ``keep_first`` and the last
+    ``keep_last`` layers."""
+    return list(range(keep_first, layers - keep_last - count + 1))
+
+
+def choose_block(distances: dict[int, float], layers: int, count: int, keep_first: int, keep_last: int) -> int:
+    """The start of the allowed block (:func:`candidate_starts`) with the smallest distance (the earliest on a tie)."""
+    allowed = [start for start in candidate_starts(layers, count, keep_first, keep_last) if start in distances]
+    if not allowed:
+        raise ValueError(f"no block of {count} layers fits between the first {keep_first} and the last {keep_last} "
+                         f"of {layers}; lower --keep-first or the count")
+    return min(allowed, key=lambda start: (distances[start], start))
+
+
+def shorten_config(values: dict[str, Any], layers: int, keep: Sequence[int]) -> dict[str, Any]:
+    """The config entries to change when only the layers ``keep`` (indices) of ``layers`` remain: the layer
+    count and every list with one entry per layer (``layer_types`` and the like), cut to the kept layers."""
+    changed: dict[str, Any] = {}
+    for key, value in values.items():
+        if isinstance(value, (list, tuple)) and len(value) == layers and key != "num_hidden_layers":
+            changed[key] = type(value)(value[index] for index in keep)
+    changed["num_hidden_layers"] = len(keep)
+    return changed
+
+
+def parameter_report(total: int, embedding: int) -> dict[str, Any]:
+    """Parameter counts as the reports give them: total, embedding (input and, when not tied, output),
+    the rest, and the embedding share."""
+    return {"total": total, "embedding": embedding, "non_embedding": total - embedding,
+            "embedding_share": round(embedding / total, 4) if total else 0.0}
+
+
+# -- torch, transformers, datasets (imported when called) -------------------------------------------
+
+def device() -> str:
+    """``cuda`` when a GPU is there, else ``cpu``."""
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def autocast(precision: str, where: str) -> Any:
+    """The autocast context of ``precision`` (a no-op for ``fp32``)."""
+    import contextlib
+
+    import torch
+    if precision == "fp32":
+        return contextlib.nullcontext()
+    return torch.autocast(where, dtype=torch.bfloat16 if precision == "bf16" else torch.float16)
+
+
+def load_model(folder: Path, where: str) -> tuple[Any, Any]:
+    """``(model, tokenizer)`` from ``folder``, the model in float32 on ``where``, in eval mode."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(folder)
+    model = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32).to(where)
+    model.eval()
+    return model, tokenizer
+
+
+def open_dataset(folder: Path) -> Any:
+    """The ``train`` split (or the first) of the dataset in ``folder`` (``datasets.load_dataset`` on the folder)."""
+    import datasets
+    found = datasets.load_dataset(str(folder))
+    return found["train"] if "train" in found else found[next(iter(found))]
+
+
+def tokenize_row(tokenizer: Any, row: dict[str, Any], max_seq: int, kwargs: dict[str, Any],
+                 offsets: bool = False) -> tuple[dict[str, Any], str, list[dict[str, str]]]:
+    """``(tokens, text, messages)`` of one row: its messages rendered with the chat template (which holds any
+    special tokens) and cut to ``max_seq`` tokens. A row that does not fit raises ``ValueError`` (or the
+    template's own error)."""
+    messages = to_messages(row)
+    text = tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+    tokens = tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_seq,
+                       return_offsets_mapping=offsets)
+    return tokens, text, messages
+
+
+def decoder_layers(model: Any) -> tuple[str, Any]:
+    """``(dotted name, module list)`` of the model's transformer layers: the ``nn.ModuleList`` with one entry
+    per ``config.num_hidden_layers`` (the shortest name when there are several)."""
+    import torch
+    layers = model.config.num_hidden_layers
+    found = [(name, module) for name, module in model.named_modules()
+             if isinstance(module, torch.nn.ModuleList) and len(module) == layers]
+    if not found:
+        raise ValueError(f"no nn.ModuleList of {layers} layers (config.num_hidden_layers) in the model")
+    return min(found, key=lambda pair: (pair[0].count("."), pair[0]))
+
+
+def count_parameters(model: Any) -> dict[str, Any]:
+    """:func:`parameter_report` of ``model`` (each tensor counted once, so tied embeddings count once)."""
+    total = sum(parameter.numel() for parameter in model.parameters())
+    tensors = {id(model.get_input_embeddings().weight): model.get_input_embeddings().weight.numel()}
+    output = model.get_output_embeddings()
+    if output is not None:
+        tensors.setdefault(id(output.weight), output.weight.numel())
+    return parameter_report(total, sum(tensors.values()))

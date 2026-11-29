@@ -516,5 +516,47 @@ PRESET` shows one, `--json` gives `{"command": "presets", "ok": true, "presets":
 "options", "items"}]}`. It needs no session and runs nothing. In Python:
 `Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")])` returns a `SetupReport`.
 
+## Distilling small language models
+
+`schu-colab distill` runs shipped scripts on a GPU session to make a smaller student from a causal
+language model below 1B parameters: the teacher with a block of its transformer layers removed. They use
+the Colab image's PyTorch, transformers and datasets, read models and data from local folders made by
+`setup` (no Hub calls), and run as detached jobs.
+
+```bash
+schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml   # /content/models/SmolLM2-135M-Instruct, /content/data/FineTome-100k
+schu-colab distill gpu1 prune -- --help                    # the script's arguments, printed here
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-pruned
+schu-colab distill gpu1 evaluate --id eval1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/eval.json
+schu-colab job wait gpu1 eval1
+schu-colab pull gpu1 /content/students/eval.json
+```
+
+`distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
+checks ARGS with the script's own parser here, and starts the job (id `SCRIPT-HHMMSS-xxxx` by default;
+`job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
+`-- --help` prints the script's arguments and starts nothing. The dataset holds ShareGPT rows (a
+`conversations` list of `{from, value}`), rendered with each model's chat template; its last 1000 rows
+(at most a tenth of it) are held out: `prune` never reads them, `evaluate` reads only them.
+
+- `prune` removes `--fraction` (default 0.25, rounded to the nearest count, a half up: 30 layers lose 8)
+  or `--remove N` layers as one contiguous block. For every block of that length it measures the mean
+  angular distance, `arccos(cos)/pi`, between the last token's hidden state entering the block and
+  leaving it, over `--samples` rows (default 256), and removes the block with the smallest one, never
+  touching the first `--keep-first` (default 4) or the last `--keep-last` (default 1) layers.
+  `--layers A-B` removes that block instead. It saves the model (float32) and tokenizer with
+  `save_pretrained`, loadable with `AutoModelForCausalLM` and no custom code, after updating
+  `num_hidden_layers` and every per-layer config list (such as `layer_types`), and writes `prune.json`:
+  the distance of every block, the chosen one, the layer and parameter counts before and after, and a
+  check that the saved folder reloads with the same loss.
+- `evaluate` scores each `--model` on the first `--rows` (default 200) held-out rows: mean next-token
+  cross-entropy and perplexity over all tokens and over the tokens of assistant messages, token counts,
+  parameter counts and seconds, plus greedy answers to five fixed chat prompts. It writes `--out` (JSON)
+  and prints a table.
+
+Both take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32; weights stay float32)
+and `--template-arg KEY=VALUE` for the chat template (such as `enable_thinking=false`). In Python:
+`Session(NAME).distill("prune", [...args], id=None)` returns the job's `JobStatus`.
+
 Every command accepts `--json` and prints one JSON document. Every error ends with the next
 command to run. `schu-colab --version` prints the version.

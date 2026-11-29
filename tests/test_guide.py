@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from schu_colab import cli, presets
+from schu_colab import cli, distill, presets
 from schu_colab.guide import guide_text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,7 +23,7 @@ def test_root_agents_md_is_the_shipped_guide() -> None:
 
 
 def test_the_guide_is_package_data_and_readme_points_to_it() -> None:
-    assert 'schu_colab = ["data/AGENTS.md"]' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'schu_colab = ["data/AGENTS.md", ' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "AGENTS.md" in readme and "schu-colab guide" in readme
 
@@ -48,13 +48,15 @@ def command_lines(text: str) -> list[str]:
 def assert_parses(lines: list[str]) -> None:
     parser = cli.build_parser()
     for line in lines:
-        own, _ = cli.split_command(shlex.split(line)[1:])
+        own, passed = cli.split_command(shlex.split(line)[1:])
         args, extra = parser.parse_known_args(own)
         assert not extra or (getattr(args, "positional_tail", None)
                              and not any(word.startswith("-") for word in extra)), line
         if args.command == "setup":
             for name in args.preset or []:
                 presets.registered(name)  # --preset has no argparse choices: a misspelled name raises here
+        if args.command == "distill" and "--help" not in passed:
+            distill.check_args(args.name, args.script, passed)  # the script's own arguments
 
 
 def test_every_command_line_in_the_guide_parses() -> None:
@@ -68,4 +70,12 @@ def test_every_command_line_of_the_readme_lan_walkthrough_parses() -> None:
     section = readme.split(WALKTHROUGH, 1)[1].split("\n### ", 1)[0]
     lines = command_lines(section)
     assert [line.split()[1] for line in lines] == ["new", "setup", "setup", "serve", "forward", "forward", "stop", "cost"]
+    assert_parses(lines)
+
+
+def test_every_command_line_of_the_readme_distill_section_parses() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## Distilling small language models", 1)[1].split("\n## ", 1)[0]
+    lines = command_lines(section)
+    assert [line.split()[1] for line in lines] == ["setup", "distill", "distill", "distill", "job", "pull"]
     assert_parses(lines)

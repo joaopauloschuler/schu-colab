@@ -100,6 +100,18 @@ schu-colab cost gpu1                                # hours, units, account bala
 schu-colab list                                     # "no sessions" when nothing is left
 ```
 
+(f) Prune a small language model (below 1B parameters) and compare it with the original on held-out rows:
+
+```bash
+schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml
+schu-colab distill gpu1 prune -- --help              # the script's arguments
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-pruned
+schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/eval.json
+```
+
+`distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
+reports are `OUT/prune.json` and the `--out` JSON of `evaluate` on the VM (`pull` them).
+
 ## Python API
 
 ```python
