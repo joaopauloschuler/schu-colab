@@ -59,7 +59,7 @@ curl -s http://127.0.0.1:8188/system_stats
 open the service through this computer: the port is then unprotected (ComfyUI has no login), the
 command prints a warning and the URLs, and `forward NAME PORT --cancel` undoes it. Use it only when
 the user asks for it; README.md, "Reaching a forwarded service from another computer on the local network", walks
-through it, a VirtualBox NAT guest and a firewall included. On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
+through it, a VirtualBox NAT guest included. On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
 (`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; `dest`
 gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
 unpacked into `dest`) and `run`, an optional one-line `description` and `apt_recommends: true` (install

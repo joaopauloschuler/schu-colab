@@ -53,5 +53,5 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   (none when all are), not of all seven.
 - [x] **Step 17 — LAN walkthrough for ComfyUI.** README: a numbered walkthrough (session, `setup --preset
   comfyui` with a model recipe, `serve --bind 0.0.0.0`, finding the address, curl checks, the other
-  computer, cancel, stop) and the steps for a VirtualBox NAT guest (port-forward rule, bridged adapter)
-  and for ufw/firewalld; AGENTS.md points to it; `tests/test_guide.py` parses the walkthrough's commands.
+  computer, cancel, stop) and the steps for a VirtualBox NAT guest (port-forward rule, bridged adapter);
+  AGENTS.md points to it; `tests/test_guide.py` parses the walkthrough's commands.

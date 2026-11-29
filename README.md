@@ -310,8 +310,8 @@ check or change that. The command prints this warning (and `--json` carries it i
    `schu-colab forward comfy1 --list` shows `0.0.0.0:8188 -> VM 127.0.0.1:8188`.
 
 6. On the other computer, open `http://192.168.1.20:8188/` in a browser (this computer's address
-   from step 4). When it does not load while step 5 worked, the network or a firewall stops it: see
-   the next section.
+   from step 4). When it does not load while step 5 worked, the network or a firewall stops it; when
+   this computer is a virtual machine, see the next section.
 
 7. Between uses, `schu-colab keepalive comfy1` keeps the kernel active (browser traffic goes over
    SSH, which Colab does not count as activity); it also keeps the session billing. It does not keep
@@ -342,7 +342,7 @@ check or change that. The command prints this warning (and `--json` carries it i
    schu-colab cost comfy1
    ```
 
-### When this computer is itself a virtual machine or behind a firewall
+### When this computer is itself a virtual machine
 
 The other computer reaches the forward only when this computer is reachable at ADDRESS. A VM guest
 behind NAT or a container is not, without a port-forward rule or bridged networking.
@@ -370,38 +370,12 @@ In the VirtualBox window the same rule is under Settings → Network → Adapter
 → Advanced → Port Forwarding. VirtualBox delivers the connections to the guest's NAT address,
 10.0.2.15, not to its 127.0.0.1, so the guest's forward must listen there: `--bind 0.0.0.0` or
 `--bind 10.0.2.15`; the default 127.0.0.1 is not reached by the rule. The other computer then opens
-`http://192.168.1.10:8188/`, the VirtualBox host's address on the network, not the guest's. The
-host's own firewall must allow incoming TCP port 8188; limit that rule to the local network
-(192.168.1.0/24 here).
+`http://192.168.1.10:8188/`, the VirtualBox host's address on the network, not the guest's.
 
 **VirtualBox, option B: a bridged adapter.** Settings → Network → Adapter 1 → Attached to: Bridged
 Adapter, Name: the host's network interface (or, powered off, `VBoxManage modifyvm "VM NAME" --nic1
 bridged --bridgeadapter1 HOST-INTERFACE`). The guest then gets its own address on the network
 (`ip -4 -br addr` shows it), and the walkthrough applies as written, with that address.
-
-**A firewall on this computer.** With ufw (Ubuntu), see whether it is active and what it allows, open
-TCP 8188 to the local network only (`192.168.1.0/24` here: the network's address and prefix from
-`ip -4 -br addr`), and delete the rule when done:
-
-```bash
-sudo ufw status verbose
-sudo ufw allow from 192.168.1.0/24 to any port 8188 proto tcp
-sudo ufw delete allow from 192.168.1.0/24 to any port 8188 proto tcp
-```
-
-In a VirtualBox NAT guest the connections of option A arrive on the NAT interface (the one
-`ip -4 -br addr` shows with 10.0.2.15, `enp0s3` here) from the NAT gateway 10.0.2.2 (the `default
-via` of `ip route`), so the guest rule names those instead of the network:
-
-```bash
-sudo ufw allow in on enp0s3 from 10.0.2.2 to any port 8188 proto tcp
-sudo ufw delete allow in on enp0s3 from 10.0.2.2 to any port 8188 proto tcp
-```
-
-With firewalld, `sudo firewall-cmd --get-active-zones` names the zone of the interface, and `sudo
-firewall-cmd --zone=ZONE --add-port=8188/tcp` opens the port in that zone (without `--zone`, in the
-default zone) until the next reload or reboot; `sudo firewall-cmd --zone=ZONE --remove-port=8188/tcp`
-closes it. schu-colab itself changes none of this.
 
 ### Without `--bind`: an ssh forward from the other computer
 
