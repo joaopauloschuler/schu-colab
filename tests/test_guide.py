@@ -35,11 +35,18 @@ def test_guide_prints_it(capsys: pytest.CaptureFixture[str]) -> None:
     assert json.loads(capsys.readouterr().out) == {"command": "guide", "ok": True, "text": guide_text()}
 
 
-def test_every_command_line_in_the_guide_parses() -> None:
+WALKTHROUGH = "### Walkthrough: ComfyUI on a Colab VM, opened from another computer on the local network"
+
+
+def command_lines(text: str) -> list[str]:
+    """The ``schu-colab ...`` lines of the ```bash blocks of ``text`` (indented blocks of list items too), comments cut."""
+    blocks = re.findall(r"^( *)```bash\n(.*?)^\1```", text, re.MULTILINE | re.DOTALL)
+    lines = (line.strip() for _, block in blocks for line in block.splitlines())
+    return [line.split("  #")[0] for line in lines if line.startswith("schu-colab ")]
+
+
+def assert_parses(lines: list[str]) -> None:
     parser = cli.build_parser()
-    blocks = "\n".join(re.findall(r"^```bash\n(.*?)^```", guide_text(), re.MULTILINE | re.DOTALL))
-    lines = [line.split("  #")[0] for line in blocks.splitlines() if line.startswith("schu-colab ")]
-    assert len(lines) >= 15
     for line in lines:
         own, _ = cli.split_command(shlex.split(line)[1:])
         args, extra = parser.parse_known_args(own)
@@ -47,3 +54,17 @@ def test_every_command_line_in_the_guide_parses() -> None:
         if args.command == "setup":
             for name in args.preset or []:
                 presets.registered(name)  # --preset has no argparse choices: a misspelled name raises here
+
+
+def test_every_command_line_in_the_guide_parses() -> None:
+    lines = command_lines(guide_text())
+    assert len(lines) >= 15
+    assert_parses(lines)
+
+
+def test_every_command_line_of_the_readme_lan_walkthrough_parses() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split(WALKTHROUGH, 1)[1].split("\n### ", 1)[0]
+    lines = command_lines(section)
+    assert [line.split()[1] for line in lines] == ["new", "setup", "setup", "serve", "forward", "stop", "cost"]
+    assert_parses(lines)
