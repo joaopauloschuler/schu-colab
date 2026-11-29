@@ -336,7 +336,13 @@ def main(argv: list[str] | None = None) -> int:
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
+    rows, layout = lib.open_rows(args)
+    train, held_out = lib.split_rows(len(rows))
+    if not held_out:
+        raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows")
+    lib.check_run(args.student, args.data, layout, args.max_rows)
     record = json.loads(json.dumps(vars(args), default=str))
+    record.update(format=layout.format, column=layout.column)
     folder = args.out / "checkpoints"
     existing = lib.checkpoints_by_step(path.name for path in folder.iterdir()) if folder.is_dir() else []
     if args.resume and not existing:
@@ -355,10 +361,6 @@ def main(argv: list[str] | None = None) -> int:
     for name in lib.partial_checkpoints(path.name for path in folder.iterdir()) if folder.is_dir() else ():
         (folder / name).unlink()
 
-    rows, layout = lib.open_rows(args)
-    train, held_out = lib.split_rows(len(rows))
-    if not held_out:
-        raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows")
     lib.say(f"loading the teacher {args.teacher} and the student {args.student} on {where}")
     teacher, teacher_tokenizer = lib.load_model(args.teacher, where)
     teacher.requires_grad_(False)
@@ -377,22 +379,25 @@ def main(argv: list[str] | None = None) -> int:
     scaler = torch.amp.GradScaler(where, enabled=args.precision == "fp16")
 
     lib.say(f"models ready after {time.monotonic() - began:.0f} s; tokenizing the training rows")
-    tokenized = lib.tokenize_rows(rows, train, tokenizer, layout, args.max_seq, kwargs)
-    all_lengths = tokenized.select_columns(["length"])[:]["length"]
-    usable = [index for index, length in enumerate(all_lengths) if length >= 2]
-    lengths = [all_lengths[index] for index in usable]
-    if not usable:
-        raise SystemExit(f"{args.data}: no {layout.format} row before the held-out tail gives 2 tokens or more "
-                         f"({lib.describe_layout(layout)}); every one was empty or refused by the chat template")
-    evaluation = []
-    for index in held_out[:args.eval_rows]:
-        with contextlib.suppress(lib.SkipRow):
-            ids = lib.tokenize_row(tokenizer, rows[index], layout, args.max_seq, kwargs)[0]["input_ids"]
-            if len(ids) >= 2:
-                evaluation.append(ids)
-    if not evaluation:
-        raise SystemExit(f"{args.data}: none of the first {args.eval_rows} held-out rows gives 2 tokens or more "
-                         f"({lib.describe_layout(layout)})")
+    with lib.data_errors(args.data):
+        tokenized = lib.tokenize_rows(rows, train, tokenizer, layout, args.max_seq, kwargs)
+    found = tokenized.select_columns(["length", "skip"])[:]
+    skips = lib.Skips(f"{args.data}, training rows")
+    usable = []
+    for index, reason in enumerate(found["skip"]):
+        if reason:
+            skips.skip(reason, train.start + index)
+        else:
+            skips.kept()
+            usable.append(index)
+    lengths = [found["length"][index] for index in usable]
+    lib.say(skips.summary())
+    skips.check()
+    held_skips = lib.Skips(f"{args.data}, the first {args.eval_rows} held-out rows")
+    with lib.data_errors(args.data):
+        evaluation = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
+            tokenizer, rows, held_out[:args.eval_rows], layout, args.max_seq, kwargs, held_skips)]
+    held_skips.check()
     parameters = lib.count_parameters(student)
     lib.say(f"student {parameters['total']:,} parameters, {student_layers} layers; teacher {teacher_layers} layers; "
             f"hidden pairs (student state, teacher state) {pairs}; {len(usable)} training rows of {len(train)} "
@@ -536,7 +541,8 @@ def main(argv: list[str] | None = None) -> int:
         "args": record, "teacher": str(args.teacher), "student": str(args.student), "out": str(args.out),
         "layout": layout.as_dict(), "rows": len(rows),
         "parameters": parameters, "layers": {"teacher": teacher_layers, "student": student_layers}, "keep": keep,
-        "hidden_pairs": pairs, "training_rows": len(usable), "skipped_rows": len(train) - len(usable),
+        "hidden_pairs": pairs, "training_rows": len(usable), "skipped_rows": skips.skipped,
+        "skips": {"training": skips.as_dict(), "held_out": held_skips.as_dict()},
         "held_out": {"start": held_out.start, "stop": held_out.stop, "scored_rows": len(evaluation)},
         "steps": step, "tokens": tokens, "padded_tokens": padded, "epochs": round(epoch + position / len(plan), 3),
         "seconds": round(trained, 1), "tokens_per_second": round(tokens / max(trained, 1e-9)),

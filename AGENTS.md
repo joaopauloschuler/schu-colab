@@ -123,7 +123,8 @@ pass it to all three scripts.
 The scripts read three dataset layouts, detected from the columns: `sharegpt` (`{from, value}` lists),
 `messages` (`{role, content}` lists) and plain `text` (no chat template; `evaluate`'s assistant score is
 null). `--format sharegpt|messages|text` and `--column NAME` override the detection; `--max-rows N` reads
-only the first N rows (give all three scripts the same N). `recipes/dataset-smol-smoltalk.yaml` and
+only the first N rows (give all three scripts the same N; `train` and `evaluate` refuse a model from a run
+on other rows). Chat rows with other speakers (such as `tool`) are skipped and counted. `recipes/dataset-smol-smoltalk.yaml` and
 `recipes/dataset-cosmopedia-v2-textbook-and-howto.yaml` download one of each to `/content/data/`:
 
 ```bash

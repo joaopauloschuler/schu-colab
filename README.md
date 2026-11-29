@@ -347,10 +347,14 @@ checks ARGS with the script's own parser on the local computer, and starts the j
 `-- --help` prints the script's arguments and starts nothing. `--data` is a folder `datasets.load_dataset`
 reads (a dataset repo, or parquet, jsonl, csv, txt or zipped txt files). Its rows are in one of three
 layouts, detected from the columns and the first rows: `sharegpt` (a list of `{from, value}`) or
-`messages` (a list of `{role, content}`), rendered with each model's chat template, or `text` (a string,
-tokenized as it is, with no template and no assistant turns). `--format sharegpt|messages|text` and
-`--column NAME` override the detection; a layout it cannot tell is an error that lists the columns.
-`--max-rows N` reads only the first N rows (give all three scripts the same N). The last 1000 rows
+`messages` (a list of `{role, content}`), rendered with each model's chat template, or `text` (a string
+in a column named `text`, tokenized as it is, with no template and no assistant turns). A text row is one
+document, cut at `--max-seq` tokens. `--format sharegpt|messages|text` and `--column NAME` override the
+detection; a layout it cannot tell, or a row of another shape among the first 512, is an error that lists
+the columns. A chat row with a speaker other than system, user and assistant (such as `tool`) or a turn
+without text is skipped; each script logs the skipped count and the first reason, and stops when more
+than half the rows are skipped. `--max-rows N` reads only the first N rows; `train` and `evaluate`
+refuse a model whose `prune.json` or `train.json` records other `--data`, layout or `--max-rows`. The last 1000 rows
 (at most a tenth of them) are held out: `prune` never reads them, `train` trains only on the rows before
 them (and scores a few held-out rows to log progress), `evaluate` reads only them.
 
@@ -387,7 +391,8 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   cross-entropy and perplexity over all tokens and over the tokens of assistant turns (each assistant
   message and the end-of-turn token after it), token counts, assistant messages not found in the
   rendered text, parameter counts and seconds, plus greedy answers to five fixed chat prompts. For `text`
-  rows the assistant score is null, with the reason in the report. It writes
+  rows the assistant score is null, with the reason in the report. A tokenizer without a chat template
+  continues the prompts as raw text. It writes
   `--out` (JSON) and prints a table; a dataset too small for held-out rows is an error.
 
 All three take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32 for `prune`

@@ -118,24 +118,6 @@ def mean_loss(model: Any, samples: list[list[int]], where: str, precision: str) 
     return total / max(tokens, 1)
 
 
-def encode_samples(tokenizer: Any, rows: Any, layout: lib.Layout, indices: list[int], max_seq: int,
-                   kwargs: dict[str, Any]) -> tuple[list[list[int]], int]:
-    """``(token id lists, rows skipped)`` of the rows ``indices`` (a row :func:`distill_lib.tokenize_row` skips, or
-    one under 2 tokens, is skipped)."""
-    samples, skipped = [], 0
-    for index in indices:
-        try:
-            ids = lib.tokenize_row(tokenizer, rows[index], layout, max_seq, kwargs)[0]["input_ids"]
-        except lib.SkipRow:
-            skipped += 1
-            continue
-        if len(ids) >= 2:
-            samples.append(ids)
-        else:
-            skipped += 1
-    return samples, skipped
-
-
 def main(argv: list[str] | None = None) -> int:
     """Measure, choose, remove, save and check; see the module docstring."""
     args = lib.prune_parser().parse_args(argv)
@@ -162,14 +144,17 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"no block of {count} layers fits between the first {args.keep_first} and the last "
                          f"{args.keep_last} of {total_layers}; lower --keep-first or the count")
     train, held_out = lib.split_rows(len(rows))
-    samples, skipped = encode_samples(tokenizer, rows, layout, lib.sample_rows(train, args.samples, args.seed),
-                                      args.max_seq, kwargs)
-    choose_samples, choose_skipped = encode_samples(tokenizer, rows, layout, lib.sample_rows(train, args.choose_rows,
-                                                                                             args.seed + 1),
-                                                    args.max_seq, kwargs)
+    skips = lib.Skips(f"{args.data}, rows before the held-out tail")
+    with lib.data_errors(args.data):
+        samples = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
+            tokenizer, rows, lib.sample_rows(train, args.samples, args.seed), layout, args.max_seq, kwargs, skips)]
+        choose_samples = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
+            tokenizer, rows, lib.sample_rows(train, args.choose_rows, args.seed + 1), layout, args.max_seq, kwargs,
+            skips)]
+    lib.say(skips.summary())
+    skips.check()
     if not samples or not choose_samples:
-        raise SystemExit(f"{args.data}: no {layout.format} row before the held-out tail gives 2 tokens or more "
-                         f"({lib.describe_layout(layout)}); every one was empty or refused by the chat template")
+        raise SystemExit(f"{skips.summary()}: no row left for the distances or the losses")
     lib.say(f"{name}: {total_layers} layers; distances on {len(samples)} rows ({sum(map(len, samples))} tokens), "
             f"losses on {len(choose_samples)} rows, of the {len(train)} before the held-out {len(held_out)}")
     distances = block_distances(measure(model, layers, samples, where, args.precision), count)
@@ -215,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         "keep_first": args.keep_first, "keep_last": args.keep_last,
         "distance_rows": len(samples), "distance_tokens": sum(map(len, samples)),
         "loss_rows": len(choose_samples), "loss_tokens": sum(map(len, choose_samples)),
-        "skipped_rows": skipped + choose_skipped, "max_seq": args.max_seq, "seed": args.seed,
+        "skipped_rows": skips.skipped, "skips": skips.as_dict(), "max_seq": args.max_seq, "seed": args.seed,
         "precision": args.precision, "blocks": table, "pruned_loss": round(pruned_loss, 5),
         "parameters_before": before, "parameters_after": after,
         "config_cut": sorted(key for key in changed if key != "num_hidden_layers"),

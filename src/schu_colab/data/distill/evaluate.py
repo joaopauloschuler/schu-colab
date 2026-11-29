@@ -5,7 +5,10 @@ conversation or text (``all``) and over the tokens of its assistant turns (``ass
 first character lies in an assistant message's text or in the end-of-turn token right after it; None
 for ``text`` rows, which have no turns, with the reason in ``why``), the token counts, the assistant
 messages not found in the rendered text, the parameter count, the seconds, and the greedy answers to
-the chat prompts :data:`distill_lib.PROMPTS`. Writes --out (JSON) and prints a table.
+the chat prompts :data:`distill_lib.PROMPTS` (as raw text for a tokenizer without a chat template). Writes
+--out (JSON) after each model's scores and answers, so a failure later keeps them (a failure in the
+answers is recorded and the exit code is 1), and prints a table. Each model with a ``train.json`` or
+``prune.json`` must come from a run on the same rows (:func:`distill_lib.check_run`).
 ``python3 evaluate.py --help`` lists the arguments.
 """
 
@@ -21,22 +24,18 @@ import distill_lib as lib
 
 
 def encode_rows(tokenizer: Any, rows: Any, layout: lib.Layout, indices: range, max_seq: int,
-                kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], int | None]:
+                kwargs: dict[str, Any], skips: lib.Skips) -> tuple[list[dict[str, Any]], int | None]:
     """``(encoded, missing)``: each row as ``{"ids", "assistant"}`` (token ids and the assistant-token mask, all
     False for text rows), and the count of assistant messages not found in the rendered text (None for text
-    rows). A row :func:`distill_lib.tokenize_row` skips is left out."""
+    rows). A row :func:`distill_lib.encode` skips is counted in ``skips`` and left out."""
     encoded, missing = [], 0
     ends = lib.end_markers(tokenizer)
-    for index in indices:
-        try:
-            tokens, text, messages = lib.tokenize_row(tokenizer, rows[index], layout, max_seq, kwargs, offsets=True)
-        except lib.SkipRow:
-            continue
+    for index, tokens, text, messages in lib.encode(tokenizer, rows, indices, layout, max_seq, kwargs, skips,
+                                                    offsets=True):
         spans, lost = lib.content_spans(text, messages, ends)
         missing += lost
-        if len(tokens["input_ids"]) >= 2:
-            encoded.append({"row": index, "ids": tokens["input_ids"],
-                            "assistant": lib.mask_from_offsets(tokens["offset_mapping"], spans)})
+        encoded.append({"row": index, "ids": tokens["input_ids"],
+                        "assistant": lib.mask_from_offsets(tokens["offset_mapping"], spans)})
     return encoded, None if layout.format == "text" else missing
 
 
@@ -60,14 +59,22 @@ def score(model: Any, encoded: list[dict[str, Any]], where: str, precision: str,
     return lib.part_scores(sums, counts, layout)
 
 
+def prompt_ids(tokenizer: Any, prompt: str, kwargs: dict[str, Any]) -> list[int]:
+    """The token ids ``answer`` continues: the prompt as a user turn with the generation prompt of the chat template,
+    or, for a tokenizer without a chat template, the prompt as raw text."""
+    if tokenizer.chat_template is None:
+        return tokenizer(prompt)["input_ids"]
+    text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
+                                         add_generation_prompt=True, **kwargs)
+    return tokenizer(text, add_special_tokens=False)["input_ids"]
+
+
 def answer(model: Any, tokenizer: Any, where: str, max_new_tokens: int, kwargs: dict[str, Any]) -> list[dict[str, str]]:
-    """The greedy answer of ``model`` to each of :data:`distill_lib.PROMPTS`."""
+    """The greedy answer of ``model`` to each of :data:`distill_lib.PROMPTS` (:func:`prompt_ids`)."""
     import torch
     answers = []
     for prompt in lib.PROMPTS:
-        text = tokenizer.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
-                                             add_generation_prompt=True, **kwargs)
-        ids = torch.tensor([tokenizer(text, add_special_tokens=False)["input_ids"]], device=where)
+        ids = torch.tensor([prompt_ids(tokenizer, prompt, kwargs)], device=where)
         with torch.no_grad():
             out = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=max_new_tokens,
                                  do_sample=False, pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
@@ -108,46 +115,59 @@ def main(argv: list[str] | None = None) -> int:
                          f"(the held-out tail is the last {lib.HELD_OUT_ROWS} rows, at most a tenth of the dataset"
                          f"{', of the first --max-rows' if args.max_rows else ''})")
     lib.say(f"{len(rows)} rows; scoring held-out rows {indices.start}-{indices.stop - 1} on {where}")
-    models = []
+    checked = {str(folder): lib.check_run(folder, args.data, layout, args.max_rows) for folder in args.model}
+    models: list[dict[str, Any]] = []
+    report = {"data": str(args.data), "layout": layout.as_dict(), "max_rows": args.max_rows, "dataset_rows": len(rows),
+              "held_out": {"start": held_out.start, "stop": held_out.stop},
+              "rows": [indices.start, indices.stop], "max_seq": args.max_seq, "precision": args.precision,
+              "template_args": kwargs, "max_new_tokens": args.max_new_tokens, "models": models}
+
+    def write() -> None:
+        report["seconds"] = round(time.monotonic() - began, 1)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     for folder in args.model:
         start = time.monotonic()
         model, tokenizer = lib.load_model(folder, where)
         loaded = time.monotonic()
-        encoded, missing = encode_rows(tokenizer, rows, layout, indices, args.max_seq, kwargs)
-        if not encoded:
-            raise SystemExit(f"{args.data}: none of the held-out rows {indices.start}-{indices.stop - 1} gives 2 tokens "
-                             f"or more with the tokenizer of {folder} ({lib.describe_layout(layout)}); every one was "
-                             "empty or refused by the chat template")
+        skips = lib.Skips(f"{args.data}, held-out rows {indices.start}-{indices.stop - 1} with the tokenizer of {folder}")
+        with lib.data_errors(args.data):
+            encoded, missing = encode_rows(tokenizer, rows, layout, indices, args.max_seq, kwargs, skips)
+        if skips.skipped:
+            lib.say(skips.summary())
+        skips.check()
         scores = score(model, encoded, where, args.precision, layout)
         scored = time.monotonic()
-        answers = answer(model, tokenizer, where, args.max_new_tokens, kwargs)
-        found = {"model": str(folder), "layers": model.config.num_hidden_layers,
-                 "parameters": lib.count_parameters(model), "rows": len(encoded), "assistant_messages_not_found": missing,
-                 "scores": scores,
-                 "answers": answers,
-                 "seconds": {"load": round(loaded - start, 1), "score": round(scored - loaded, 1),
-                             "answers": round(time.monotonic() - scored, 1)}}
+        found = {"model": str(folder), "run_report": None if checked[str(folder)] is None else str(checked[str(folder)]),
+                 "layers": model.config.num_hidden_layers, "parameters": lib.count_parameters(model),
+                 "rows": len(encoded), "skips": skips.as_dict(), "assistant_messages_not_found": missing,
+                 "scores": scores, "answers": [],
+                 "answer_prompts": "chat template" if tokenizer.chat_template is not None else
+                 "raw text (the tokenizer has no chat template)",
+                 "seconds": {"load": round(loaded - start, 1), "score": round(scored - loaded, 1)}}
         models.append(found)
+        write()
         assistant = scores["assistant"].get("why", scores["assistant"]["loss"])
         lib.say(f"{folder}: loss {scores['all']['loss']} (all), {assistant} (assistant) "
                 f"over {scores['all']['tokens']} tokens")
+        try:
+            found["answers"] = answer(model, tokenizer, where, args.max_new_tokens, kwargs)
+        except Exception as error:  # generation failing must not lose the scores
+            found["answers_error"] = f"{type(error).__name__}: {error}"
+            lib.say(f"{folder}: the answers failed ({found['answers_error']}); the scores are kept")
+        found["seconds"]["answers"] = round(time.monotonic() - scored, 1)
+        write()
         del model
         if where == "cuda":
             torch.cuda.empty_cache()
-    report = {"data": str(args.data), "layout": layout.as_dict(), "max_rows": args.max_rows, "dataset_rows": len(rows),
-              "held_out": {"start": held_out.start, "stop": held_out.stop},
-              "rows": [indices.start, indices.stop], "max_seq": args.max_seq, "precision": args.precision,
-              "template_args": kwargs, "max_new_tokens": args.max_new_tokens, "models": models,
-              "seconds": round(time.monotonic() - began, 1)}
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(table(models), flush=True)
     for found in models:
         print(f"\n== {found['model']}", flush=True)
         for item in found["answers"][:2]:
             print(f"Q: {item['prompt']}\nA: {item['answer'].strip()}\n", flush=True)
     lib.say(f"report {args.out}; {report['seconds']} s")
-    return 0
+    return 1 if any("answers_error" in found for found in models) else 0
 
 
 if __name__ == "__main__":

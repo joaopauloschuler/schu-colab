@@ -88,12 +88,11 @@ COSMOPEDIA = [{"text": "A textbook page."}, {"text": ""}]
 
 def test_sharegpt_rows_become_chat_messages() -> None:
     row = {"conversations": [{"from": "system", "value": "Be brief."}, {"from": "human", "value": "Hi"},
-                             {"from": "gpt", "value": "Hello."}, {"from": "tool", "value": "x"},
-                             {"from": "user", "value": "  "}, {"from": "assistant", "value": "Bye."}]}
+                             {"from": "gpt", "value": "Hello."}, {"from": "assistant", "value": "Bye."}]}
     assert lib.to_messages(row, SHAREGPT) == [
         {"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
         {"role": "assistant", "content": "Hello."}, {"role": "assistant", "content": "Bye."}]
-    with pytest.raises(lib.SkipRow, match="no message with text"):
+    with pytest.raises(lib.SkipRow, match="turn 0 .human. has no text .blank."):
         lib.to_messages({"conversations": [{"from": "human", "value": ""}]}, SHAREGPT)
     with pytest.raises(lib.SkipRow, match="empty"):
         lib.to_messages({"conversations": []}, SHAREGPT)
@@ -101,10 +100,31 @@ def test_sharegpt_rows_become_chat_messages() -> None:
 
 def test_messages_rows_become_chat_messages() -> None:
     row = {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
-                        {"role": "tool", "content": "x"}, {"role": "assistant", "content": "Hello."}]}
-    assert lib.to_messages(row, MESSAGES) == [{"role": "system", "content": "Be brief."},
-                                              {"role": "user", "content": "Hi"},
-                                              {"role": "assistant", "content": "Hello."}]
+                        {"role": "assistant", "content": "Hello."}]}
+    assert lib.to_messages(row, MESSAGES) == row["messages"]
+
+
+@pytest.mark.parametrize("speaker", ["tool", "function_call", "observation", "ipython", "developer",
+                                     "function_response"])
+def test_a_row_with_an_unknown_speaker_is_skipped_naming_it(speaker: str) -> None:
+    row = {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": "u"},
+                        {"role": "assistant", "content": "call"}, {"role": speaker, "content": "result"},
+                        {"role": "assistant", "content": "answer"}]}
+    with pytest.raises(lib.SkipRow, match=f"turn 3 has the speaker '{speaker}', not one of assistant, "):
+        lib.to_messages(row, MESSAGES)
+
+
+def test_a_turn_without_text_skips_the_row() -> None:
+    row = {"messages": [{"role": "user", "content": "u"}, {"role": "assistant", "content": None}]}
+    with pytest.raises(lib.SkipRow, match="turn 1 .assistant. has no text .null."):
+        lib.to_messages(row, MESSAGES)
+
+
+def test_a_null_or_blank_text_row_is_skipped() -> None:
+    with pytest.raises(lib.SkipRow, match="'text' is null"):
+        lib.row_text({"text": None}, TEXT)
+    with pytest.raises(lib.SkipRow, match="'text' is blank"):
+        lib.row_text({"text": " \n"}, TEXT)
 
 
 def test_a_row_of_another_shape_stops_instead_of_being_skipped() -> None:
@@ -150,7 +170,6 @@ def test_a_template_refusal_skips_the_row() -> None:
     (FINETOME, lib.Layout("sharegpt", "conversations")),
     (SMOLTALK, lib.Layout("messages", "messages")),
     (COSMOPEDIA, lib.Layout("text", "text")),
-    ([{"id": 1, "body": "only one string"}], lib.Layout("text", "body")),
     ([{"chat": SMOLTALK[0]["messages"], "text": "a summary"}], lib.Layout("messages", "chat")),
     ([{"messages": [], "text": "t"}, {"messages": SMOLTALK[0]["messages"], "text": "u"}],
      lib.Layout("messages", "messages"))])
@@ -160,8 +179,10 @@ def test_the_layout_is_detected_from_the_columns_and_the_first_rows(sample: list
 
 
 def test_format_and_column_override_the_detection_and_are_checked() -> None:
-    assert lib.detect_layout(["conversations", "source", "score"], FINETOME, "text") == lib.Layout(
+    assert lib.detect_layout(["conversations", "source", "score"], FINETOME, "text", "source") == lib.Layout(
         "text", "source", detected=False)
+    with pytest.raises(lib.LayoutError, match="no column named text holds a string; .* --column NAME"):
+        lib.detect_layout(["conversations", "source", "score"], FINETOME, "text")
     assert lib.detect_layout(["messages", "source"], SMOLTALK, column="source") == lib.Layout(
         "text", "source", detected=False)
     assert lib.detect_layout(["messages", "source"], SMOLTALK, "messages", "messages").detected is False
@@ -181,14 +202,131 @@ def test_an_undecidable_layout_fails_naming_the_columns_and_the_flags() -> None:
     with pytest.raises(lib.LayoutError) as error:
         lib.detect_layout(list(sample[0]), sample)
     assert str(error.value) == (
-        "cannot tell the dataset's layout: several columns (prompt, answer) could hold a conversation or a text; "
-        "its columns: id (int), prompt (a string), answer (a string), tags (a list of str); "
-        "give it with --format sharegpt|messages|text and --column NAME")
-    with pytest.raises(lib.LayoutError, match=r"no column holds a conversation or a text; its columns: "
-                                              r"turns \(a list of \{speaker, words\}\)"):
-        lib.detect_layout(["turns"], [{"turns": [{"speaker": "a", "words": "b"}]}])
+        "cannot tell the dataset's layout: no column holds a conversation (a list of {from, value} or {role, content}) "
+        "and no string column is named text; its columns: id (int), prompt (a string), answer (a string), "
+        "tags (a list of str); give it with --format sharegpt|messages|text and --column NAME")
+    with pytest.raises(lib.LayoutError, match="no string column is named text"):  # a lone string column is not text
+        lib.detect_layout(["id", "dialog"], [{"id": "a1", "dialog": [{"speaker": "a", "words": "b"}]}])
+    with pytest.raises(lib.LayoutError, match=r"several columns \(chat, talk\) hold a conversation"):
+        lib.detect_layout(["chat", "talk"], [{"chat": SMOLTALK[0]["messages"], "talk": SMOLTALK[0]["messages"]}])
     with pytest.raises(lib.LayoutError, match="no rows"):
         lib.detect_layout(["text"], [])
+
+
+def test_turns_with_arrow_unified_keys_are_judged_by_the_keys_that_hold_values() -> None:
+    unified = [{"role": "user", "content": "Hi", "from": None, "value": None},
+               {"role": "assistant", "content": "Yes", "from": None, "value": None}]
+    assert lib.value_layout(unified) == "messages"
+    assert lib.to_messages({"messages": unified}, MESSAGES) == [{"role": "user", "content": "Hi"},
+                                                                {"role": "assistant", "content": "Yes"}]
+    other = [{"role": None, "content": None, "from": "human", "value": "Hi"}]
+    assert lib.value_layout(other) == "sharegpt" and lib.describe_value([{"a": None, "b": 1}]) == "a list of {b}"
+    with pytest.raises(lib.LayoutError, match="^row 600: 'messages' holds a list of .from, value., not the messages"):
+        lib.row_content({"messages": other}, MESSAGES, 600)
+
+
+def test_a_column_of_mixed_shapes_is_described_as_mixed() -> None:
+    sample = [{"chat": SMOLTALK[0]["messages"]}, {"chat": "plain"}, {"chat": None}]
+    assert lib.describe_columns(["chat"], sample) == "chat (mixed: a list of {role, content}, a string)"
+    assert lib.describe_columns(["chat"], [{"chat": None}, {"chat": []}]) == "chat (empty)"
+    with pytest.raises(lib.LayoutError, match=r"chat \(mixed: "):
+        lib.detect_layout(["chat"], sample)
+
+
+def test_both_flags_are_taken_as_given_when_the_sampled_values_are_empty() -> None:
+    sample = [{"messages": None, "text": "t"}, {"messages": [], "text": "u"}]
+    assert lib.detect_layout(["messages", "text"], sample, "messages", "messages") == lib.Layout(
+        "messages", "messages", detected=False)
+    with pytest.raises(lib.LayoutError, match="holds none of the layouts"):
+        lib.detect_layout(["messages", "text"], sample, column="messages")
+
+
+def test_a_shape_error_names_the_row() -> None:
+    with pytest.raises(lib.LayoutError, match="^row 412: 'messages' holds a string, not the messages layout"):
+        lib.row_content({"messages": "oops"}, MESSAGES, 412)
+    assert lib.row_content({"text": "t"}, TEXT, 3) == "t"
+
+
+def test_skips_count_keep_the_first_reason_and_stop_above_half() -> None:
+    skips = lib.Skips("D, training rows")
+    skips.kept()
+    skips.skip("turn 3 has the speaker 'tool'", 7)
+    skips.skip("fewer than 2 tokens", 9)
+    skips.kept()
+    assert skips.as_dict() == {"read": 4, "skipped": 2, "share": 0.5, "first_reason": "row 7: turn 3 has the speaker 'tool'"}
+    assert skips.summary() == "D, training rows: 2 of 4 rows skipped (50.0 %); the first: row 7: turn 3 has the speaker 'tool'"
+    skips.check()  # half is allowed
+    skips.skip("the chat template refuses the row: TemplateError: roles must alternate", 11)
+    with pytest.raises(SystemExit, match=r"3 of 5 rows skipped \(60.0 %\); the first: row 7: .*more than 50 % skipped"):
+        skips.check()
+    every = lib.Skips("E")
+    every.skip("the chat template refuses the row: TemplateError: System role not supported", 0)
+    with pytest.raises(SystemExit, match="TemplateError: System role not supported"):
+        every.check()
+    with pytest.raises(SystemExit, match="no rows to read"):
+        lib.Skips("F").check()
+
+
+def test_encode_counts_skips_and_short_rows() -> None:
+    class Tokenizer:
+        def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
+            return {"input_ids": list(range(len(text.split())))}
+
+    rows = [{"text": "one two"}, {"text": "one"}, {"text": ""}, {"text": "a b c"}]
+    skips = lib.Skips("D")
+    found = [(index, tokens["input_ids"]) for index, tokens, _, _ in
+             lib.encode(Tokenizer(), rows, range(4), TEXT, 8, {}, skips)]
+    assert found == [(0, [0, 1]), (3, [0, 1, 2])]
+    assert skips.as_dict() == {"read": 4, "skipped": 2, "share": 0.5, "first_reason": "row 1: fewer than 2 tokens"}
+    with pytest.raises(lib.LayoutError, match="^row 1: "):
+        list(lib.encode(Tokenizer(), [{"text": "a b"}, {"text": 5}], range(2), TEXT, 8, {}, lib.Skips("D")))
+
+
+def test_the_batch_tokenizer_names_the_row_of_a_shape_error_and_returns_skip_reasons() -> None:
+    class Tokenizer:
+        def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
+            return {"input_ids": list(range(len(text.split())))}
+
+    found = lib._tokenize_batch({"text": ["a b", None, "a"]}, [0, 1, 2], Tokenizer(), TEXT, 8, {}, 100)
+    assert found == {"input_ids": [[0, 1], [], [0]], "length": [2, 0, 1],
+                     "skip": ["", "the row's 'text' is null", "fewer than 2 tokens"]}
+    with pytest.raises(lib.LayoutError, match="^row 105: 'text' holds int"):
+        lib._tokenize_batch({"text": ["a b", 3]}, [4, 5], Tokenizer(), TEXT, 8, {}, 100)
+
+
+def test_a_model_from_a_run_on_other_rows_is_refused(tmp_path: Path) -> None:
+    prune = {"data": "/content/data/D", "layout": {"format": "text", "column": "text", "detected": True},
+             "max_rows": 100000}
+    assert lib.run_conflicts(prune, Path("/content/data/D/"), TEXT, 100000) == []
+    assert lib.run_conflicts(prune, Path("/content/data/E"), MESSAGES, None) == [
+        "--data /content/data/D (now /content/data/E)",
+        "--format text --column text (now messages/messages)",
+        "--max-rows 100000 (now left out)"]
+    train = {"args": {"data": "/content/data/D", "max_rows": None}, "layout": prune["layout"]}
+    assert lib.run_conflicts(train, Path("/content/data/D"), TEXT, 100000) == ["--max-rows left out (now 100000)"]
+    assert lib.run_conflicts({"keep": [0, 1]}, Path("/x"), TEXT, 5) == []  # a report from before these were recorded
+    assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, None) is None
+    (tmp_path / "prune.json").write_text(json.dumps(prune), encoding="utf-8")
+    assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000) == tmp_path / "prune.json"
+    (tmp_path / "train.json").write_text(json.dumps(train), encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"train.json comes from a run on other rows: pass --max-rows left out "
+                                         r"\(now 100000\)\. The held-out tail"):
+        lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000)
+
+
+def test_load_errors_suggest_the_row_limit_and_data_files_only() -> None:
+    config = "ValueError: Config name is missing. Please pick one among the available configs: ['a', 'b']"
+    assert "download only the data files you want" in lib.load_hint(config, 10, 0)
+    assert lib.load_hint("FileNotFoundError: x", None, 5 << 30) == (
+        "; the folder holds 5.0 GiB: --max-rows N reads only the first N rows")
+    assert lib.load_hint("FileNotFoundError: x", 1000, 5 << 30) == ""
+
+
+def test_the_folder_signature_changes_with_a_file(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("one\n", encoding="utf-8")
+    first = lib.folder_signature(tmp_path)
+    (tmp_path / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    assert lib.folder_signature(tmp_path) != first and first.startswith("a.txt:4:")
 
 
 def test_text_rows_have_no_assistant_score_and_say_why() -> None:
@@ -423,6 +561,9 @@ def test_resume_refuses_changed_data_arguments_and_allows_a_new_budget() -> None
     assert lib.resume_conflicts(saved, layout) == ["format", "column", "max_rows"]
     older = {key: value for key, value in saved.items() if key not in ("format", "column", "max_rows")}
     assert lib.resume_conflicts(older, saved) == []  # a checkpoint written before these arguments existed
+    detected = saved | {"format": "messages", "column": "messages"}  # train records the resolved layout
+    given = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--format", "messages"])) | {"column": "messages"}
+    assert lib.resume_conflicts(detected, given) == []
 
 
 def test_hidden_states_follow_the_kept_layers() -> None:
@@ -589,3 +730,24 @@ def test_distill_starts_train_with_its_arguments(fake_vm: dict[str, Any], capsys
     assert fake_vm["start"][0] == ["python3", "-u", f"{distill.REMOTE_DIR}/train.py", *TRAIN_ARGS, "--resume"]
     assert cli.main(["distill", "vm1", "train", "--", "--help"]) == 0
     assert "usage: train.py" in capsys.readouterr().out and set(fake_vm) == {"parses", "sync", "start"}
+
+
+def test_answers_continue_the_raw_prompt_when_the_tokenizer_has_no_chat_template(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(FOLDER))
+    import evaluate
+
+    class Tokenizer:
+        chat_template: str | None = None
+
+        def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
+            return {"input_ids": [1, len(text), int(kwargs.get("add_special_tokens", True))]}
+
+        def apply_chat_template(self, messages: list[dict[str, str]], **kwargs: Any) -> str:
+            return f"<u>{messages[0]['content']}</u><a>"
+
+    base = Tokenizer()
+    assert evaluate.prompt_ids(base, "Hi", {}) == [1, 2, 1]
+    chat = Tokenizer()
+    chat.chat_template = "{{ messages }}"
+    assert evaluate.prompt_ids(chat, "Hi", {}) == [1, len("<u>Hi</u><a>"), 0]

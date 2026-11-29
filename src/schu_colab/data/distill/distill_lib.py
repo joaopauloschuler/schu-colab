@@ -16,8 +16,9 @@ torch, transformers or datasets import them when called.
   (``human``/``user``, ``gpt``/``assistant``, ``system``); ``messages``, a list of ``{role, content}``;
   ``text``, a string. Chat rows become ``{"role", "content"}`` lists (:func:`to_messages`) rendered with
   the model's own chat template; text rows are tokenized as the tokenizer does raw text. A row with no
-  text, or one the template refuses, is skipped and counted (:class:`SkipRow`); a row of another shape
-  stops the script.
+  text, a chat row with a speaker outside :data:`ROLES` or a turn without text, and one the template
+  refuses are skipped and counted (:class:`SkipRow`, :class:`Skips`; more than half stops the script); a
+  row of another shape stops the script, naming it.
 - **Row limit**: ``--max-rows N`` reads only the first N rows of the split; the held-out tail is taken
   from those.
 """
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import math
 import os
 import random
@@ -44,9 +46,16 @@ FORMATS = {"sharegpt": "a list of {from, value}", "messages": "a list of {role, 
 DEFAULT_COLUMNS = {"sharegpt": "conversations", "messages": "messages", "text": "text"}
 #: The first rows :func:`detect_layout` looks at.
 DETECT_ROWS = 16
+#: The first rows :func:`open_rows` reads with :func:`row_content` before any model loads.
+CHECK_ROWS = 512
+#: The largest share of rows a script may skip (:class:`Skips`).
+MAX_SKIP_SHARE = 0.5
+#: A dataset folder above this many bytes gets a hint to read it with ``--max-rows``.
+LARGE_FOLDER_BYTES = 1 << 30
 #: Why ``evaluate`` gives no assistant score for text rows.
 NO_TURNS = "text rows have no assistant turns; only the loss over all tokens applies"
-#: ShareGPT speaker names and ``messages`` roles, and the chat roles they become.
+#: ShareGPT speaker names and ``messages`` roles, and the chat roles they become; a row with any other speaker is
+#: skipped (:func:`to_messages`).
 ROLES = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant",
          "system": "system", "chatgpt": "assistant", "bing": "assistant", "bard": "assistant"}
 #: The chat prompts ``evaluate`` answers with every model (greedy decoding).
@@ -353,11 +362,16 @@ def sample_rows(rows: range, count: int, seed: int) -> list[int]:
     return sorted(random.Random(seed).sample(rows, count))
 
 
+def data_files(folder: Path) -> list[Path]:
+    """The files under ``folder`` (links followed), ``.cache`` and ``.git`` left out, sorted."""
+    return sorted(path for path in folder.rglob("*") if path.is_file()
+                  and not {".cache", ".git"} & set(path.relative_to(folder).parts))
+
+
 def folder_listing(folder: Path, shown: int = 12) -> str:
-    """The files under ``folder`` (links followed, ``.cache`` and ``.git`` left out) with their sizes, for an error
-    text: the first ``shown`` and how many more."""
-    found = sorted(path for path in folder.rglob("*") if path.is_file()
-                   and not {".cache", ".git"} & set(path.relative_to(folder).parts))
+    """The files under ``folder`` (:func:`data_files`) with their sizes, for an error text: the first ``shown`` and
+    how many more."""
+    found = data_files(folder)
     if not found:
         return "no files"
     parts = [f"{path.relative_to(folder)} ({path.stat().st_size:,} bytes)" for path in found[:shown]]
@@ -365,12 +379,20 @@ def folder_listing(folder: Path, shown: int = 12) -> str:
     return ", ".join(parts) + more
 
 
+def folder_signature(folder: Path) -> str:
+    """The names, sizes and modification times of the files under ``folder``: a cache key that changes when a
+    file does."""
+    return ";".join(f"{path.relative_to(folder)}:{path.stat().st_size}:{path.stat().st_mtime_ns}"
+                    for path in data_files(folder))
+
+
 class LayoutError(ValueError):
     """The dataset's layout cannot be told, or is not the one asked for."""
 
 
 class SkipRow(ValueError):
-    """A row of the right layout that gives nothing to score: no text, or one the chat template refuses."""
+    """A row of the right layout that is not used: no text, a speaker outside :data:`ROLES`, a turn without text,
+    or one the chat template refuses; the message is the reason."""
 
 
 class Layout(NamedTuple):
@@ -385,15 +407,21 @@ class Layout(NamedTuple):
 
 
 def value_layout(value: Any) -> str | None:
-    """The :data:`FORMATS` key whose shape ``value`` (one row's column) has, or None."""
+    """The :data:`FORMATS` key whose shape ``value`` (one row's column) has, or None. A turn has a key when its value
+    is not None (Arrow gives every turn of a column every key any turn has, the others None)."""
     if isinstance(value, str):
         return "text"
     if isinstance(value, (list, tuple)) and value and all(isinstance(turn, dict) for turn in value):
-        if all("from" in turn and "value" in turn for turn in value):
+        if all(turn.get("from") is not None for turn in value):
             return "sharegpt"
-        if all("role" in turn and "content" in turn for turn in value):
+        if all(turn.get("role") is not None for turn in value):
             return "messages"
     return None
+
+
+def is_empty(value: Any) -> bool:
+    """Whether one row's column holds nothing: None, an empty list or an empty string."""
+    return value is None or (isinstance(value, (list, tuple, str)) and not value)
 
 
 def describe_value(value: Any) -> str:
@@ -401,44 +429,47 @@ def describe_value(value: Any) -> str:
     found = value_layout(value)
     if found:
         return FORMATS[found]
+    if value is None:
+        return "null"
     if isinstance(value, (list, tuple)):
         if not value:
             return "an empty list"
         if all(isinstance(item, dict) for item in value):
-            keys = sorted({str(key) for item in value for key in item})
+            keys = sorted({str(key) for item in value for key, held in item.items() if held is not None})
             return "a list of {" + ", ".join(keys) + "}"
         return f"a list of {type(value[0]).__name__}"
     return type(value).__name__
 
 
 def column_layout(values: Sequence[Any]) -> str | None:
-    """The layout every one of ``values`` (a column over the first rows) has, None and empty lists left out;
-    None when they differ or none is left."""
-    found = {value_layout(value) for value in values if value is not None and value != [] and value != ()}
+    """The layout every one of ``values`` (a column over the first rows) has, empty values left out; None when
+    they differ or none is left."""
+    found = {value_layout(value) for value in values if not is_empty(value)}
     return found.pop() if len(found) == 1 else None
+
+
+def describe_column(values: Sequence[Any]) -> str:
+    """What a column holds over the first rows: its layout, ``mixed: ...`` when the values differ in shape, or
+    ``empty``."""
+    kinds = list(dict.fromkeys(describe_value(value) for value in values if not is_empty(value)))
+    if not kinds:
+        return "empty"
+    return kinds[0] if len(kinds) == 1 else "mixed: " + ", ".join(kinds)
 
 
 def describe_columns(columns: Sequence[str], sample: Sequence[dict[str, Any]]) -> str:
     """``name (what it holds), ...`` of the dataset's columns over the first rows, for error texts."""
-    parts = []
-    for name in columns:
-        values = [row.get(name) for row in sample]
-        layout = column_layout(values)
-        if layout:
-            parts.append(f"{name} ({FORMATS[layout]})")
-        else:
-            shown = next((value for value in values if value is not None), None)
-            parts.append(f"{name} ({describe_value(shown)})")
-    return ", ".join(parts) or "none"
+    return ", ".join(f"{name} ({describe_column([row.get(name) for row in sample])})" for name in columns) or "none"
 
 
 def detect_layout(columns: Sequence[str], sample: Sequence[dict[str, Any]], format: str | None = None,
                   column: str | None = None) -> Layout:
     """The :class:`Layout` of a dataset with ``columns``, judged on ``sample`` (its first rows). ``format`` and
-    ``column`` (``--format``, ``--column``) override the guess and are checked against the rows. Without them the
-    one column holding a chat layout (sharegpt or messages) wins, else a ``text`` column or the only string
-    column; when several fit, the one named in :data:`DEFAULT_COLUMNS`. Anything else raises :class:`LayoutError`
-    naming the columns found and the flags."""
+    ``column`` (``--format``, ``--column``) override the guess and are checked against the rows (both given are
+    taken as they are when the sampled values are all empty). Without ``column``: the one column holding a chat
+    layout (sharegpt or messages; with ``format``, that one) wins, the one named in :data:`DEFAULT_COLUMNS` when
+    several do; text is read only from a column named ``text``. Anything else raises :class:`LayoutError` naming
+    the columns found and the flags."""
     if not sample:
         raise LayoutError("the dataset has no rows")
     found = describe_columns(columns, sample)
@@ -448,61 +479,181 @@ def detect_layout(columns: Sequence[str], sample: Sequence[dict[str, Any]], form
         if column not in columns:
             raise LayoutError(f"--column {column} is not a column of the dataset; its columns: {found}")
         held = layouts[column]
+        if format is not None and held is None and all(is_empty(row.get(column)) for row in sample):
+            return Layout(format, column, detected=False)
         if format is not None and held != format:
             raise LayoutError(f"--column {column} does not hold the {format} layout ({FORMATS[format]}); "
                               f"its columns: {found}")
         if held is None:
-            raise LayoutError(f"--column {column} holds none of the layouts ({'; '.join(f'{key}: {text}' for key, text in FORMATS.items())}); "
-                              f"its columns: {found}")
+            known = "; ".join(f"{key}: {text}" for key, text in FORMATS.items())
+            raise LayoutError(f"--column {column} holds none of the layouts ({known}); its columns: {found}")
         return Layout(held, column, detected=False)
+    if format == "text" or (format is None and not any(layouts[name] in ("sharegpt", "messages") for name in columns)):
+        if layouts.get("text") == "text":
+            return Layout("text", "text", detected=format is None)
+        if format == "text":
+            raise LayoutError(f"no column named text holds a string; its columns: {found}; name one with --column NAME")
+        raise LayoutError("cannot tell the dataset's layout: no column holds a conversation (a list of {from, value} "
+                          f"or {{role, content}}) and no string column is named text; its columns: {found}; {flags}")
     wanted = [format] if format is not None else ["sharegpt", "messages"]
     fits = [name for name in columns if layouts[name] in wanted]
-    if not fits and format is None:
-        fits = [name for name in columns if layouts[name] == "text"]
     if len(fits) > 1:
         named = [name for name in fits if name == DEFAULT_COLUMNS[layouts[name]]]
         fits = named if len(named) == 1 else fits
     if len(fits) == 1:
         return Layout(layouts[fits[0]], fits[0], detected=format is None)
+    what = "no column holds" if not fits else f"several columns ({', '.join(fits)}) hold"
     if format is not None:
-        what = "no column holds" if not fits else f"several columns ({', '.join(fits)}) hold"
         raise LayoutError(f"{what} the {format} layout ({FORMATS[format]}); its columns: {found}; "
                           "name one with --column NAME")
-    what = "no column holds" if not fits else f"several columns ({', '.join(fits)}) could hold"
-    raise LayoutError(f"cannot tell the dataset's layout: {what} a conversation or a text; its columns: {found}; "
-                      f"{flags}")
+    raise LayoutError(f"cannot tell the dataset's layout: {what} a conversation; its columns: {found}; {flags}")
 
 
 def to_messages(row: dict[str, Any], layout: Layout) -> list[dict[str, str]]:
-    """The chat messages of a ``sharegpt`` or ``messages`` row as ``{"role", "content"}``; turns with an unknown
-    speaker or empty text are left out. A row with no message left raises :class:`SkipRow`; a column of
-    another shape raises :class:`LayoutError`."""
+    """The chat messages of a ``sharegpt`` or ``messages`` row as ``{"role", "content"}``. A row that is empty, has
+    a turn whose speaker is not in :data:`ROLES` (such as ``tool``) or a turn without text raises
+    :class:`SkipRow` naming it (the row is counted, not cut into another conversation); a column of another
+    shape raises :class:`LayoutError`."""
     value = row.get(layout.column)
-    if value is None or value == [] or value == ():
+    if is_empty(value):
         raise SkipRow(f"the row's {layout.column!r} is empty")
     if layout.format not in ("sharegpt", "messages") or value_layout(value) != layout.format:
-        raise LayoutError(f"a row's {layout.column!r} holds {describe_value(value)}, not the {layout.format} layout "
+        raise LayoutError(f"{layout.column!r} holds {describe_value(value)}, not the {layout.format} layout "
                           f"({FORMATS.get(layout.format, '?')}); give the layout with --format and --column")
     speaker, words = ("from", "value") if layout.format == "sharegpt" else ("role", "content")
     messages = []
-    for turn in value:
-        role, text = ROLES.get(str(turn.get(speaker)).lower()), turn.get(words)
-        if role and isinstance(text, str) and text.strip():
-            messages.append({"role": role, "content": text})
-    if not messages:
-        raise SkipRow("the row holds no message with text")
+    for position, turn in enumerate(value):
+        name, text = turn.get(speaker), turn.get(words)
+        role = ROLES.get(str(name).lower())
+        if role is None:
+            raise SkipRow(f"turn {position} has the speaker {name!r}, not one of {', '.join(sorted(set(ROLES)))}")
+        if not isinstance(text, str) or not text.strip():
+            raise SkipRow(f"turn {position} ({name}) has no text ({describe_value(text) if not isinstance(text, str) else 'blank'})")
+        messages.append({"role": role, "content": text})
     return messages
 
 
 def row_text(row: dict[str, Any], layout: Layout) -> str:
-    """The text of a ``text`` row; an empty one raises :class:`SkipRow`, another shape :class:`LayoutError`."""
+    """The text of a ``text`` row; a null or blank one raises :class:`SkipRow`, another shape :class:`LayoutError`."""
     value = row.get(layout.column)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise SkipRow(f"the row's {layout.column!r} is {'null' if value is None else 'blank'}")
     if not isinstance(value, str):
-        raise LayoutError(f"a row's {layout.column!r} holds {describe_value(value)}, not the text layout (a string); "
+        raise LayoutError(f"{layout.column!r} holds {describe_value(value)}, not the text layout (a string); "
                           "give the layout with --format and --column")
-    if not value.strip():
-        raise SkipRow(f"the row's {layout.column!r} is empty")
     return value
+
+
+def row_content(row: dict[str, Any], layout: Layout, index: int | None = None) -> list[dict[str, str]] | str:
+    """The messages (chat layouts) or the text of one row; :class:`SkipRow` or :class:`LayoutError` as
+    :func:`to_messages` and :func:`row_text` raise them, the latter naming the row ``index`` when given."""
+    try:
+        return row_text(row, layout) if layout.format == "text" else to_messages(row, layout)
+    except LayoutError as error:
+        if index is None:
+            raise
+        raise LayoutError(f"row {index}: {error}") from None
+
+
+class Skips:
+    """The rows a script skipped (:class:`SkipRow`, or under 2 tokens) among those it read, and the first reason."""
+
+    def __init__(self, what: str) -> None:
+        self.what, self.read, self.skipped, self.first = what, 0, 0, None
+
+    def kept(self) -> None:
+        """Count a row used."""
+        self.read += 1
+
+    def skip(self, reason: str, index: int | None = None) -> None:
+        """Count a row skipped for ``reason``."""
+        self.read += 1
+        self.skipped += 1
+        if self.first is None:
+            self.first = reason if index is None else f"row {index}: {reason}"
+
+    def share(self) -> float:
+        """The skipped share of the rows read."""
+        return self.skipped / self.read if self.read else 0.0
+
+    def as_dict(self) -> dict[str, Any]:
+        """The counts and the first reason, as the reports give them."""
+        return {"read": self.read, "skipped": self.skipped, "share": round(self.share(), 4), "first_reason": self.first}
+
+    def summary(self) -> str:
+        """One line for the log."""
+        line = f"{self.what}: {self.skipped:,} of {self.read:,} rows skipped ({self.share() * 100:.1f} %)"
+        return line + (f"; the first: {self.first}" if self.first else "")
+
+    def check(self, limit: float = MAX_SKIP_SHARE) -> None:
+        """Stop the script when no row was read or more than ``limit`` of them were skipped."""
+        if not self.read:
+            raise SystemExit(f"{self.what}: no rows to read")
+        if self.share() > limit:
+            raise SystemExit(f"{self.summary()}; more than {limit * 100:.0f} % skipped: check the layout "
+                             "(--format, --column) and the chat template (--template-arg)")
+
+
+_MISSING = object()
+
+
+def run_record(report: dict[str, Any]) -> dict[str, Any]:
+    """The data arguments a ``prune.json`` or ``train.json`` records: ``data``, ``layout`` (``format/column``) and
+    ``max_rows``, each only when the report holds it."""
+    args = report.get("args", {})
+    found: dict[str, Any] = {}
+    data = report.get("data", args.get("data"))
+    if data is not None:
+        found["data"] = str(Path(data))
+    if isinstance(report.get("layout"), dict):
+        found["layout"] = f"{report['layout'].get('format')}/{report['layout'].get('column')}"
+    rows = report.get("max_rows", args.get("max_rows", _MISSING))
+    if rows is not _MISSING:
+        found["max_rows"] = rows
+    return found
+
+
+def run_conflicts(report: dict[str, Any], data: Path, layout: Layout, max_rows: int | None) -> list[str]:
+    """The flags to pass so that this run reads the rows the run of ``report`` read: one entry per difference in
+    ``--data``, the resolved layout or ``--max-rows``, with this run's value."""
+    found = run_record(report)
+    conflicts = []
+    if "data" in found and found["data"] != str(Path(data)):
+        conflicts.append(f"--data {found['data']} (now {data})")
+    if "layout" in found and found["layout"] != f"{layout.format}/{layout.column}":
+        given_format, given_column = found["layout"].split("/", 1)
+        conflicts.append(f"--format {given_format} --column {given_column} (now {layout.format}/{layout.column})")
+    if "max_rows" in found and found["max_rows"] != max_rows:
+        conflicts.append(f"--max-rows {found['max_rows'] if found['max_rows'] else 'left out'} "
+                         f"(now {max_rows if max_rows else 'left out'})")
+    return conflicts
+
+
+def check_run(folder: Path, data: Path, layout: Layout, max_rows: int | None) -> Path | None:
+    """Stop the script when the ``train.json`` (else ``prune.json``) in the model ``folder`` records other data
+    arguments than these (:func:`run_conflicts`): the held-out tail depends on them. Returns the report checked,
+    or None when the folder holds neither."""
+    for name in ("train.json", "prune.json"):
+        path = folder / name
+        if path.is_file():
+            conflicts = run_conflicts(json.loads(path.read_text(encoding="utf-8")), data, layout, max_rows)
+            if conflicts:
+                raise SystemExit(f"{path} comes from a run on other rows: pass {'; '.join(conflicts)}. The held-out "
+                                 "tail is the end of the rows read, so other values would score or train on rows "
+                                 "that run trained on or measured")
+            return path
+    return None
+
+
+def load_hint(error: str, max_rows: int | None, folder_bytes: int) -> str:
+    """Advice to add to ``datasets.load_dataset``'s error ``error`` for a folder of ``folder_bytes`` bytes."""
+    hints = []
+    if "Config name is missing" in error:
+        hints.append("the folder's README.md declares several configs and no default: download only the data "
+                     "files you want into a folder of their own (recipe hf items with file:)")
+    if max_rows is None and folder_bytes > LARGE_FOLDER_BYTES:
+        hints.append(f"the folder holds {folder_bytes / 2 ** 30:.1f} GiB: --max-rows N reads only the first N rows")
+    return "".join(f"; {hint}" for hint in hints)
 
 
 def describe_layout(layout: Layout) -> str:
@@ -760,8 +911,10 @@ def unreadable_name(name: str) -> str:
 
 
 def resume_conflicts(saved: dict[str, Any], now: dict[str, Any]) -> list[str]:
-    """The :data:`RESUME_FIXED` arguments whose values differ between the checkpoint's run and this one."""
-    return [key for key in RESUME_FIXED if saved.get(key) != now.get(key)]
+    """The :data:`RESUME_FIXED` arguments whose values differ between the checkpoint's run and this one (an
+    argument the checkpoint does not record, from a run before it existed, is not compared). ``train`` records
+    the resolved layout under ``format`` and ``column``, so a detected layout and the same one given match."""
+    return [key for key in RESUME_FIXED if key in saved and saved[key] != now.get(key)]
 
 
 def chunk_rows(vocabulary: int, elements: int = 1 << 25) -> int:
@@ -798,79 +951,126 @@ def load_model(folder: Path, where: str) -> tuple[Any, Any]:
     return model, tokenizer
 
 
+def _first_rows(folder: str, count: int, signature: str) -> Iterator[dict[str, Any]]:
+    """The first ``count`` rows of the dataset in ``folder``, streamed (``signature`` only keys the cache)."""
+    import datasets
+    found = datasets.load_dataset(folder, streaming=True)
+    yield from (found["train"] if "train" in found else found[next(iter(found))]).take(count)
+
+
 def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
     """The ``train`` split (or the first) of the dataset in ``folder``, read by ``datasets.load_dataset`` (a
     Hugging Face dataset repo, or parquet, json/jsonl, csv, txt or zipped txt files). With ``max_rows``, only its
-    first ``max_rows`` rows, streamed and held in memory, so a large dataset is not converted in full. A folder
-    it cannot read stops the script naming what the folder holds."""
+    first ``max_rows`` rows, streamed into a cached dataset (``Dataset.from_generator``, keyed by the folder's
+    files), so a large dataset is not converted in full. A folder it cannot read stops the script naming what
+    the folder holds."""
     import datasets
     if not folder.is_dir():
         raise SystemExit(f"--data {folder} is not a folder; give the dataset folder (a recipe's hf dest)")
+    size = sum(path.stat().st_size for path in data_files(folder))
+    if max_rows is None and size > LARGE_FOLDER_BYTES:
+        say(f"{folder} holds {size / 2 ** 30:.1f} GiB; reading every row (--max-rows N reads only the first N)")
     try:
-        found = datasets.load_dataset(str(folder), streaming=max_rows is not None)
-        split = found["train"] if "train" in found else found[next(iter(found))]
         if max_rows is None:
-            return split
-        return datasets.Dataset.from_list(list(split.take(max_rows)), features=split.features)
+            found = datasets.load_dataset(str(folder))
+            return found["train"] if "train" in found else found[next(iter(found))]
+        streamed = datasets.load_dataset(str(folder), streaming=True)
+        features = (streamed["train"] if "train" in streamed else streamed[next(iter(streamed))]).features
+        return datasets.Dataset.from_generator(_first_rows, features=features, gen_kwargs={
+            "folder": str(folder), "count": max_rows, "signature": folder_signature(folder)})
     except Exception as error:  # whatever datasets raises for a folder it cannot read
-        raise SystemExit(f"--data {folder}: datasets.load_dataset cannot read it ({type(error).__name__}: {error}); "
-                         f"the folder holds {folder_listing(folder)}; it reads a Hugging Face dataset repo or parquet, "
-                         "json/jsonl, csv, txt or zipped txt files") from None
+        text = f"{type(error).__name__}: {error}"
+        raise SystemExit(f"--data {folder}: datasets.load_dataset cannot read it ({text}); the folder holds "
+                         f"{folder_listing(folder)}; it reads a Hugging Face dataset repo or parquet, json/jsonl, csv, "
+                         f"txt or zipped txt files{load_hint(text, max_rows, size)}") from None
+
+
+@contextlib.contextmanager
+def data_errors(data: Path) -> Iterator[None]:
+    """Turn a :class:`LayoutError` in the ``with`` body into the script's exit message, naming ``--data``."""
+    try:
+        yield
+    except LayoutError as error:
+        raise SystemExit(f"--data {data}: {error}") from None
 
 
 def open_rows(args: argparse.Namespace) -> tuple[Any, Layout]:
-    """``(rows, layout)`` of ``--data``: :func:`open_dataset` (``--max-rows``) and :func:`detect_layout` on its first
-    rows with ``--format`` and ``--column``; a layout it cannot tell stops the script."""
+    """``(rows, layout)`` of ``--data``: :func:`open_dataset` (``--max-rows``), :func:`detect_layout` on its first
+    rows with ``--format`` and ``--column``, and :func:`row_content` over the first :data:`CHECK_ROWS` rows, so a
+    layout it cannot tell or a row of another shape stops the script before any model loads."""
     rows = open_dataset(args.data, args.max_rows)
-    sample = rows.select(range(min(DETECT_ROWS, len(rows)))).to_list()
-    try:
-        layout = detect_layout(rows.column_names, sample, args.format, args.column)
-    except LayoutError as error:
-        raise SystemExit(f"--data {args.data}: {error}") from None
+    first = rows.select(range(min(CHECK_ROWS, len(rows)))).to_list()
+    with data_errors(args.data):
+        layout = detect_layout(rows.column_names, first[:DETECT_ROWS], args.format, args.column)
+        for index, row in enumerate(first):
+            with contextlib.suppress(SkipRow):
+                row_content(row, layout, index)
     limit = f" (the first --max-rows {args.max_rows})" if args.max_rows else ""
     say(f"{args.data}: {len(rows):,} rows{limit}; {describe_layout(layout)}")
     return rows, layout
 
 
 def tokenize_row(tokenizer: Any, row: dict[str, Any], layout: Layout, max_seq: int, kwargs: dict[str, Any],
-                 offsets: bool = False) -> tuple[dict[str, Any], str, list[dict[str, str]]]:
+                 offsets: bool = False, index: int | None = None) -> tuple[dict[str, Any], str, list[dict[str, str]]]:
     """``(tokens, text, messages)`` of one row cut to ``max_seq`` tokens. A chat row: its messages rendered with
     the chat template (which holds any special tokens). A text row: the text as the tokenizer encodes raw
     text (its own special tokens, such as a BOS), no messages. A row with nothing to score raises
-    :class:`SkipRow`, one of another shape :class:`LayoutError`."""
-    if layout.format == "text":
-        text = row_text(row, layout)
-        return tokenizer(text, truncation=True, max_length=max_seq, return_offsets_mapping=offsets), text, []
-    messages = to_messages(row, layout)
+    :class:`SkipRow` (a template refusal with the template's own message), one of another shape
+    :class:`LayoutError` (naming ``index`` when given)."""
+    content = row_content(row, layout, index)
+    if isinstance(content, str):
+        return tokenizer(content, truncation=True, max_length=max_seq, return_offsets_mapping=offsets), content, []
     try:
-        text = tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+        text = tokenizer.apply_chat_template(content, tokenize=False, **kwargs)
     except Exception as error:  # the template's own refusal (a role order it does not take, a jinja error)
         raise SkipRow(f"the chat template refuses the row: {type(error).__name__}: {error}") from None
     tokens = tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_seq,
                        return_offsets_mapping=offsets)
-    return tokens, text, messages
+    return tokens, text, content
 
 
-def _tokenize_batch(batch: dict[str, list[Any]], tokenizer: Any, layout: Layout, max_seq: int,
-                    kwargs: dict[str, Any]) -> dict[str, list[Any]]:
-    ids = []
-    for values in zip(*batch.values()):
+def encode(tokenizer: Any, rows: Any, indices: Iterable[int], layout: Layout, max_seq: int, kwargs: dict[str, Any],
+           skips: Skips, offsets: bool = False) -> Iterator[tuple[int, dict[str, Any], str, list[dict[str, str]]]]:
+    """``(index, tokens, text, messages)`` of each row ``indices`` that gives 2 tokens or more
+    (:func:`tokenize_row`); the others are counted in ``skips``."""
+    for index in indices:
         try:
-            ids.append(tokenize_row(tokenizer, dict(zip(batch, values)), layout, max_seq, kwargs)[0]["input_ids"])
-        except SkipRow:
+            tokens, text, messages = tokenize_row(tokenizer, rows[index], layout, max_seq, kwargs, offsets, index)
+        except SkipRow as reason:
+            skips.skip(str(reason), index)
+            continue
+        if len(tokens["input_ids"]) < 2:
+            skips.skip("fewer than 2 tokens", index)
+            continue
+        skips.kept()
+        yield index, tokens, text, messages
+
+
+def _tokenize_batch(batch: dict[str, list[Any]], positions: list[int], tokenizer: Any, layout: Layout,
+                    max_seq: int, kwargs: dict[str, Any], first: int) -> dict[str, list[Any]]:
+    ids, reasons = [], []
+    for position, values in zip(positions, zip(*batch.values())):
+        try:
+            found = tokenize_row(tokenizer, dict(zip(batch, values)), layout, max_seq, kwargs, index=first + position)
+            ids.append(found[0]["input_ids"])
+            reasons.append("" if len(ids[-1]) >= 2 else "fewer than 2 tokens")
+        except SkipRow as reason:
             ids.append([])
-    return {"input_ids": ids, "length": [len(found) for found in ids]}
+            reasons.append(str(reason))
+    return {"input_ids": ids, "length": [len(found) for found in ids], "skip": reasons}
 
 
 def tokenize_rows(rows: Any, indices: range, tokenizer: Any, layout: Layout, max_seq: int,
                   kwargs: dict[str, Any]) -> Any:
-    """The rows ``indices`` of the dataset ``rows`` as a dataset of ``input_ids`` and ``length`` (0 for a row
-    :func:`tokenize_row` skips), one row each in the same order, made in parallel processes
-    (``datasets.map``, which caches the result for a later run when the dataset was read in full)."""
+    """The rows ``indices`` of the dataset ``rows`` as a dataset of ``input_ids``, ``length`` and ``skip`` (the
+    reason :func:`tokenize_row` skipped the row, or "fewer than 2 tokens"; empty for a row used), one row each in
+    the same order, made in parallel processes (``datasets.map``, which caches the result for a later run). A
+    row of another shape raises :class:`LayoutError` naming it."""
     subset = rows.select(indices)
-    return subset.map(_tokenize_batch, batched=True, batch_size=256, num_proc=min(8, os.cpu_count() or 1),
-                      remove_columns=subset.column_names,
-                      fn_kwargs={"tokenizer": tokenizer, "layout": layout, "max_seq": max_seq, "kwargs": kwargs},
+    return subset.map(_tokenize_batch, batched=True, with_indices=True, batch_size=256,
+                      num_proc=min(8, os.cpu_count() or 1), remove_columns=subset.column_names,
+                      fn_kwargs={"tokenizer": tokenizer, "layout": layout, "max_seq": max_seq, "kwargs": kwargs,
+                                 "first": indices.start},
                       desc="tokenizing")
 
 
