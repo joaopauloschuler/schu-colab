@@ -259,7 +259,7 @@ check or change that. The command prints this warning (and `--json` carries it i
    schu-colab new comfy1 --gpu L4               # or T4, G4, A100, H100; --high-mem for a High-RAM shape (not L4)
    ```
 
-   It bills from now until step 9 (an L4 is about 1.9 units/h; `schu-colab list` shows the rate).
+   It bills from now until step 9 (`schu-colab list` shows the rate).
 
 2. Install ComfyUI and the models. `--preset comfyui` clones ComfyUI into `/content/ComfyUI` with its
    requirements (without the torch lines) and the custom nodes of `--nodes`, each with its

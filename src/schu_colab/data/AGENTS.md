@@ -20,14 +20,14 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
 
 - **Name every session yourself** (`new NAME`); every command takes NAME. Nothing picks one for you.
 - **Nothing stops by itself. You stop what you start** (`schu-colab stop NAME`), also after an error.
-- **GPU sessions bill** (L4 about 1.9 units/h). A CPU High-RAM session is cheap (0.26 units/h);
+- **GPU sessions bill** (`schu-colab list` shows each session's rate). A CPU High-RAM session is cheap;
   use it for any work that needs no GPU.
 - **An L4 is not always free.** `new` retries an HTTP 503 four times, which can take 17 minutes,
   then fails; retry later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
 - **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
   GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
-  most `--hours`, default 8). **It keeps the session billing** (an L4 for 8 h is about 15.5 units):
+  most `--hours`, default 8). **It keeps the session billing**:
   end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - Every error prints `next:` with the command to run next.
