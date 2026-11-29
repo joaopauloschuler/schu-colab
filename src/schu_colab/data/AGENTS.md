@@ -1,6 +1,6 @@
 # schu-colab for agents
 
-schu-colab drives Google Colab VMs from this computer: sessions, commands over SSH, files, detached
+schu-colab drives Google Colab VMs from the local computer (the one where schu-colab runs): sessions, commands over SSH, files, detached
 jobs, services with port forwards, setup recipes, and a cost ledger. It wraps Google's `colab` CLI.
 
 ## Install
@@ -10,7 +10,7 @@ pip install -e ~/app/schu-colab     # or the path of your schu-colab checkout
 schu-colab guide                    # prints this page
 ```
 
-## Check this computer
+## Check the local computer
 
 ```bash
 schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has a fix line
@@ -56,7 +56,7 @@ curl -s http://127.0.0.1:8188/system_stats
 ```
 
 `forward NAME PORT --bind 0.0.0.0` (or `serve ... --bind ADDRESS`) lets other computers on the network
-open the service through this computer: the port is then unprotected (ComfyUI has no login), the
+open the service through the local computer: the port is then unprotected (ComfyUI has no login), the
 command prints a warning and the URLs, and `forward NAME PORT --cancel` undoes it. Use it only when
 the user asks for it; README.md, "Reaching a forwarded service from another computer on the local network", walks
 through it, a VirtualBox NAT guest included. On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`

@@ -4,6 +4,9 @@ An agent-first command line and Python interface to Google Colab, for AI agents.
 on top of Google's `colab` CLI (google-colab-cli), which must be installed and signed in. Linux
 only, Python >= 3.10; PyYAML (for setup recipes) is the one runtime dependency.
 
+In this document, "the local computer" is the computer where schu-colab is installed and run; "the
+VM" is the Colab machine it controls.
+
 **Agents: read [`AGENTS.md`](AGENTS.md) first** (also printed by `schu-colab guide`): the rules
 and short recipes for a CPU session, an L4 with ComfyUI, detached jobs, and stopping. This README is
 the full reference of every command.
@@ -14,7 +17,7 @@ the full reference of every command.
 pip install -e .
 ```
 
-## Check this computer
+## Check the local computer
 
 ```bash
 schu-colab doctor          # text report: ok/FAIL per check, a fix line under each failure
@@ -215,7 +218,7 @@ made with. The forward lives as long as the master: `stop` ends it, and the mast
 after 20 minutes with no ssh call and no open forwarded connection (a listening forward alone does
 not keep it up). `--list` reads a small record next to the master's known_hosts file and shows each
 forward's address (`0.0.0.0:8188 -> VM 127.0.0.1:8188`). The JSON result of `forward` and of `serve
---forward` has `bind`, `url` (to open on this computer), `lan_urls` (`[{"url", "interface"}]`, for
+--forward` has `bind`, `url` (to open on the local computer), `lan_urls` (`[{"url", "interface"}]`, for
 other computers) and `warning` (null for a 127.x address).
 
 In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None, forward=False,
@@ -226,18 +229,18 @@ bind)`.
 
 ## Reaching a forwarded service from another computer on the local network
 
-By default a forward listens on 127.0.0.1, so only this computer opens it. To let another computer
-on the same network open a service on the VM through this computer, bind the forward to a network
-address of this computer:
+By default a forward listens on 127.0.0.1, so only the local computer opens it. To let another computer
+on the same network open a service on the VM through the local computer, bind the forward to a network
+address of the local computer:
 
 ```bash
-schu-colab forward NAME 8188 --bind 0.0.0.0        # every IPv4 address of this computer
-schu-colab forward NAME 8188 --bind 192.168.1.20   # only this address (one of this computer's, see `ip -4 addr`)
+schu-colab forward NAME 8188 --bind 0.0.0.0        # every IPv4 address of the local computer
+schu-colab forward NAME 8188 --bind 192.168.1.20   # only this address (one of the local computer's, see `ip -4 addr`)
 ```
 
 `serve ... --bind ADDRESS` does the same once the service answers (the walkthrough below). `--bind`
-takes an IPv4 address of this computer or `0.0.0.0`; a host name, an IPv6 address, a multicast,
-broadcast or reserved address, or an address this computer does not have is an error (with `serve
+takes an IPv4 address of the local computer or `0.0.0.0`; a host name, an IPv6 address, a multicast,
+broadcast or reserved address, or an address the local computer does not have is an error (with `serve
 --bind`, before the job starts). A port below 1024 needs root here; give `--local` 1024 or more. No
 `GatewayPorts` setting is needed (ssh honours an explicit bind address), and schu-colab changes no
 ssh configuration, firewall rule or system setting.
@@ -251,7 +254,7 @@ check or change that. The command prints this warning (and `--json` carries it i
 
 ### Walkthrough: ComfyUI on a Colab VM, opened from another computer on the local network
 
-"This computer" runs schu-colab; "the other computer" has the browser. The session is `comfy1`.
+"The other computer" has the browser. The session is `comfy1`.
 
 1. Create the session, with the GPU of your choice:
 
@@ -272,7 +275,7 @@ check or change that. The command prints this warning (and `--json` carries it i
    schu-colab setup comfy1 --preset comfyui --nodes city96/ComfyUI-GGUF models.yaml   # the same, with a custom node
    ```
 
-3. Start ComfyUI and forward its port on every address of this computer. ComfyUI itself listens
+3. Start ComfyUI and forward its port on every address of the local computer. ComfyUI itself listens
    only on the VM's 127.0.0.1; the forward is what other computers reach. On a CPU session add
    `--cpu` to ComfyUI's command.
 
@@ -282,12 +285,12 @@ check or change that. The command prints this warning (and `--json` carries it i
 
    `serve` waits (up to 300 s) until port 8188 answers on the VM, then
    forwards it and prints `forwarded 0.0.0.0:L -> VM 127.0.0.1:8188`, one `http://ADDRESS:L/
-   (INTERFACE)` line per address of this computer it reads from the kernel (one per interface),
+   (INTERFACE)` line per address of the local computer it reads from the kernel (one per interface),
    `this computer: http://127.0.0.1:L/`, and the warning. L, the port here, is 8188 when that port is
    free here, otherwise the next free one; the steps below assume 8188. To bind one address only,
    give it instead of `0.0.0.0` (`--bind 192.168.1.20`).
 
-4. Find the address of this computer on the network the other computer is on. It is one of the
+4. Find the address of the local computer on the network the other computer is on. It is one of the
    addresses step 3 printed; `ip -4 addr` lists all of them (several per interface too):
 
    ```bash
@@ -295,10 +298,10 @@ check or change that. The command prints this warning (and `--json` carries it i
    ```
 
    Pick the one on the other computer's network (same prefix as the other computer's address,
-   192.168.1.x in this example). These are this computer's addresses; whether the other computer
+   192.168.1.x in this example). These are the local computer's addresses; whether the other computer
    reaches them depends on the network (see the next section).
 
-5. Check from this computer first, on the loopback address and on the network address:
+5. Check from the local computer first, on the loopback address and on the network address:
 
    ```bash
    curl -sS --max-time 10 http://127.0.0.1:8188/system_stats
@@ -308,9 +311,9 @@ check or change that. The command prints this warning (and `--json` carries it i
    Each prints ComfyUI's JSON (`"system"`, `"devices"`); a failure prints curl's reason.
    `schu-colab forward comfy1 --list` shows `0.0.0.0:8188 -> VM 127.0.0.1:8188`.
 
-6. On the other computer, open `http://192.168.1.20:8188/` in a browser (this computer's address
+6. On the other computer, open `http://192.168.1.20:8188/` in a browser (the local computer's address
    from step 4). When it does not load while step 5 worked, the network or a firewall stops it; when
-   this computer is a virtual machine, see the next section.
+   the local computer is a virtual machine, see the next section.
 
 7. Between uses, `schu-colab keepalive comfy1` keeps the kernel active (browser traffic goes over
    SSH, which Colab does not count as activity); it also keeps the session billing. It does not keep
@@ -331,7 +334,7 @@ check or change that. The command prints this warning (and `--json` carries it i
 
    A forward outlives the job it points to: `job kill` does not cancel it, `forward NAME PORT
    --cancel` does. ComfyUI goes on running on the VM; `schu-colab forward comfy1 8188` reaches it
-   from this computer only.
+   from the local computer only.
 
 9. Stop the session. It bills until this command; `stop` also ends the keepalive, the SSH master and
    every forward of the session.
@@ -341,9 +344,9 @@ check or change that. The command prints this warning (and `--json` carries it i
    schu-colab cost comfy1
    ```
 
-### When this computer is itself a virtual machine
+### When the local computer is itself a virtual machine
 
-The other computer reaches the forward only when this computer is reachable at ADDRESS. A VM guest
+The other computer reaches the forward only when the local computer is reachable at ADDRESS. A VM guest
 behind NAT or a container is not, without a port-forward rule or bridged networking.
 
 **Recognising NAT.** In a VirtualBox guest with a NAT adapter, `ip -4 -br addr` shows `10.0.2.15/24`
@@ -378,15 +381,15 @@ bridged --bridgeadapter1 HOST-INTERFACE`). The guest then gets its own address o
 
 ### Without `--bind`: an ssh forward from the other computer
 
-A safer way needs no `--bind`: when this computer runs an SSH server, the other computer makes its
-own forward to this computer's 127.0.0.1 forward and opens it locally:
+A safer way needs no `--bind`: when the local computer runs an SSH server, the other computer makes its
+own forward to the local computer's 127.0.0.1 forward and opens it locally:
 
 ```bash
 ssh -L 8188:127.0.0.1:8188 USER@THIS-COMPUTER    # run on the other computer
 # then open http://127.0.0.1:8188 there
 ```
 
-Only someone who can log in to this computer reaches the service that way.
+Only someone who can log in to the local computer reaches the service that way.
 
 ## Setting up a machine from a recipe
 
