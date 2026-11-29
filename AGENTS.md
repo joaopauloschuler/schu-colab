@@ -120,6 +120,16 @@ The shipped recipes `recipes/distill-smollm2-135m.yaml`, `recipes/distill-qwen3-
 takes `--template-arg enable_thinking=false` (it sets the generation prompt of `evaluate`'s answers);
 pass it to all three scripts.
 
+The scripts read three dataset layouts, detected from the columns: `sharegpt` (`{from, value}` lists),
+`messages` (`{role, content}` lists) and plain `text` (no chat template; `evaluate`'s assistant score is
+null). `--format sharegpt|messages|text` and `--column NAME` override the detection; `--max-rows N` reads
+only the first N rows (give all three scripts the same N). `recipes/dataset-smol-smoltalk.yaml` and
+`recipes/dataset-cosmopedia-v2-textbook-and-howto.yaml` download one of each to `/content/data/`:
+
+```bash
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned
+```
+
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
 reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`
 them). `train` writes a checkpoint to `OUT/checkpoints/` every `--save-minutes` (by default a third of `--minutes`, at most 10); after a

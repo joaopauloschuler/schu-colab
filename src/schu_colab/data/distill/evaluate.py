@@ -1,17 +1,17 @@
-"""Score causal language models on the held-out tail of a chat dataset (run on the VM).
+"""Score causal language models on the held-out tail of a dataset (run on the VM).
 
 Per model: the mean next-token cross-entropy and perplexity over every token of each rendered
-conversation (``all``) and over the tokens of its assistant turns (``assistant``: a token whose first
-character lies in an assistant message's text or in the end-of-turn token right after it), the token
-counts, the assistant messages not found in the rendered text, the parameter
-count, the seconds, and the greedy answers to :data:`distill_lib.PROMPTS`. Writes --out (JSON) and
-prints a table. ``python3 evaluate.py --help`` lists the arguments.
+conversation or text (``all``) and over the tokens of its assistant turns (``assistant``: a token whose
+first character lies in an assistant message's text or in the end-of-turn token right after it; None
+for ``text`` rows, which have no turns, with the reason in ``why``), the token counts, the assistant
+messages not found in the rendered text, the parameter count, the seconds, and the greedy answers to
+the chat prompts :data:`distill_lib.PROMPTS`. Writes --out (JSON) and prints a table.
+``python3 evaluate.py --help`` lists the arguments.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import sys
 import time
 from pathlib import Path
@@ -20,28 +20,29 @@ from typing import Any
 import distill_lib as lib
 
 
-def encode_rows(tokenizer: Any, rows: Any, indices: range, max_seq: int,
-                kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """``(encoded, missing)``: each row as ``{"ids", "assistant"}`` (token ids and the assistant-token mask), and
-    the count of assistant messages not found in the rendered text. A row that is not ShareGPT or that the
-    template refuses is left out."""
+def encode_rows(tokenizer: Any, rows: Any, layout: lib.Layout, indices: range, max_seq: int,
+                kwargs: dict[str, Any]) -> tuple[list[dict[str, Any]], int | None]:
+    """``(encoded, missing)``: each row as ``{"ids", "assistant"}`` (token ids and the assistant-token mask, all
+    False for text rows), and the count of assistant messages not found in the rendered text (None for text
+    rows). A row :func:`distill_lib.tokenize_row` skips is left out."""
     encoded, missing = [], 0
     ends = lib.end_markers(tokenizer)
     for index in indices:
         try:
-            tokens, text, messages = lib.tokenize_row(tokenizer, rows[index], max_seq, kwargs, offsets=True)
-        except Exception:  # a row that is not ShareGPT, or a template that refuses its role order
+            tokens, text, messages = lib.tokenize_row(tokenizer, rows[index], layout, max_seq, kwargs, offsets=True)
+        except lib.SkipRow:
             continue
         spans, lost = lib.content_spans(text, messages, ends)
         missing += lost
         if len(tokens["input_ids"]) >= 2:
             encoded.append({"row": index, "ids": tokens["input_ids"],
                             "assistant": lib.mask_from_offsets(tokens["offset_mapping"], spans)})
-    return encoded, missing
+    return encoded, None if layout.format == "text" else missing
 
 
-def score(model: Any, encoded: list[dict[str, Any]], where: str, precision: str) -> dict[str, Any]:
-    """Cross-entropy sums and token counts over ``encoded``: all tokens and assistant tokens."""
+def score(model: Any, encoded: list[dict[str, Any]], where: str, precision: str, layout: lib.Layout) -> dict[str, Any]:
+    """Cross-entropy sums and token counts over ``encoded``: all tokens and assistant tokens
+    (:func:`distill_lib.part_scores`)."""
     import torch
     sums = {"all": 0.0, "assistant": 0.0}
     counts = {"all": 0, "assistant": 0}
@@ -56,12 +57,7 @@ def score(model: Any, encoded: list[dict[str, Any]], where: str, precision: str)
             counts["all"] += losses.numel()
             sums["assistant"] += float(losses[target].sum())
             counts["assistant"] += int(target.sum())
-    result = {}
-    for part in sums:
-        loss = sums[part] / counts[part] if counts[part] else None
-        result[part] = {"loss": None if loss is None else round(loss, 5),
-                        "perplexity": None if loss is None else round(math.exp(loss), 3), "tokens": counts[part]}
-    return result
+    return lib.part_scores(sums, counts, layout)
 
 
 def answer(model: Any, tokenizer: Any, where: str, max_new_tokens: int, kwargs: dict[str, Any]) -> list[dict[str, str]]:
@@ -83,12 +79,16 @@ def table(models: list[dict[str, Any]]) -> str:
     """The human-readable summary: one line per model."""
     lines = [f"{'model':<40} {'layers':>6} {'params':>12} {'loss all':>9} {'ppl all':>9} {'loss asst':>9} "
              f"{'ppl asst':>9} {'seconds':>8}"]
+    def number(value: float | None, digits: int) -> str:
+        return f"{'-':>9}" if value is None else f"{value:>9.{digits}f}"
+
     for found in models:
         every, assistant = found["scores"]["all"], found["scores"]["assistant"]
         lines.append(f"{Path(found['model']).name[:40]:<40} {found['layers']:>6} {found['parameters']['total']:>12,} "
-                     f"{every['loss'] or 0:>9.4f} {every['perplexity'] or 0:>9.2f} {assistant['loss'] or 0:>9.4f} "
-                     f"{assistant['perplexity'] or 0:>9.2f} {found['seconds']['score']:>8.1f}")
-    return "\n".join(lines)
+                     f"{number(every['loss'], 4)} {number(every['perplexity'], 2)} {number(assistant['loss'], 4)} "
+                     f"{number(assistant['perplexity'], 2)} {found['seconds']['score']:>8.1f}")
+    why = next((found["scores"]["assistant"]["why"] for found in models if "why" in found["scores"]["assistant"]), None)
+    return "\n".join(lines + ([f"assistant: - ({why})"] if why else []))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -100,23 +100,25 @@ def main(argv: list[str] | None = None) -> int:
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
-    rows = lib.open_dataset(args.data)
+    rows, layout = lib.open_rows(args)
     _, held_out = lib.split_rows(len(rows))
     indices = held_out[:args.rows]
     if not indices:
         raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows to score "
-                         f"(the held-out tail is the last {lib.HELD_OUT_ROWS} rows, at most a tenth of the dataset)")
+                         f"(the held-out tail is the last {lib.HELD_OUT_ROWS} rows, at most a tenth of the dataset"
+                         f"{', of the first --max-rows' if args.max_rows else ''})")
     lib.say(f"{len(rows)} rows; scoring held-out rows {indices.start}-{indices.stop - 1} on {where}")
     models = []
     for folder in args.model:
         start = time.monotonic()
         model, tokenizer = lib.load_model(folder, where)
         loaded = time.monotonic()
-        encoded, missing = encode_rows(tokenizer, rows, indices, args.max_seq, kwargs)
+        encoded, missing = encode_rows(tokenizer, rows, layout, indices, args.max_seq, kwargs)
         if not encoded:
-            raise SystemExit(f"{args.data}: none of the held-out rows {indices.start}-{indices.stop - 1} is a ShareGPT "
-                             f"conversation that the chat template of {folder} renders")
-        scores = score(model, encoded, where, args.precision)
+            raise SystemExit(f"{args.data}: none of the held-out rows {indices.start}-{indices.stop - 1} gives 2 tokens "
+                             f"or more with the tokenizer of {folder} ({lib.describe_layout(layout)}); every one was "
+                             "empty or refused by the chat template")
+        scores = score(model, encoded, where, args.precision, layout)
         scored = time.monotonic()
         answers = answer(model, tokenizer, where, args.max_new_tokens, kwargs)
         found = {"model": str(folder), "layers": model.config.num_hidden_layers,
@@ -126,12 +128,14 @@ def main(argv: list[str] | None = None) -> int:
                  "seconds": {"load": round(loaded - start, 1), "score": round(scored - loaded, 1),
                              "answers": round(time.monotonic() - scored, 1)}}
         models.append(found)
-        lib.say(f"{folder}: loss {scores['all']['loss']} (all), {scores['assistant']['loss']} (assistant) "
+        assistant = scores["assistant"].get("why", scores["assistant"]["loss"])
+        lib.say(f"{folder}: loss {scores['all']['loss']} (all), {assistant} (assistant) "
                 f"over {scores['all']['tokens']} tokens")
         del model
         if where == "cuda":
             torch.cuda.empty_cache()
-    report = {"data": str(args.data), "held_out": {"start": held_out.start, "stop": held_out.stop},
+    report = {"data": str(args.data), "layout": layout.as_dict(), "max_rows": args.max_rows, "dataset_rows": len(rows),
+              "held_out": {"start": held_out.start, "stop": held_out.stop},
               "rows": [indices.start, indices.stop], "max_seq": args.max_seq, "precision": args.precision,
               "template_args": kwargs, "max_new_tokens": args.max_new_tokens, "models": models,
               "seconds": round(time.monotonic() - began, 1)}

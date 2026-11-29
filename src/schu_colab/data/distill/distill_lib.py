@@ -1,7 +1,7 @@
 """Shared parts of the distillation scripts that ``schu-colab distill`` runs on a Colab VM.
 
 This module imports only the standard library at the top: the argument parsers and the pure logic
-(held-out split, ShareGPT rows to chat messages, the block choice from a distance table, the layer
+(held-out split, the dataset layout, rows to chat messages, the block choice from a distance table, the layer
 count to remove, the per-layer config lists, parameter accounting, the training schedule, batches,
 checkpoint names and the student-to-teacher hidden-state map) run without torch, so ``schu-colab`` can
 check script arguments and print ``--help`` on a computer without torch. The functions that need
@@ -11,9 +11,15 @@ torch, transformers or datasets import them when called.
   ``datasets.load_dataset`` gives them). ``prune`` measures on rows before them and ``evaluate`` reads
   only them; ``train`` trains only on the rows before them (and scores a few held-out rows, without
   gradients, to log progress).
-- **Rows**: ShareGPT, a ``conversations`` list of ``{from, value}`` (``human``/``user``,
-  ``gpt``/``assistant``, ``system``), become ``{"role", "content"}`` lists (:func:`to_messages`)
-  rendered with the model's own chat template. A row that does not fit is skipped and counted.
+- **Layouts** (:data:`FORMATS`, decided once by :func:`detect_layout` from the column names and the
+  first rows, or given with ``--format`` and ``--column``): ``sharegpt``, a list of ``{from, value}``
+  (``human``/``user``, ``gpt``/``assistant``, ``system``); ``messages``, a list of ``{role, content}``;
+  ``text``, a string. Chat rows become ``{"role", "content"}`` lists (:func:`to_messages`) rendered with
+  the model's own chat template; text rows are tokenized as the tokenizer does raw text. A row with no
+  text, or one the template refuses, is skipped and counted (:class:`SkipRow`); a row of another shape
+  stops the script.
+- **Row limit**: ``--max-rows N`` reads only the first N rows of the split; the held-out tail is taken
+  from those.
 """
 
 from __future__ import annotations
@@ -26,13 +32,21 @@ import random
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 #: Rows at the end of the dataset that measurement and training never read.
 HELD_OUT_ROWS = 1000
 #: The share of the dataset the held-out tail may take at most (a small dataset keeps most rows).
 HELD_OUT_SHARE = 0.1
-#: ShareGPT speaker names and the chat roles they become.
+#: The dataset layouts the scripts read, and what each column holds.
+FORMATS = {"sharegpt": "a list of {from, value}", "messages": "a list of {role, content}", "text": "a string"}
+#: The column a layout is read from when several columns hold it and --column is not given.
+DEFAULT_COLUMNS = {"sharegpt": "conversations", "messages": "messages", "text": "text"}
+#: The first rows :func:`detect_layout` looks at.
+DETECT_ROWS = 16
+#: Why ``evaluate`` gives no assistant score for text rows.
+NO_TURNS = "text rows have no assistant turns; only the loss over all tokens applies"
+#: ShareGPT speaker names and ``messages`` roles, and the chat roles they become.
 ROLES = {"human": "user", "user": "user", "gpt": "assistant", "assistant": "assistant",
          "system": "system", "chatgpt": "assistant", "bing": "assistant", "bard": "assistant"}
 #: The chat prompts ``evaluate`` answers with every model (greedy decoding).
@@ -49,8 +63,8 @@ CHOICES = ("loss", "distance")
 #: Which hidden states ``train`` matches (:func:`hidden_pairs`).
 HIDDEN_STATES = ("boundary", "final", "all")
 #: Arguments a resumed training run must share with the run that wrote the checkpoint.
-RESUME_FIXED = ("teacher", "student", "data", "max_seq", "batch_tokens", "accumulate", "seed", "template_arg",
-                "precision")
+RESUME_FIXED = ("teacher", "student", "data", "format", "column", "max_rows", "max_seq", "batch_tokens", "accumulate",
+                "seed", "template_arg", "precision")
 #: The largest share of the budget the learning-rate warmup takes.
 WARMUP_SHARE = 0.05
 #: The largest share of the training time that periodic checkpoint writing takes (:func:`next_save_at`).
@@ -142,16 +156,28 @@ def _not_negative_float(text: str) -> float:
 
 
 def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
-    parser.add_argument("--data", required=True, type=Path, metavar="DIR",
-                        help="the dataset folder (datasets.load_dataset reads it) with a ShareGPT 'conversations' column: "
-                             "a list of {from, value}")
+    data = parser.add_argument_group("dataset")
+    data.add_argument("--data", required=True, type=Path, metavar="DIR",
+                      help="the dataset folder: one datasets.load_dataset reads (a Hugging Face dataset repo), or "
+                           "parquet, jsonl/json, csv, txt or zipped txt files (txt: one row per line)")
+    data.add_argument("--format", choices=tuple(FORMATS),
+                      help="the layout of the rows: sharegpt (a list of {from, value}), messages (a list of {role, "
+                           "content}) or text (a string, tokenized as is: no chat template, no roles); default: "
+                           "detected from the columns and the first rows")
+    data.add_argument("--column", metavar="NAME",
+                      help="the column the rows are read from (default: the one that holds the layout; "
+                           "conversations, messages or text when several do)")
+    data.add_argument("--max-rows", type=_positive, metavar="N",
+                      help="read only the first N rows of the dataset; the held-out tail is taken from them, so give "
+                           "prune, train and evaluate the same N (default: every row)")
     parser.add_argument("--max-seq", type=_positive, default=512, metavar="TOKENS",
-                        help="cut each rendered conversation to this many tokens (default 512)")
+                        help="cut each rendered conversation or text to this many tokens (default 512)")
     parser.add_argument("--precision", choices=PRECISIONS, default=precision,
                         help=f"compute in float32 or under 16-bit autocast (default {precision}); weights stay float32")
     parser.add_argument("--template-arg", type=_template_arg, action="append", metavar="KEY=VALUE",
                         help="a keyword for the tokenizer's apply_chat_template (true/false/integers are typed), "
-                             "e.g. enable_thinking=false; repeatable")
+                             "e.g. enable_thinking=false; repeatable; text rows use no template (evaluate's answers "
+                             "still do)")
 
 
 def prune_parser() -> argparse.ArgumentParser:
@@ -194,10 +220,11 @@ def evaluate_parser() -> argparse.ArgumentParser:
     """The arguments of ``evaluate.py``."""
     parser = argparse.ArgumentParser(
         prog="evaluate.py",
-        description="Score one or more causal language models on the held-out tail of a chat dataset: mean token "
-                    "cross-entropy and perplexity over every token of each rendered conversation and over the "
-                    "tokens of its assistant messages, the token counts, seconds and parameter counts, and the "
-                    "greedy answers to a fixed set of chat prompts. Writes --out (JSON) and prints a table.")
+        description="Score one or more causal language models on the held-out tail of a dataset: mean token "
+                    "cross-entropy and perplexity over every token of each rendered conversation or text and over "
+                    "the tokens of its assistant messages (none for text rows), the token counts, seconds and "
+                    "parameter counts, and the greedy answers to a fixed set of chat prompts. Writes --out (JSON) "
+                    "and prints a table.")
     parser.add_argument("--model", required=True, action="append", type=Path, metavar="DIR",
                         help="a model folder (repeat for several; the first is the reference in the table)")
     parser.add_argument("--out", required=True, type=Path, metavar="FILE.json", help="the report file")
@@ -326,21 +353,176 @@ def sample_rows(rows: range, count: int, seed: int) -> list[int]:
     return sorted(random.Random(seed).sample(rows, count))
 
 
-def to_messages(row: dict[str, Any]) -> list[dict[str, str]]:
-    """The chat messages of a ShareGPT row (a ``conversations`` list of ``{from, value}``) as ``{"role",
-    "content"}``; turns with an unknown speaker or empty text are left out. A row without such a list, or
-    with no message left, raises ``ValueError``."""
-    value = row.get("conversations")
-    if not isinstance(value, (list, tuple)) or not all(isinstance(turn, dict) and "from" in turn for turn in value):
-        raise ValueError(f"the row has no 'conversations' list of {{from, value}} (its keys: {', '.join(map(str, row))})")
+def folder_listing(folder: Path, shown: int = 12) -> str:
+    """The files under ``folder`` (links followed, ``.cache`` and ``.git`` left out) with their sizes, for an error
+    text: the first ``shown`` and how many more."""
+    found = sorted(path for path in folder.rglob("*") if path.is_file()
+                   and not {".cache", ".git"} & set(path.relative_to(folder).parts))
+    if not found:
+        return "no files"
+    parts = [f"{path.relative_to(folder)} ({path.stat().st_size:,} bytes)" for path in found[:shown]]
+    more = f" and {len(found) - shown} more" if len(found) > shown else ""
+    return ", ".join(parts) + more
+
+
+class LayoutError(ValueError):
+    """The dataset's layout cannot be told, or is not the one asked for."""
+
+
+class SkipRow(ValueError):
+    """A row of the right layout that gives nothing to score: no text, or one the chat template refuses."""
+
+
+class Layout(NamedTuple):
+    """How rows are read: the :data:`FORMATS` key and the column, and whether they were ``detected`` (else given)."""
+    format: str
+    column: str
+    detected: bool = True
+
+    def as_dict(self) -> dict[str, Any]:
+        """The layout as the reports give it."""
+        return {"format": self.format, "column": self.column, "detected": self.detected}
+
+
+def value_layout(value: Any) -> str | None:
+    """The :data:`FORMATS` key whose shape ``value`` (one row's column) has, or None."""
+    if isinstance(value, str):
+        return "text"
+    if isinstance(value, (list, tuple)) and value and all(isinstance(turn, dict) for turn in value):
+        if all("from" in turn and "value" in turn for turn in value):
+            return "sharegpt"
+        if all("role" in turn and "content" in turn for turn in value):
+            return "messages"
+    return None
+
+
+def describe_value(value: Any) -> str:
+    """A short description of one row's column for error texts: ``a list of {from, value}``, ``a string``, ``int``..."""
+    found = value_layout(value)
+    if found:
+        return FORMATS[found]
+    if isinstance(value, (list, tuple)):
+        if not value:
+            return "an empty list"
+        if all(isinstance(item, dict) for item in value):
+            keys = sorted({str(key) for item in value for key in item})
+            return "a list of {" + ", ".join(keys) + "}"
+        return f"a list of {type(value[0]).__name__}"
+    return type(value).__name__
+
+
+def column_layout(values: Sequence[Any]) -> str | None:
+    """The layout every one of ``values`` (a column over the first rows) has, None and empty lists left out;
+    None when they differ or none is left."""
+    found = {value_layout(value) for value in values if value is not None and value != [] and value != ()}
+    return found.pop() if len(found) == 1 else None
+
+
+def describe_columns(columns: Sequence[str], sample: Sequence[dict[str, Any]]) -> str:
+    """``name (what it holds), ...`` of the dataset's columns over the first rows, for error texts."""
+    parts = []
+    for name in columns:
+        values = [row.get(name) for row in sample]
+        layout = column_layout(values)
+        if layout:
+            parts.append(f"{name} ({FORMATS[layout]})")
+        else:
+            shown = next((value for value in values if value is not None), None)
+            parts.append(f"{name} ({describe_value(shown)})")
+    return ", ".join(parts) or "none"
+
+
+def detect_layout(columns: Sequence[str], sample: Sequence[dict[str, Any]], format: str | None = None,
+                  column: str | None = None) -> Layout:
+    """The :class:`Layout` of a dataset with ``columns``, judged on ``sample`` (its first rows). ``format`` and
+    ``column`` (``--format``, ``--column``) override the guess and are checked against the rows. Without them the
+    one column holding a chat layout (sharegpt or messages) wins, else a ``text`` column or the only string
+    column; when several fit, the one named in :data:`DEFAULT_COLUMNS`. Anything else raises :class:`LayoutError`
+    naming the columns found and the flags."""
+    if not sample:
+        raise LayoutError("the dataset has no rows")
+    found = describe_columns(columns, sample)
+    flags = f"give it with --format {'|'.join(FORMATS)} and --column NAME"
+    layouts = {name: column_layout([row.get(name) for row in sample]) for name in columns}
+    if column is not None:
+        if column not in columns:
+            raise LayoutError(f"--column {column} is not a column of the dataset; its columns: {found}")
+        held = layouts[column]
+        if format is not None and held != format:
+            raise LayoutError(f"--column {column} does not hold the {format} layout ({FORMATS[format]}); "
+                              f"its columns: {found}")
+        if held is None:
+            raise LayoutError(f"--column {column} holds none of the layouts ({'; '.join(f'{key}: {text}' for key, text in FORMATS.items())}); "
+                              f"its columns: {found}")
+        return Layout(held, column, detected=False)
+    wanted = [format] if format is not None else ["sharegpt", "messages"]
+    fits = [name for name in columns if layouts[name] in wanted]
+    if not fits and format is None:
+        fits = [name for name in columns if layouts[name] == "text"]
+    if len(fits) > 1:
+        named = [name for name in fits if name == DEFAULT_COLUMNS[layouts[name]]]
+        fits = named if len(named) == 1 else fits
+    if len(fits) == 1:
+        return Layout(layouts[fits[0]], fits[0], detected=format is None)
+    if format is not None:
+        what = "no column holds" if not fits else f"several columns ({', '.join(fits)}) hold"
+        raise LayoutError(f"{what} the {format} layout ({FORMATS[format]}); its columns: {found}; "
+                          "name one with --column NAME")
+    what = "no column holds" if not fits else f"several columns ({', '.join(fits)}) could hold"
+    raise LayoutError(f"cannot tell the dataset's layout: {what} a conversation or a text; its columns: {found}; "
+                      f"{flags}")
+
+
+def to_messages(row: dict[str, Any], layout: Layout) -> list[dict[str, str]]:
+    """The chat messages of a ``sharegpt`` or ``messages`` row as ``{"role", "content"}``; turns with an unknown
+    speaker or empty text are left out. A row with no message left raises :class:`SkipRow`; a column of
+    another shape raises :class:`LayoutError`."""
+    value = row.get(layout.column)
+    if value is None or value == [] or value == ():
+        raise SkipRow(f"the row's {layout.column!r} is empty")
+    if layout.format not in ("sharegpt", "messages") or value_layout(value) != layout.format:
+        raise LayoutError(f"a row's {layout.column!r} holds {describe_value(value)}, not the {layout.format} layout "
+                          f"({FORMATS.get(layout.format, '?')}); give the layout with --format and --column")
+    speaker, words = ("from", "value") if layout.format == "sharegpt" else ("role", "content")
     messages = []
     for turn in value:
-        role, text = ROLES.get(str(turn.get("from")).lower()), turn.get("value")
+        role, text = ROLES.get(str(turn.get(speaker)).lower()), turn.get(words)
         if role and isinstance(text, str) and text.strip():
             messages.append({"role": role, "content": text})
     if not messages:
-        raise ValueError("the row holds no message with text")
+        raise SkipRow("the row holds no message with text")
     return messages
+
+
+def row_text(row: dict[str, Any], layout: Layout) -> str:
+    """The text of a ``text`` row; an empty one raises :class:`SkipRow`, another shape :class:`LayoutError`."""
+    value = row.get(layout.column)
+    if not isinstance(value, str):
+        raise LayoutError(f"a row's {layout.column!r} holds {describe_value(value)}, not the text layout (a string); "
+                          "give the layout with --format and --column")
+    if not value.strip():
+        raise SkipRow(f"the row's {layout.column!r} is empty")
+    return value
+
+
+def describe_layout(layout: Layout) -> str:
+    """The layout in words for logs and error texts."""
+    return (f"layout {layout.format} ({FORMATS[layout.format]}) in column {layout.column!r}, "
+            f"{'detected; --format and --column override it' if layout.detected else 'as given'}")
+
+
+def part_scores(sums: dict[str, float], counts: dict[str, int], layout: Layout) -> dict[str, Any]:
+    """``evaluate``'s scores per part (``all``, ``assistant``) from cross-entropy sums and token counts: loss,
+    perplexity and tokens, None where no token was counted; text rows also get the reason the assistant
+    part is None (``why``)."""
+    result: dict[str, Any] = {}
+    for part in sums:
+        loss = sums[part] / counts[part] if counts[part] else None
+        result[part] = {"loss": None if loss is None else round(loss, 5),
+                        "perplexity": None if loss is None else round(math.exp(loss), 3), "tokens": counts[part]}
+    if layout.format == "text" and "assistant" in result:
+        result["assistant"]["why"] = NO_TURNS
+    return result
 
 
 def content_spans(text: str, messages: Sequence[dict[str, str]], ends: Sequence[str] = (),
@@ -616,44 +798,79 @@ def load_model(folder: Path, where: str) -> tuple[Any, Any]:
     return model, tokenizer
 
 
-def open_dataset(folder: Path) -> Any:
-    """The ``train`` split (or the first) of the dataset in ``folder`` (``datasets.load_dataset`` on the folder)."""
+def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
+    """The ``train`` split (or the first) of the dataset in ``folder``, read by ``datasets.load_dataset`` (a
+    Hugging Face dataset repo, or parquet, json/jsonl, csv, txt or zipped txt files). With ``max_rows``, only its
+    first ``max_rows`` rows, streamed and held in memory, so a large dataset is not converted in full. A folder
+    it cannot read stops the script naming what the folder holds."""
     import datasets
-    found = datasets.load_dataset(str(folder))
-    return found["train"] if "train" in found else found[next(iter(found))]
+    if not folder.is_dir():
+        raise SystemExit(f"--data {folder} is not a folder; give the dataset folder (a recipe's hf dest)")
+    try:
+        found = datasets.load_dataset(str(folder), streaming=max_rows is not None)
+        split = found["train"] if "train" in found else found[next(iter(found))]
+        if max_rows is None:
+            return split
+        return datasets.Dataset.from_list(list(split.take(max_rows)), features=split.features)
+    except Exception as error:  # whatever datasets raises for a folder it cannot read
+        raise SystemExit(f"--data {folder}: datasets.load_dataset cannot read it ({type(error).__name__}: {error}); "
+                         f"the folder holds {folder_listing(folder)}; it reads a Hugging Face dataset repo or parquet, "
+                         "json/jsonl, csv, txt or zipped txt files") from None
 
 
-def tokenize_row(tokenizer: Any, row: dict[str, Any], max_seq: int, kwargs: dict[str, Any],
+def open_rows(args: argparse.Namespace) -> tuple[Any, Layout]:
+    """``(rows, layout)`` of ``--data``: :func:`open_dataset` (``--max-rows``) and :func:`detect_layout` on its first
+    rows with ``--format`` and ``--column``; a layout it cannot tell stops the script."""
+    rows = open_dataset(args.data, args.max_rows)
+    sample = rows.select(range(min(DETECT_ROWS, len(rows)))).to_list()
+    try:
+        layout = detect_layout(rows.column_names, sample, args.format, args.column)
+    except LayoutError as error:
+        raise SystemExit(f"--data {args.data}: {error}") from None
+    limit = f" (the first --max-rows {args.max_rows})" if args.max_rows else ""
+    say(f"{args.data}: {len(rows):,} rows{limit}; {describe_layout(layout)}")
+    return rows, layout
+
+
+def tokenize_row(tokenizer: Any, row: dict[str, Any], layout: Layout, max_seq: int, kwargs: dict[str, Any],
                  offsets: bool = False) -> tuple[dict[str, Any], str, list[dict[str, str]]]:
-    """``(tokens, text, messages)`` of one row: its messages rendered with the chat template (which holds any
-    special tokens) and cut to ``max_seq`` tokens. A row that does not fit raises ``ValueError`` (or the
-    template's own error)."""
-    messages = to_messages(row)
-    text = tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+    """``(tokens, text, messages)`` of one row cut to ``max_seq`` tokens. A chat row: its messages rendered with
+    the chat template (which holds any special tokens). A text row: the text as the tokenizer encodes raw
+    text (its own special tokens, such as a BOS), no messages. A row with nothing to score raises
+    :class:`SkipRow`, one of another shape :class:`LayoutError`."""
+    if layout.format == "text":
+        text = row_text(row, layout)
+        return tokenizer(text, truncation=True, max_length=max_seq, return_offsets_mapping=offsets), text, []
+    messages = to_messages(row, layout)
+    try:
+        text = tokenizer.apply_chat_template(messages, tokenize=False, **kwargs)
+    except Exception as error:  # the template's own refusal (a role order it does not take, a jinja error)
+        raise SkipRow(f"the chat template refuses the row: {type(error).__name__}: {error}") from None
     tokens = tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_seq,
                        return_offsets_mapping=offsets)
     return tokens, text, messages
 
 
-def _tokenize_batch(batch: dict[str, list[Any]], tokenizer: Any, max_seq: int,
+def _tokenize_batch(batch: dict[str, list[Any]], tokenizer: Any, layout: Layout, max_seq: int,
                     kwargs: dict[str, Any]) -> dict[str, list[Any]]:
     ids = []
     for values in zip(*batch.values()):
         try:
-            ids.append(tokenize_row(tokenizer, dict(zip(batch, values)), max_seq, kwargs)[0]["input_ids"])
-        except Exception:  # a row that is not ShareGPT, or a template that refuses its role order: length 0
+            ids.append(tokenize_row(tokenizer, dict(zip(batch, values)), layout, max_seq, kwargs)[0]["input_ids"])
+        except SkipRow:
             ids.append([])
     return {"input_ids": ids, "length": [len(found) for found in ids]}
 
 
-def tokenize_rows(rows: Any, indices: range, tokenizer: Any, max_seq: int, kwargs: dict[str, Any]) -> Any:
+def tokenize_rows(rows: Any, indices: range, tokenizer: Any, layout: Layout, max_seq: int,
+                  kwargs: dict[str, Any]) -> Any:
     """The rows ``indices`` of the dataset ``rows`` as a dataset of ``input_ids`` and ``length`` (0 for a row
-    :func:`tokenize_row` refuses), one row each in the same order, made in parallel processes
-    (``datasets.map``, which caches the result for a later run)."""
+    :func:`tokenize_row` skips), one row each in the same order, made in parallel processes
+    (``datasets.map``, which caches the result for a later run when the dataset was read in full)."""
     subset = rows.select(indices)
     return subset.map(_tokenize_batch, batched=True, batch_size=256, num_proc=min(8, os.cpu_count() or 1),
                       remove_columns=subset.column_names,
-                      fn_kwargs={"tokenizer": tokenizer, "max_seq": max_seq, "kwargs": kwargs},
+                      fn_kwargs={"tokenizer": tokenizer, "layout": layout, "max_seq": max_seq, "kwargs": kwargs},
                       desc="tokenizing")
 
 

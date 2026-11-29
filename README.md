@@ -336,15 +336,22 @@ schu-colab pull gpu1 /content/students/eval.json
 ```
 
 `recipes/distill-qwen3-0.6b.yaml` and `recipes/distill-granite-4.0-350m.yaml` lay out Qwen3-0.6B and
-granite-4.0-350m the same way. Qwen3 takes `--template-arg enable_thinking=false` (it sets the
+granite-4.0-350m the same way. `recipes/dataset-smol-smoltalk.yaml` (one train shard, `messages` layout) and
+`recipes/dataset-cosmopedia-v2-textbook-and-howto.yaml` (a zipped text file, one document per line; use
+`--max-rows`) download two more datasets to `/content/data/`. Qwen3 takes `--template-arg enable_thinking=false` (it sets the
 generation prompt of `evaluate`'s answers); pass it to all three scripts.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
 checks ARGS with the script's own parser on the local computer, and starts the job (id
 `SCRIPT-HHMMSS-xxxx` by default; `job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
-`-- --help` prints the script's arguments and starts nothing. The dataset holds ShareGPT rows (a
-`conversations` list of `{from, value}`), rendered with each model's chat template; its last 1000 rows
-(at most a tenth of it) are held out: `prune` never reads them, `train` trains only on the rows before
+`-- --help` prints the script's arguments and starts nothing. `--data` is a folder `datasets.load_dataset`
+reads (a dataset repo, or parquet, jsonl, csv, txt or zipped txt files). Its rows are in one of three
+layouts, detected from the columns and the first rows: `sharegpt` (a list of `{from, value}`) or
+`messages` (a list of `{role, content}`), rendered with each model's chat template, or `text` (a string,
+tokenized as it is, with no template and no assistant turns). `--format sharegpt|messages|text` and
+`--column NAME` override the detection; a layout it cannot tell is an error that lists the columns.
+`--max-rows N` reads only the first N rows (give all three scripts the same N). The last 1000 rows
+(at most a tenth of them) are held out: `prune` never reads them, `train` trains only on the rows before
 them (and scores a few held-out rows to log progress), `evaluate` reads only them.
 
 - `prune` removes `--fraction` (default 0.25, rounded to the nearest count, a half up: 30 layers lose 8)
@@ -379,7 +386,8 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
 - `evaluate` scores each `--model` on the first `--rows` (default 200) held-out rows: mean next-token
   cross-entropy and perplexity over all tokens and over the tokens of assistant turns (each assistant
   message and the end-of-turn token after it), token counts, assistant messages not found in the
-  rendered text, parameter counts and seconds, plus greedy answers to five fixed chat prompts. It writes
+  rendered text, parameter counts and seconds, plus greedy answers to five fixed chat prompts. For `text`
+  rows the assistant score is null, with the reason in the report. It writes
   `--out` (JSON) and prints a table; a dataset too small for held-out rows is an error.
 
 All three take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32 for `prune`

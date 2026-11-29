@@ -75,5 +75,6 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `save_pretrained` and `train.json`. One hour on an L4 for SmolLM2-135M, then `evaluate`.
 - [x] **Step 21 — distill on Qwen3-0.6B and Granite-4.0-350M.** The same prune, train and evaluate on
   `unsloth/Qwen3-0.6B` and `ibm-granite/granite-4.0-350m` (`granitemoehybrid`), with their recipes.
-- [ ] **Step 22 — distill: more dataset layouts.** Accept datasets in the `messages` (`{role, content}`) and
-  plain `text` layouts besides ShareGPT, detected per dataset, with `--format` and `--column` to override.
+- [x] **Step 22 — distill: more dataset layouts.** Accept datasets in the `messages` (`{role, content}`) and
+  plain `text` layouts besides ShareGPT, detected per dataset, with `--format` and `--column` to override,
+  and `--max-rows N` for large datasets; recipes for smol-smoltalk and cosmopedia-v2-textbook-and-howto.

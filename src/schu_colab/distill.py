@@ -150,7 +150,8 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "costs the least loss (or the least angular distance, or --layers A-B) and save the shorter model. train: "
                     "train every weight of the student to reproduce the teacher (KL, hidden states), with "
                     "checkpoints and --resume. evaluate: "
-                    "loss, perplexity and greedy answers of models on the held-out rows of a chat dataset. "
+                    "loss, perplexity and greedy answers of models on the held-out rows of a dataset (sharegpt, messages "
+                    "or plain text rows). "
                     "Everything after `--` goes to the script; `-- --help` prints its arguments here and starts "
                     "nothing. The job's log, wait and kill are `schu-colab job logs|wait|kill NAME ID`.")
     parser.add_argument("name", metavar="NAME")

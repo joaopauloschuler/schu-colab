@@ -355,6 +355,10 @@ def main(argv: list[str] | None = None) -> int:
     for name in lib.partial_checkpoints(path.name for path in folder.iterdir()) if folder.is_dir() else ():
         (folder / name).unlink()
 
+    rows, layout = lib.open_rows(args)
+    train, held_out = lib.split_rows(len(rows))
+    if not held_out:
+        raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows")
     lib.say(f"loading the teacher {args.teacher} and the student {args.student} on {where}")
     teacher, teacher_tokenizer = lib.load_model(args.teacher, where)
     teacher.requires_grad_(False)
@@ -373,24 +377,22 @@ def main(argv: list[str] | None = None) -> int:
     scaler = torch.amp.GradScaler(where, enabled=args.precision == "fp16")
 
     lib.say(f"models ready after {time.monotonic() - began:.0f} s; tokenizing the training rows")
-    rows = lib.open_dataset(args.data)
-    train, held_out = lib.split_rows(len(rows))
-    if not held_out:
-        raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows")
-    tokenized = lib.tokenize_rows(rows, train, tokenizer, args.max_seq, kwargs)
+    tokenized = lib.tokenize_rows(rows, train, tokenizer, layout, args.max_seq, kwargs)
     all_lengths = tokenized.select_columns(["length"])[:]["length"]
     usable = [index for index, length in enumerate(all_lengths) if length >= 2]
     lengths = [all_lengths[index] for index in usable]
     if not usable:
-        raise SystemExit(f"{args.data}: no ShareGPT row before the held-out tail renders with the chat template")
+        raise SystemExit(f"{args.data}: no {layout.format} row before the held-out tail gives 2 tokens or more "
+                         f"({lib.describe_layout(layout)}); every one was empty or refused by the chat template")
     evaluation = []
     for index in held_out[:args.eval_rows]:
-        with contextlib.suppress(Exception):  # a row that is not ShareGPT, or that the template refuses
-            ids = lib.tokenize_row(tokenizer, rows[index], args.max_seq, kwargs)[0]["input_ids"]
+        with contextlib.suppress(lib.SkipRow):
+            ids = lib.tokenize_row(tokenizer, rows[index], layout, args.max_seq, kwargs)[0]["input_ids"]
             if len(ids) >= 2:
                 evaluation.append(ids)
     if not evaluation:
-        raise SystemExit(f"{args.data}: none of the first {args.eval_rows} held-out rows renders with the chat template")
+        raise SystemExit(f"{args.data}: none of the first {args.eval_rows} held-out rows gives 2 tokens or more "
+                         f"({lib.describe_layout(layout)})")
     parameters = lib.count_parameters(student)
     lib.say(f"student {parameters['total']:,} parameters, {student_layers} layers; teacher {teacher_layers} layers; "
             f"hidden pairs (student state, teacher state) {pairs}; {len(usable)} training rows of {len(train)} "
@@ -532,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
     check = lib.reload_check(student, args.out, evaluation[:4], where)
     report = {
         "args": record, "teacher": str(args.teacher), "student": str(args.student), "out": str(args.out),
+        "layout": layout.as_dict(), "rows": len(rows),
         "parameters": parameters, "layers": {"teacher": teacher_layers, "student": student_layers}, "keep": keep,
         "hidden_pairs": pairs, "training_rows": len(usable), "skipped_rows": len(train) - len(usable),
         "held_out": {"start": held_out.start, "stop": held_out.stop, "scored_rows": len(evaluation)},

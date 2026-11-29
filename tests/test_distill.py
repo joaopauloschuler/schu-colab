@@ -76,16 +76,150 @@ def test_held_out_rows_are_one_fixed_tail() -> None:
     assert lib.split_rows(5) == (range(0, 5), range(5, 5))  # too small for a held-out row: evaluate refuses it
 
 
+SHAREGPT = lib.Layout("sharegpt", "conversations")
+MESSAGES = lib.Layout("messages", "messages")
+TEXT = lib.Layout("text", "text")
+FINETOME = [{"conversations": [{"from": "human", "value": "Hi"}, {"from": "gpt", "value": "Hello.", "weight": None}],
+             "source": "x", "score": 4.5}]
+SMOLTALK = [{"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello."}],
+             "source": "y"}]
+COSMOPEDIA = [{"text": "A textbook page."}, {"text": ""}]
+
+
 def test_sharegpt_rows_become_chat_messages() -> None:
     row = {"conversations": [{"from": "system", "value": "Be brief."}, {"from": "human", "value": "Hi"},
                              {"from": "gpt", "value": "Hello."}, {"from": "tool", "value": "x"},
                              {"from": "user", "value": "  "}, {"from": "assistant", "value": "Bye."}]}
-    assert lib.to_messages(row) == [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
-                                    {"role": "assistant", "content": "Hello."}, {"role": "assistant", "content": "Bye."}]
-    with pytest.raises(ValueError, match="no 'conversations' list of .from, value. .its keys: text"):
-        lib.to_messages({"text": "plain"})
-    with pytest.raises(ValueError, match="no message with text"):
-        lib.to_messages({"conversations": [{"from": "human", "value": ""}]})
+    assert lib.to_messages(row, SHAREGPT) == [
+        {"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello."}, {"role": "assistant", "content": "Bye."}]
+    with pytest.raises(lib.SkipRow, match="no message with text"):
+        lib.to_messages({"conversations": [{"from": "human", "value": ""}]}, SHAREGPT)
+    with pytest.raises(lib.SkipRow, match="empty"):
+        lib.to_messages({"conversations": []}, SHAREGPT)
+
+
+def test_messages_rows_become_chat_messages() -> None:
+    row = {"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"},
+                        {"role": "tool", "content": "x"}, {"role": "assistant", "content": "Hello."}]}
+    assert lib.to_messages(row, MESSAGES) == [{"role": "system", "content": "Be brief."},
+                                              {"role": "user", "content": "Hi"},
+                                              {"role": "assistant", "content": "Hello."}]
+
+
+def test_a_row_of_another_shape_stops_instead_of_being_skipped() -> None:
+    with pytest.raises(lib.LayoutError, match="holds a list of .role, content., not the sharegpt layout"):
+        lib.to_messages(SMOLTALK[0] | {"conversations": SMOLTALK[0]["messages"]}, SHAREGPT)
+    with pytest.raises(lib.LayoutError, match="'text' holds int, not the text layout"):
+        lib.row_text({"text": 3}, TEXT)
+    assert not issubclass(lib.LayoutError, lib.SkipRow) and not issubclass(lib.SkipRow, lib.LayoutError)
+
+
+def test_text_rows_are_tokenized_as_raw_text_without_a_template() -> None:
+    class Tokenizer:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def __call__(self, text: str, **kwargs: Any) -> dict[str, Any]:
+            self.calls.append((text, kwargs))
+            return {"input_ids": [1, *range(10, 10 + len(text.split()))][:kwargs["max_length"]]}
+
+        def apply_chat_template(self, *args: Any, **kwargs: Any) -> str:
+            raise AssertionError("no chat template for text rows")
+
+    tokenizer = Tokenizer()
+    tokens, text, messages = lib.tokenize_row(tokenizer, {"text": "one two three four"}, TEXT, 3,
+                                              {"enable_thinking": False})
+    assert tokens["input_ids"] == [1, 10, 11] and text == "one two three four" and messages == []
+    assert tokenizer.calls == [("one two three four", {"truncation": True, "max_length": 3,
+                                                       "return_offsets_mapping": False})]
+    with pytest.raises(lib.SkipRow):
+        lib.tokenize_row(tokenizer, {"text": "  "}, TEXT, 3, {})
+
+
+def test_a_template_refusal_skips_the_row() -> None:
+    class Tokenizer:
+        def apply_chat_template(self, *args: Any, **kwargs: Any) -> str:
+            raise RuntimeError("Conversation roles must alternate")
+
+    with pytest.raises(lib.SkipRow, match="refuses the row: RuntimeError: Conversation roles must alternate"):
+        lib.tokenize_row(Tokenizer(), SMOLTALK[0], MESSAGES, 8, {})
+
+
+@pytest.mark.parametrize(("sample", "layout"), [
+    (FINETOME, lib.Layout("sharegpt", "conversations")),
+    (SMOLTALK, lib.Layout("messages", "messages")),
+    (COSMOPEDIA, lib.Layout("text", "text")),
+    ([{"id": 1, "body": "only one string"}], lib.Layout("text", "body")),
+    ([{"chat": SMOLTALK[0]["messages"], "text": "a summary"}], lib.Layout("messages", "chat")),
+    ([{"messages": [], "text": "t"}, {"messages": SMOLTALK[0]["messages"], "text": "u"}],
+     lib.Layout("messages", "messages"))])
+def test_the_layout_is_detected_from_the_columns_and_the_first_rows(sample: list[dict[str, Any]],
+                                                                    layout: Any) -> None:
+    assert lib.detect_layout(list(sample[0]), sample) == layout
+
+
+def test_format_and_column_override_the_detection_and_are_checked() -> None:
+    assert lib.detect_layout(["conversations", "source", "score"], FINETOME, "text") == lib.Layout(
+        "text", "source", detected=False)
+    assert lib.detect_layout(["messages", "source"], SMOLTALK, column="source") == lib.Layout(
+        "text", "source", detected=False)
+    assert lib.detect_layout(["messages", "source"], SMOLTALK, "messages", "messages").detected is False
+    with pytest.raises(lib.LayoutError, match=r"--column chat is not a column of the dataset; its columns: "
+                                              r"messages \(a list of \{role, content\}\), source \(a string\)"):
+        lib.detect_layout(["messages", "source"], SMOLTALK, column="chat")
+    with pytest.raises(lib.LayoutError, match="--column messages does not hold the sharegpt layout"):
+        lib.detect_layout(["messages", "source"], SMOLTALK, "sharegpt", "messages")
+    with pytest.raises(lib.LayoutError, match=r"no column holds the sharegpt layout .* --column NAME"):
+        lib.detect_layout(["messages", "source"], SMOLTALK, "sharegpt")
+    with pytest.raises(lib.LayoutError, match=r"--column score holds none of the layouts"):
+        lib.detect_layout(["conversations", "source", "score"], FINETOME, column="score")
+
+
+def test_an_undecidable_layout_fails_naming_the_columns_and_the_flags() -> None:
+    sample = [{"id": 1, "prompt": "a", "answer": "b", "tags": ["x"]}]
+    with pytest.raises(lib.LayoutError) as error:
+        lib.detect_layout(list(sample[0]), sample)
+    assert str(error.value) == (
+        "cannot tell the dataset's layout: several columns (prompt, answer) could hold a conversation or a text; "
+        "its columns: id (int), prompt (a string), answer (a string), tags (a list of str); "
+        "give it with --format sharegpt|messages|text and --column NAME")
+    with pytest.raises(lib.LayoutError, match=r"no column holds a conversation or a text; its columns: "
+                                              r"turns \(a list of \{speaker, words\}\)"):
+        lib.detect_layout(["turns"], [{"turns": [{"speaker": "a", "words": "b"}]}])
+    with pytest.raises(lib.LayoutError, match="no rows"):
+        lib.detect_layout(["text"], [])
+
+
+def test_text_rows_have_no_assistant_score_and_say_why() -> None:
+    scores = lib.part_scores({"all": 20.0, "assistant": 0.0}, {"all": 10, "assistant": 0}, TEXT)
+    assert scores["all"] == {"loss": 2.0, "perplexity": round(math.exp(2.0), 3), "tokens": 10}
+    assert scores["assistant"] == {"loss": None, "perplexity": None, "tokens": 0, "why": lib.NO_TURNS}
+    chat = lib.part_scores({"all": 20.0, "assistant": 4.0}, {"all": 10, "assistant": 4}, MESSAGES)
+    assert chat["assistant"] == {"loss": 1.0, "perplexity": round(math.exp(1.0), 3), "tokens": 4}
+
+
+def test_the_folder_listing_names_the_files_and_their_sizes(tmp_path: Path) -> None:
+    assert lib.folder_listing(tmp_path) == "no files"
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "train.bin").write_bytes(b"x" * 1500)
+    (tmp_path / ".cache").mkdir()
+    (tmp_path / ".cache" / "lock").write_text("", encoding="utf-8")
+    (tmp_path / "README.md").write_text("hi", encoding="utf-8")
+    assert lib.folder_listing(tmp_path) == "README.md (2 bytes), data/train.bin (1,500 bytes)"
+    assert lib.folder_listing(tmp_path, shown=1) == "README.md (2 bytes) and 1 more"
+
+
+def test_the_dataset_arguments_of_every_script() -> None:
+    for script, args in (("prune", PRUNE_ARGS), ("train", TRAIN_ARGS),
+                         ("evaluate", ["--model", "m", "--data", "d", "--out", "r.json"])):
+        parsed = lib.PARSERS[script]().parse_args(args)
+        assert (parsed.format, parsed.column, parsed.max_rows) == (None, None, None)
+        parsed = lib.PARSERS[script]().parse_args([*args, "--format", "text", "--column", "body", "--max-rows", "5000"])
+        assert (parsed.format, parsed.column, parsed.max_rows) == ("text", "body", 5000)
+        for bad in (["--format", "alpaca"], ["--max-rows", "0"]):
+            with pytest.raises(SystemExit):
+                lib.PARSERS[script]().parse_args([*args, *bad])
 
 
 def test_assistant_tokens_are_found_in_the_rendered_text_with_their_end_of_turn_token() -> None:
@@ -284,6 +418,11 @@ def test_resume_refuses_changed_data_arguments_and_allows_a_new_budget() -> None
     assert lib.resume_conflicts(saved, other) == ["batch_tokens", "seed"]
     fp16 = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--precision", "fp16"]))
     assert lib.resume_conflicts(saved, fp16) == ["precision"]
+    layout = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--format", "text", "--column", "body",
+                                                 "--max-rows", "9000"]))
+    assert lib.resume_conflicts(saved, layout) == ["format", "column", "max_rows"]
+    older = {key: value for key, value in saved.items() if key not in ("format", "column", "max_rows")}
+    assert lib.resume_conflicts(older, saved) == []  # a checkpoint written before these arguments existed
 
 
 def test_hidden_states_follow_the_kept_layers() -> None:
@@ -340,6 +479,17 @@ def test_the_distill_recipes_lay_out_the_model_and_the_dataset(name: str, repo: 
     assert [(item.repo, item.type, item.file, item.dest) for item in recipe.hf] == [
         (repo, "model", None, "/content/models/"),
         ("mlabonne/FineTome-100k", "dataset", None, "/content/data/")]
+
+
+@pytest.mark.parametrize(("name", "repo", "file", "dest"), [
+    ("dataset-smol-smoltalk.yaml", "HuggingFaceTB/smol-smoltalk", "data/train-00000-of-00004.parquet",
+     "/content/data/smol-smoltalk/"),
+    ("dataset-cosmopedia-v2-textbook-and-howto.yaml", "schuler/cosmopedia-v2-textbook-and-howto-2.3m",
+     "cosmopedia-v2-textbook-and-howto-00-to-25-b.txt.zip", "/content/data/cosmopedia-v2-textbook-and-howto/")])
+def test_the_dataset_recipes_download_one_file_into_its_own_folder(name: str, repo: str, file: str, dest: str) -> None:
+    recipe = load_recipe(ROOT / "recipes" / name)
+    assert recipe.description
+    assert [(item.repo, item.type, item.file, item.dest) for item in recipe.hf] == [(repo, "dataset", file, dest)]
 
 
 # -- the command ------------------------------------------------------------------------------------

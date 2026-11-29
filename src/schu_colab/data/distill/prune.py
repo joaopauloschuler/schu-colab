@@ -118,15 +118,15 @@ def mean_loss(model: Any, samples: list[list[int]], where: str, precision: str) 
     return total / max(tokens, 1)
 
 
-def encode_samples(tokenizer: Any, rows: Any, indices: list[int], max_seq: int,
+def encode_samples(tokenizer: Any, rows: Any, layout: lib.Layout, indices: list[int], max_seq: int,
                    kwargs: dict[str, Any]) -> tuple[list[list[int]], int]:
-    """``(token id lists, rows skipped)`` of the rows ``indices`` (a row that is not ShareGPT, that the template
-    refuses or that gives under 2 tokens is skipped)."""
+    """``(token id lists, rows skipped)`` of the rows ``indices`` (a row :func:`distill_lib.tokenize_row` skips, or
+    one under 2 tokens, is skipped)."""
     samples, skipped = [], 0
     for index in indices:
         try:
-            ids = lib.tokenize_row(tokenizer, rows[index], max_seq, kwargs)[0]["input_ids"]
-        except Exception:  # a row that is not ShareGPT, or a template that refuses its role order
+            ids = lib.tokenize_row(tokenizer, rows[index], layout, max_seq, kwargs)[0]["input_ids"]
+        except lib.SkipRow:
             skipped += 1
             continue
         if len(ids) >= 2:
@@ -144,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
+    rows, layout = lib.open_rows(args)
     lib.say(f"loading {args.model} on {where}")
     model, tokenizer = lib.load_model(args.model, where)
     name, layers = lib.decoder_layers(model)
@@ -160,14 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.layers is None and not allowed:
         raise SystemExit(f"no block of {count} layers fits between the first {args.keep_first} and the last "
                          f"{args.keep_last} of {total_layers}; lower --keep-first or the count")
-    rows = lib.open_dataset(args.data)
     train, held_out = lib.split_rows(len(rows))
-    samples, skipped = encode_samples(tokenizer, rows, lib.sample_rows(train, args.samples, args.seed), args.max_seq,
-                                      kwargs)
-    choose_samples, choose_skipped = encode_samples(tokenizer, rows, lib.sample_rows(train, args.choose_rows,
-                                                                                     args.seed + 1), args.max_seq, kwargs)
+    samples, skipped = encode_samples(tokenizer, rows, layout, lib.sample_rows(train, args.samples, args.seed),
+                                      args.max_seq, kwargs)
+    choose_samples, choose_skipped = encode_samples(tokenizer, rows, layout, lib.sample_rows(train, args.choose_rows,
+                                                                                             args.seed + 1),
+                                                    args.max_seq, kwargs)
     if not samples or not choose_samples:
-        raise SystemExit(f"{args.data}: no ShareGPT row before the held-out tail renders with the chat template")
+        raise SystemExit(f"{args.data}: no {layout.format} row before the held-out tail gives 2 tokens or more "
+                         f"({lib.describe_layout(layout)}); every one was empty or refused by the chat template")
     lib.say(f"{name}: {total_layers} layers; distances on {len(samples)} rows ({sum(map(len, samples))} tokens), "
             f"losses on {len(choose_samples)} rows, of the {len(train)} before the held-out {len(held_out)}")
     distances = block_distances(measure(model, layers, samples, where, args.precision), count)
@@ -206,7 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     tokenizer.save_pretrained(args.out)
     check = lib.reload_check(model, args.out, choose_samples[:4], where)
     report = {
-        "model": str(args.model), "out": str(args.out), "layer_list": name,
+        "model": str(args.model), "out": str(args.out), "data": str(args.data), "layout": layout.as_dict(),
+        "max_rows": args.max_rows, "rows": len(rows), "layer_list": name,
         "layers_before": total_layers, "layers_after": len(keep), "keep": keep,
         "removed": {"start": start, "end": end, "count": count, "how": how},
         "keep_first": args.keep_first, "keep_last": args.keep_last,

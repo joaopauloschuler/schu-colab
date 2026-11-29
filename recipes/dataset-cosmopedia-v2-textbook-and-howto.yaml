@@ -1,0 +1,5 @@
+# The plain-text dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-cosmopedia-v2-textbook-and-howto.yaml`,
+# then `--data /content/data/cosmopedia-v2-textbook-and-howto --max-rows N` in prune, train and evaluate.
+description: schuler/cosmopedia-v2-textbook-and-howto-2.3m (one zipped text file, one document per line) in /content/data/cosmopedia-v2-textbook-and-howto/, for schu-colab distill.
+hf:
+  - {repo: schuler/cosmopedia-v2-textbook-and-howto-2.3m, type: dataset, file: cosmopedia-v2-textbook-and-howto-00-to-25-b.txt.zip, dest: /content/data/cosmopedia-v2-textbook-and-howto/}

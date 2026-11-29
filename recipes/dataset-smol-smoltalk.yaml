@@ -1,0 +1,5 @@
+# The messages-layout dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-smol-smoltalk.yaml`,
+# then `--data /content/data/smol-smoltalk` in prune, train and evaluate.
+description: One train shard of HuggingFaceTB/smol-smoltalk (a messages column of {role, content}) in /content/data/smol-smoltalk/, for schu-colab distill.
+hf:
+  - {repo: HuggingFaceTB/smol-smoltalk, type: dataset, file: data/train-00000-of-00004.parquet, dest: /content/data/smol-smoltalk/}
