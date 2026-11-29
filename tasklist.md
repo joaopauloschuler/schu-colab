@@ -55,3 +55,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   comfyui` with a model recipe, `serve --bind 0.0.0.0`, finding the address, curl checks, the other
   computer, cancel, stop) and the steps for a VirtualBox NAT guest (port-forward rule, bridged adapter);
   AGENTS.md points to it; `tests/test_guide.py` parses the walkthrough's commands.
+- [x] **Step 18 — `unsloth` preset.** `--preset unsloth`: Unsloth (LLM fine-tuning) installed as the
+  install cell of Unsloth's official Colab notebooks does it, as seven `run` items (a check that
+  `nvidia-smi -L` lists a GPU, then `pip --no-deps` for unsloth and its libraries so Colab's torch stays,
+  `unsloth install-kernels`, and the notebooks' torchao, transformers and trl pins); no model download;
+  listed by `schu-colab presets`.

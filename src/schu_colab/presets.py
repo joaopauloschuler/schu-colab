@@ -16,6 +16,12 @@
   yet written (no apt call when every one is done), as ``apt-get -y install`` does on Ubuntu (``gdb``,
   ``lazarus-doc-3.0`` and the ``-dev`` libraries Lazarus recommends come with it where the packages were
   not installed before; apt adds none to a package already installed).
+- **unsloth**: Unsloth (LLM fine-tuning) in Colab's Python, as the install cell of Unsloth's official
+  Colab notebooks does it (:data:`UNSLOTH_RUN`, one ``run`` item per command): ``unsloth``, ``unsloth_zoo``
+  and the libraries it builds on with ``pip install --no-deps``, so pip leaves Colab's torch and its CUDA
+  build alone; then ``unsloth install-kernels`` (prebuilt kernel wheels matching that torch) and the
+  notebooks' pins of torchao, transformers and trl. The first item stops the preset on a VM whose
+  ``nvidia-smi -L`` lists no GPU. It downloads no model.
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
@@ -81,6 +87,29 @@ LAZARUS_DESCRIPTION = ("Free Pascal (fpc, fpc-source), Lazarus with lazbuild (la
                        "unzip, installed from Ubuntu's apt packages with their recommended packages (gdb, the Lazarus "
                        "docs and -dev libraries), as apt-get -y install does.")
 
+UNSLOTH_URL = "https://github.com/unslothai/unsloth"
+#: The unsloth preset's ``run`` items, in order: a GPU check, then the install cell of Unsloth's Colab notebooks
+#: (``nb/Llama3.2_(1B_and_3B)-Conversational.ipynb`` in github.com/unslothai/notebooks, 2026-11-28), Colab branch.
+UNSLOTH_RUN = (
+    "# unsloth: check for an NVIDIA GPU\n"
+    "nvidia-smi -L 2>/dev/null | grep -q '^GPU ' || { echo 'nvidia-smi -L lists no GPU: unsloth needs a GPU session "
+    "(schu-colab new NAME --gpu T4)'; exit 1; }",
+    "# unsloth: datasets==4.3.0, sentencepiece, protobuf, hf tools\n"
+    "pip install -q sentencepiece protobuf 'datasets==4.3.0' 'huggingface_hub>=0.34.0' hf_transfer",
+    "# unsloth: unsloth, unsloth_zoo and their libraries, --no-deps\n"
+    "pip install -q --no-deps unsloth_zoo bitsandbytes accelerate peft trl triton unsloth",
+    "# unsloth: install-kernels\nunsloth install-kernels",
+    "# unsloth: torchao>=0.16.0, --no-deps\npip install -q --no-deps --upgrade 'torchao>=0.16.0'",
+    "# unsloth: transformers==4.57.6\npip install -q transformers==4.57.6",
+    "# unsloth: trl==0.22.2, --no-deps\npip install -q --no-deps trl==0.22.2",
+)
+UNSLOTH_DESCRIPTION = (f"Unsloth ({UNSLOTH_URL}, LLM fine-tuning) in Colab's Python, installed as Unsloth's official "
+                       "Colab notebooks do: unsloth, unsloth_zoo, bitsandbytes, accelerate, peft, trl and triton with "
+                       "pip --no-deps so pip leaves Colab's torch and CUDA build alone, then `unsloth install-kernels` "
+                       "(prebuilt xformers and other kernel wheels matching that torch), torchao>=0.16.0, transformers "
+                       "4.57.6 and trl 0.22.2. Needs a GPU session (it stops before installing anything when "
+                       "nvidia-smi -L lists no GPU). Downloads no model.")
+
 
 def node_item(spec: str) -> GitItem:
     """The git item of a ComfyUI custom node: ``OWNER/REPO`` (on GitHub) or an https URL, ``@REF`` optional."""
@@ -110,6 +139,11 @@ def lazarus() -> Recipe:
                   apt_recommends=True)
 
 
+def unsloth() -> Recipe:
+    """Unsloth as its official Colab notebooks install it, after a check for an NVIDIA GPU."""
+    return Recipe("unsloth", run=UNSLOTH_RUN, source="preset unsloth", description=UNSLOTH_DESCRIPTION)
+
+
 @dataclass(frozen=True)
 class Preset:
     """A registered preset: its ``build`` function and the ``setup`` options it takes besides ``--preset``.
@@ -121,7 +155,7 @@ class Preset:
 
 #: Every preset, by name, in listing order.
 REGISTRY: dict[str, Preset] = {"comfyui": Preset(comfyui, (NODES,)), "gpu-webgl": Preset(gpu_webgl),
-                               "lazarus": Preset(lazarus)}
+                               "lazarus": Preset(lazarus), "unsloth": Preset(unsloth)}
 PRESETS = tuple(REGISTRY)
 
 

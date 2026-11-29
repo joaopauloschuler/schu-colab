@@ -245,6 +245,85 @@ def test_presets_come_first_and_items_are_merged_once(tmp_path: Path) -> None:
     assert machine_setup.job_id(long).startswith("setup-") and len(machine_setup.job_id(long)) == 18
 
 
+# -- the unsloth preset -------------------------------------------------------------------------------
+
+#: The commands the unsloth preset runs on a GPU VM, in order, as the fake programs log them.
+UNSLOTH_CALLS = [
+    "nvidia-smi -L",
+    "pip install -q sentencepiece protobuf datasets==4.3.0 huggingface_hub>=0.34.0 hf_transfer",
+    "pip install -q --no-deps unsloth_zoo bitsandbytes accelerate peft trl triton unsloth",
+    "unsloth install-kernels",
+    "pip install -q --no-deps --upgrade torchao>=0.16.0",
+    "pip install -q transformers==4.57.6",
+    "pip install -q --no-deps trl==0.22.2",
+]
+
+
+def test_unsloth_preset_is_run_items_only() -> None:
+    recipe = presets.preset("unsloth")
+    assert recipe == Recipe("unsloth", run=presets.UNSLOTH_RUN)
+    assert recipe.source == "preset unsloth" and recipe.description == presets.UNSLOTH_DESCRIPTION
+    assert [recipe.name for recipe in machine_setup.gather([], ["unsloth"])] == ["unsloth"]
+    with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
+        machine_setup.gather([], ["unsloth"], ["x"])
+    items = setupscript.merged_items([recipe])
+    assert [item.section for item in items] == ["run"] * 7
+    assert items[0].label == "run unsloth: check for an NVIDIA GPU"
+    # every pip call that can resolve dependencies names no torch package: Colab's torch stays
+    for entry in presets.UNSLOTH_RUN:
+        command = entry.splitlines()[-1]
+        if command.startswith("pip install") and "--no-deps" not in command:
+            assert not {"torch", "torchvision", "torchaudio", "xformers"} & {word.split("=")[0].split(">")[0].strip("'")
+                                                                            for word in command.split()}
+
+
+def test_marker_keys_of_the_unsloth_preset() -> None:
+    assert [item.key for item in setupscript.merged_items([presets.preset("unsloth")])] == [
+        "run-7265167d2f5e2c56", "run-17c7563b794b6276", "run-dee2f593814798cf", "run-587bb887f6bd4447",
+        "run-ca36029271277254", "run-9c107635e7e86557", "run-c6b4338d3773677b"]
+
+
+def _unsloth_vm(tmp_path: Path, gpu: bool) -> dict[str, Path]:
+    bin_dir, log = tmp_path / "bin", tmp_path / "calls.log"
+    bin_dir.mkdir(exist_ok=True)
+    bodies = {"nvidia-smi": 'echo "GPU 0: Tesla T4 (UUID: GPU-0)"' if gpu else "exit 9",
+              "pip": "true", "unsloth": f'[ -f "{tmp_path}/fail" ] && exit 3; true'}
+    for name, body in bodies.items():
+        (bin_dir / name).write_text(FAKE.format(log=log, body=body), encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    return {"root": tmp_path, "bin": bin_dir, "log": log, "markers": tmp_path / "markers"}
+
+
+def test_unsloth_runs_the_colab_install_in_order_and_skips_it_the_second_time(tmp_path: Path) -> None:
+    vm = _unsloth_vm(tmp_path, gpu=True)
+    run, calls = _apply_apt(vm, presets.unsloth())
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert calls == UNSLOTH_CALLS
+    assert {item.state for item in setupscript.parse_timings(run.stdout)[0]} == {"done"}
+    assert len(_markers(vm)) == 7
+    run, calls = _apply_apt(vm, presets.unsloth())
+    assert run.returncode == 0 and calls == [] and run.stdout.count("(done before)") == 7
+
+
+def test_unsloth_resumes_after_a_failed_command(tmp_path: Path) -> None:
+    vm = _unsloth_vm(tmp_path, gpu=True)
+    (tmp_path / "fail").write_text("", encoding="utf-8")
+    run, calls = _apply_apt(vm, presets.unsloth())
+    assert run.returncode == 1 and calls == UNSLOTH_CALLS[:4]
+    assert run.stdout.count("blocked run unsloth:") == 3 and len(_markers(vm)) == 3
+    (tmp_path / "fail").unlink()
+    run, calls = _apply_apt(vm, presets.unsloth())
+    assert run.returncode == 0 and calls == UNSLOTH_CALLS[3:]
+
+
+def test_unsloth_installs_nothing_without_a_gpu(tmp_path: Path) -> None:
+    vm = _unsloth_vm(tmp_path, gpu=False)
+    run, calls = _apply_apt(vm, presets.unsloth())
+    assert run.returncode == 1 and calls == ["nvidia-smi -L"]
+    assert "nvidia-smi -L lists no GPU: unsloth needs a GPU session (schu-colab new NAME --gpu T4)" in run.stdout
+    assert run.stdout.count("blocked run unsloth:") == 6 and _markers(vm) == set()
+
+
 # -- apt packages with recommends ---------------------------------------------------------------------
 
 def test_apt_recommends_parses_and_is_checked() -> None:

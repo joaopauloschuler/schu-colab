@@ -395,6 +395,7 @@ Only someone who can log in to this computer reaches the service that way.
 schu-colab setup NAME RECIPE.yaml [RECIPE.yaml ...] [--only SECTION]... [--force]
 schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...] --preset gpu-webgl models.yaml
 schu-colab setup NAME --preset lazarus   # Free Pascal, Lazarus, git-lfs, subversion, zip, unzip
+schu-colab setup NAME --preset unsloth   # Unsloth for LLM fine-tuning (a GPU session)
 schu-colab presets [PRESET]   # the presets: what each is for, its setup options, what it installs
 ```
 
@@ -472,19 +473,45 @@ the last log lines. A recipe's `description` is not part of any item, so adding 
 redoes nothing; `setup` does not print it. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the
 `--nodes` in its `custom_nodes/`, each with its requirements), `gpu-webgl` (the NVIDIA Vulkan and
 EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL on the GPU; nothing
-to do without `nvidia-smi`) and `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
+to do without `nvidia-smi`), `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
 `git-lfs`, `subversion`, `zip` and `unzip` with their recommended packages, as `apt-get -y install`
 does on Ubuntu; the preset runs `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq` and then
 one `apt-get install -y -qq --install-recommends` of the packages whose marker is not yet written (on a
 new VM all seven: `fpc fpc-source lazarus git-lfs subversion zip unzip`; no apt call when every one is
 done), so on a VM where they are not yet installed `gdb`, `lazarus-doc-3.0` and the `-dev` libraries
-Lazarus recommends come too). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
+Lazarus recommends come too) and `unsloth` (Unsloth, below). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
 and `lazbuild` 3.0, git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00. On a new VM of
 that shape the preset took 122 s and 1.81 GiB of disk (`df` used 84 MiB before, 1.89 GiB after; `zip`
 and `unzip` were already in the image); the same command again skips all 7 packages in 0 s.
 On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
-options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use). Presets
-combine with each other and with recipe files in one `setup` command.
+options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use).
+The `unsloth` preset installs Unsloth (https://github.com/unslothai/unsloth, LLM fine-tuning) into
+Colab's Python with the commands of the install cell of Unsloth's official Colab notebooks
+(github.com/unslothai/notebooks), one `run` item each, in this order:
+
+```bash
+nvidia-smi -L | grep -q '^GPU '   # no GPU listed: the preset fails here and installs nothing
+pip install -q sentencepiece protobuf 'datasets==4.3.0' 'huggingface_hub>=0.34.0' hf_transfer
+pip install -q --no-deps unsloth_zoo bitsandbytes accelerate peft trl triton unsloth
+unsloth install-kernels
+pip install -q --no-deps --upgrade 'torchao>=0.16.0'
+pip install -q transformers==4.57.6
+pip install -q --no-deps trl==0.22.2
+```
+
+`--no-deps` keeps pip from replacing the torch and CUDA build of the Colab image or pulling other
+xformers, bitsandbytes or transformers versions; `unsloth install-kernels` installs prebuilt kernel wheels
+(xformers among them) that match the installed torch and skips a kernel that has no matching wheel. It
+needs a GPU session and downloads no model; `FastLanguageModel.from_pretrained` fetches one when your
+code asks for it. For example:
+
+```bash
+schu-colab new tune1 --gpu T4
+schu-colab setup tune1 --preset unsloth
+schu-colab run tune1 -- python3 -c "import unsloth, torch; print(unsloth.__version__, torch.__version__, torch.cuda.is_available())"
+```
+
+Presets combine with each other and with recipe files in one `setup` command.
 `schu-colab presets` lists each preset's name, description, the `setup` options it takes (`--nodes`
 for `comfyui` only), the items it installs and the `setup` line that uses it; `schu-colab presets
 PRESET` shows one, `--json` gives `{"command": "presets", "ok": true, "presets": [{"name", "description",
