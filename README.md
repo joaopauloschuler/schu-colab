@@ -154,8 +154,7 @@ is kept); it never deletes here and takes neither `--delete` nor `--protect`.
 
 `--json` prints `{direction, source, target, kind, files, bytes, seconds, mb_per_s, moved,
 deleted, sha256: {ok, checked, mismatched, seconds} | null}`; `seconds` is the whole command.
-Measured: about 3.5 MB/s each way on a CPU session (2.2 up, 3.2 down on an L4 in
-schu-video-generator). In Python: `Session(NAME).push(local, remote=None, sha256=None)`,
+In Python: `Session(NAME).push(local, remote=None, sha256=None)`,
 `.pull(remote, local=None, sha256=None)`, `.sync(local_dir, remote_dir, delete=False, protect=(),
 exclude=(), back=False, sha256=False)`, each returning a `Transfer` (`.ok`, `.files`, `.bytes`,
 `.deleted`, `.checksum`, `.as_dict()`).
@@ -172,7 +171,7 @@ schu-colab job kill NAME ID            # TERM to the job's process group, KILL a
 ```
 
 A job is a shell command started with `setsid nohup`, every fd redirected, so it keeps running when
-the SSH connection drops and `start` returns at once (0.7 s on a held master). Each job has a
+the SSH connection drops and `start` returns at once. Each job has a
 folder `/content/.schu-colab/jobs/<id>/` on the VM with `cmd`, `pid` (its process group), `log`
 (stdout and stderr), `started`/`ended` (epoch seconds) and `exit` (written when it ends). `status`
 exits 1 for a job that is gone; `lost` means it ended without an exit code (its watcher was killed).
@@ -281,7 +280,7 @@ check or change that. The command prints this warning (and `--json` carries it i
    schu-colab serve comfy1 --port 8188 --cwd /content/ComfyUI --bind 0.0.0.0 -- python main.py --listen 127.0.0.1 --port 8188 --disable-auto-launch
    ```
 
-   `serve` waits (up to 300 s; ComfyUI takes 35 s to 2 min) until port 8188 answers on the VM, then
+   `serve` waits (up to 300 s) until port 8188 answers on the VM, then
    forwards it and prints `forwarded 0.0.0.0:L -> VM 127.0.0.1:8188`, one `http://ADDRESS:L/
    (INTERFACE)` line per address of this computer it reads from the kernel (one per interface),
    `this computer: http://127.0.0.1:L/`, and the warning. L, the port here, is 8188 when that port is
@@ -480,9 +479,7 @@ one `apt-get install -y -qq --install-recommends` of the packages whose marker i
 new VM all seven: `fpc fpc-source lazarus git-lfs subversion zip unzip`; no apt call when every one is
 done), so on a VM where they are not yet installed `gdb`, `lazarus-doc-3.0` and the `-dev` libraries
 Lazarus recommends come too) and `unsloth` (Unsloth, below). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
-and `lazbuild` 3.0, git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00. On a new VM of
-that shape the preset took 122 s and 1.81 GiB of disk (`df` used 84 MiB before, 1.89 GiB after; `zip`
-and `unzip` were already in the image); the same command again skips all 7 packages in 0 s.
+and `lazbuild` 3.0, git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00.
 On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
 options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use).
 The `unsloth` preset installs Unsloth (https://github.com/unslothai/unsloth, LLM fine-tuning) into

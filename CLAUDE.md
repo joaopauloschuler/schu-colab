@@ -55,7 +55,7 @@ messages of the steps you build on (`git log`) before changing code.
 ## Tests
 - Add tests for everything you build. Keep them cheap and mocked: fake
   `run_command`/`find_program` in the module under test instead of running programs.
-- `.venv/bin/python -m pytest -q` runs everything, and stays under about 60 s (11-21 s at Step 9).
+- `.venv/bin/python -m pytest -q` runs everything, and stays under about 60 s.
   Tests that run a real local `bash`, `git` or `rsync` against `tmp_path` may take a few seconds
   each: they are the only proof of the VM-side scripts, so they stay in the default run. There is
   no `slow` marker; add one (and its deselection in `tests/conftest.py`) only when the whole run
