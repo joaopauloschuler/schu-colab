@@ -47,3 +47,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `127.0.0.1` by default; `--bind ADDRESS` (for example `0.0.0.0` or a LAN address) lets other
   computers on the local network reach the VM port. Documented in `README.md` with the warning
   that the forwarded service (ComfyUI has no login) is then open to that network.
+- [x] **Step 16 — forwards state and lazarus wording.** `forwards.read_state` skips a malformed row
+  and keeps the well-formed ones (one bad row no longer hides every recorded forward); the lazarus
+  wording in `presets.py` and `README.md` says one `apt-get install` of the packages not yet done
+  (none when all are), not of all seven.

@@ -355,9 +355,10 @@ EGL vendor files, so Chromium started with `--use-angle=vulkan` can render WebGL
 to do without `nvidia-smi`) and `lazarus` (the Ubuntu apt packages `fpc`, `fpc-source`, `lazarus`,
 `git-lfs`, `subversion`, `zip` and `unzip` with their recommended packages, as `apt-get -y install`
 does on Ubuntu; the preset runs `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq` and then
-`apt-get install -y -qq --install-recommends fpc fpc-source lazarus git-lfs subversion zip unzip`, so
-on a VM where they are not yet installed `gdb`, `lazarus-doc-3.0` and the `-dev` libraries Lazarus
-recommends come too). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
+one `apt-get install -y -qq --install-recommends` of the packages whose marker is not yet written (on a
+new VM all seven: `fpc fpc-source lazarus git-lfs subversion zip unzip`; no apt call when every one is
+done), so on a VM where they are not yet installed `gdb`, `lazarus-doc-3.0` and the `-dev` libraries
+Lazarus recommends come too). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
 and `lazbuild` 3.0, git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00. On a new VM of
 that shape the preset took 122 s and 1.81 GiB of disk (`df` used 84 MiB before, 1.89 GiB after; `zip`
 and `unzip` were already in the image); the same command again skips all 7 packages in 0 s.

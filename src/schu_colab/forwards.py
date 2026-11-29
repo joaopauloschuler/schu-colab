@@ -12,7 +12,8 @@
 - **State**: ``forwards_file`` of the :class:`~schu_colab.ssh.Session` (next to its known_hosts file)
   lists ``{"local": L, "remote": P, "bind": BIND}``, one per VM port. ssh cannot list a master's
   forwards, so this file is the record; it is removed when no master is up, when a new master opens
-  and when the master ends. A record without ``bind`` reads as :data:`LOCALHOST`.
+  and when the master ends. A record without ``bind`` reads as :data:`LOCALHOST`; a malformed row is
+  left out when read, and so dropped from the file by the next ``forward`` or ``cancel``.
 """
 
 from __future__ import annotations
@@ -195,14 +196,31 @@ def control_args(session: Session, verb: str, forward: Forward) -> list[str]:
     return session.ssh_args("-O", verb, "-L", forward_spec(forward), LOGIN)
 
 
+def read_row(row: Any) -> Forward | None:
+    """The forward of one state row, or None when the row is malformed (not an object, ``local`` or
+    ``remote`` missing or not a port number, ``bind`` not an IPv4 address string)."""
+    if not isinstance(row, dict):
+        return None
+    local, remote, bind = row.get("local"), row.get("remote"), row.get("bind", LOCALHOST)
+    if not all(isinstance(port, int) and not isinstance(port, bool) for port in (local, remote)) \
+            or not isinstance(bind, str):
+        return None
+    try:
+        return Forward(check_port(local), check_port(remote), check_bind(bind))
+    except SchuColabError:
+        return None
+
+
 def read_state(path: Path) -> list[Forward]:
-    """The forwards recorded in ``path`` (none when it is missing or unreadable)."""
+    """The forwards recorded in ``path``: none when it is missing, unreadable, not JSON or not a JSON list;
+    a malformed row is left out and the others are kept (:func:`read_row`)."""
     try:
         rows = json.loads(path.read_text(encoding="utf-8"))
-        return [Forward(int(row["local"]), int(row["remote"]), check_bind(str(row.get("bind", LOCALHOST))))
-                for row in rows]
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, SchuColabError):
+    except (OSError, ValueError):
         return []
+    if not isinstance(rows, list):
+        return []
+    return [item for item in map(read_row, rows) if item is not None]
 
 
 def write_state(path: Path, found: list[Forward]) -> None:

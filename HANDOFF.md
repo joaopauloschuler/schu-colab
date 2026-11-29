@@ -1146,3 +1146,43 @@ Test after these fixes: `timeout 300 .venv/bin/python -m pytest -q`: 356 passed 
   `git-lfs` and `gdb` were not. Afterwards `gdb`, `lazarus-doc-3.0` and the eleven `-dev` libraries named
   in the Step 14 review are installed, `fpc -iV` 3.2.2, `lazbuild --version` 3.0; the second run skips all
   7 in 0 s (1.4 s here). The README quotes these numbers.
+
+## Step 16 — forwards state rows and lazarus wording
+
+**Built.**
+1. `forwards.read_state` reads each row through the new `forwards.read_row`, which returns None for a
+   malformed row: not a JSON object, `local` or `remote` missing, not a JSON integer (a bool, float,
+   string or null is refused) or outside 1-65535 (`check_port`), `bind` not a string or not accepted by
+   `check_bind`. A malformed row is left out and the well-formed rows are returned. Before, any bad row
+   made the whole file read as no forwards, so `forward NAME --list` showed nothing and `--cancel` could
+   not reach forwards that ssh kept listening (possibly on `0.0.0.0`). A file that is missing, unreadable,
+   not JSON or whose top level is not a list still reads as no forwards (unchanged; before, a top-level
+   object or scalar also read as empty, through the caught `TypeError`/`KeyError`).
+2. `presets.py` module docstring and `README.md` (presets paragraph): the lazarus install is one
+   `apt-get install -y -qq --install-recommends` of the packages whose marker is not yet written (all
+   seven on a new VM), with no apt call when every one is done (`batch` returns at once on an empty
+   `todo`, so `apt_update` is not reached either). `LAZARUS_DESCRIPTION` made no such claim and is
+   unchanged; no marker key changes.
+
+**Files.** `src/schu_colab/forwards.py`, `src/schu_colab/presets.py`, `README.md`,
+`tests/test_forwards.py`, `tasklist.md`, `HANDOFF.md`.
+
+**Interfaces.** New `forwards.read_row(row) -> Forward | None`. `read_state` keeps its signature.
+
+**Known behaviour.** `write_state` writes only the forwards read, so the next `forward` or `cancel`
+on that session drops the malformed rows from the file. If a dropped row stood for a live ssh forward,
+schu-colab no longer knows it; it keeps listening until the master ends (`stop NAME`, or
+`ssh.PERSIST` with no ssh use). That is accepted: a malformed row cannot give a reliable `-L` spec to
+cancel with anyway. No warning is printed (`forwards` has no warning channel for the state file).
+
+**Decisions.** Stricter types than before: a port written as a string (`"8188"`) used to be accepted
+by `int()`; `write_state` always writes integers, so such a row is now malformed. The test name
+`test_lazarus_preset_is_seven_apt_packages_in_order` and the README's "skips all 7 packages" stay:
+both state facts (the preset lists seven packages; the second run skipped all seven).
+
+**Tests.** `tests/test_forwards.py`: a top-level object, number, string, null or empty file reads as
+empty; 15 kinds of bad row mixed with good ones, only the good ones read; `forward --list --json` and
+`cancel` work past bad rows, and the rewrite leaves only the remaining good row.
+`timeout 300 .venv/bin/python -m pytest -q tests/test_forwards.py`: 42 passed in 7.6 s.
+`timeout 300 .venv/bin/python -m pytest -q`: 363 passed in 82.3 s on a 1-CPU machine at load 4 (the
+slowest are the unchanged bash-based `test_setup.py` tests, 4.6-9.7 s each; Step 15 measured 356 in 37 s).

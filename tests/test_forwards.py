@@ -111,6 +111,44 @@ def test_a_broken_record_reads_as_empty(tmp_path: Any) -> None:
     assert forwards.read_state(path) == []
 
 
+@pytest.mark.parametrize("text", ['{"local": 1, "remote": 2}', "8188", '"rows"', "null", ""])
+def test_a_record_that_is_not_a_json_list_reads_as_empty(tmp_path: Any, text: str) -> None:
+    path = tmp_path / "f.json"
+    path.write_text(text, encoding="utf-8")
+    assert forwards.read_state(path) == []
+
+
+BAD_ROWS = [{"remote": 8000}, {"local": 8001}, {"local": "8002", "remote": 8002}, {"local": 8003, "remote": None},
+            {"local": True, "remote": 8004}, {"local": 8005.0, "remote": 8005}, {"local": 0, "remote": 8006},
+            {"local": 8007, "remote": 70000}, {"local": 8008, "remote": 8008, "bind": 127},
+            {"local": 8009, "remote": 8009, "bind": "localhost"}, {"local": 8010, "remote": 8010, "bind": "::1"},
+            [8011, 8011], "8012", 8013, None]
+
+
+def test_a_malformed_row_is_skipped_and_the_good_ones_are_kept(tmp_path: Any) -> None:
+    path = tmp_path / "f.json"
+    rows = [BAD_ROWS[0], {"local": 8765, "remote": 8765}, *BAD_ROWS[1:],
+            {"local": 18188, "remote": 8188, "bind": "0.0.0.0"}]
+    path.write_text(json.dumps(rows), encoding="utf-8")
+    assert forwards.read_state(path) == [Forward(8765, 8765), Forward(18188, 8188, "0.0.0.0")]
+
+
+def test_list_and_cancel_work_past_malformed_rows(master: FakeMaster, capsys: pytest.CaptureFixture[str]) -> None:
+    session = Session("sc6")
+    session.forwards_file.parent.mkdir(parents=True, exist_ok=True)
+    rows = [*BAD_ROWS[:5], {"local": 18188, "remote": 8188, "bind": "0.0.0.0"}, *BAD_ROWS[5:],
+            {"local": 8765, "remote": 8765}]
+    session.forwards_file.write_text(json.dumps(rows), encoding="utf-8")
+    assert cli.main(["--json", "forward", "sc6", "--list"]) == 0
+    assert json.loads(capsys.readouterr().out)["forwards"] == [
+        {"local": 18188, "remote": 8188, "bind": "0.0.0.0"}, {"local": 8765, "remote": 8765, "bind": "127.0.0.1"}]
+    assert forwards.cancel(session, 8188) == Forward(18188, 8188, "0.0.0.0")
+    assert master.commands[-1][-5:] == ["-O", "cancel", "-L", "0.0.0.0:18188:127.0.0.1:8188", ssh.LOGIN]
+    # the rewrite keeps only the rows that were read: the malformed ones are gone from the file
+    assert json.loads(session.forwards_file.read_text(encoding="utf-8")) == [
+        {"local": 8765, "remote": 8765, "bind": "127.0.0.1"}]
+
+
 def test_cli_forward(master: FakeMaster, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(forwards, "port_free", _all_free)
     assert cli.main(["forward", "sc6", "8765"]) == 0
