@@ -477,10 +477,9 @@ to do without `nvidia-smi`), `lazarus` (the Ubuntu apt packages `fpc`, `fpc-sour
 does on Ubuntu; the preset runs `export DEBIAN_FRONTEND=noninteractive; apt-get update -qq` and then
 one `apt-get install -y -qq --install-recommends` of the packages whose marker is not yet written (on a
 new VM all seven: `fpc fpc-source lazarus git-lfs subversion zip unzip`; no apt call when every one is
-done), so on a VM where they are not yet installed `gdb`, `lazarus-doc-3.0` and the `-dev` libraries
-Lazarus recommends come too) and `unsloth` (Unsloth, below). As of 2026-11-28 on a Colab CPU Standard VM (Ubuntu 24.04.5): fpc 3.2.2, Lazarus
-and `lazbuild` 3.0, git-lfs 3.4.1, subversion 1.14.3, Zip 3.0, UnZip 6.00.
-On that headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
+done), so on a VM where they are not yet installed `gdb`, the Lazarus documentation and the `-dev` libraries
+Lazarus recommends come too) and `unsloth` (Unsloth, below).
+On the headless VM `fpc hello.pas` and `lazbuild hello.lpi` (a console project) build with no extra
 options (`lazbuild` copies `/etc/lazarus/environmentoptions.xml` to `~/.lazarus/` on first use).
 The `unsloth` preset installs Unsloth (https://github.com/unslothai/unsloth, LLM fine-tuning) into
 Colab's Python with the commands of the install cell of Unsloth's official Colab notebooks
