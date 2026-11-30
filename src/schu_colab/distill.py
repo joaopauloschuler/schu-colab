@@ -1,7 +1,7 @@
 """``schu-colab distill NAME SCRIPT -- ARGS...``: run a shipped distillation script on a session as a detached job.
 
-The scripts (``schu_colab/data/distill/``: ``prune.py``, ``train.py``, ``evaluate.py`` and their ``distill_lib.py``)
-need torch, transformers and datasets, so they run only on the VM. ``distill`` syncs that folder to
+The scripts (``schu_colab/data/distill/``: ``prune.py``, ``train.py``, ``evaluate.py``, ``benchmark.py`` and their
+``distill_lib.py``) need torch, transformers and datasets (``benchmark`` also lm-eval), so they run only on the VM. ``distill`` syncs that folder to
 :data:`REMOTE_DIR` (rsync over the master; files gone here are deleted there), checks ARGS with the
 script's own argument parser here (``distill_lib`` imports only the standard library at the top),
 and starts ``python3 -u REMOTE_DIR/SCRIPT.py ARGS`` as a job, so ``job logs|wait|kill`` work on it.
@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 #: Where the scripts live on the VM.
 REMOTE_DIR = "/content/.schu-colab/distill"
 #: The scripts ``distill`` can start, by name (``NAME.py`` in the scripts folder).
-SCRIPTS = ("prune", "train", "evaluate")
+SCRIPTS = ("prune", "train", "evaluate", "benchmark")
 #: Not sent to the VM.
 EXCLUDE = ("__pycache__/",)
 
@@ -142,16 +142,19 @@ def render(result: dict[str, Any]) -> str:
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab distill``."""
     parser = subparsers.add_parser(
-        "distill", parents=[parent], help="prune, train and evaluate small language models on a session (shipped scripts)",
+        "distill", parents=[parent], help="prune, train, evaluate and benchmark small language models on a session (shipped scripts)",
         usage="schu-colab distill NAME {" + ",".join(SCRIPTS) + "} [--id ID] [--wait] [--json] -- SCRIPT-ARGS...",
         description=f"Sync the shipped distillation scripts to {REMOTE_DIR} on the session NAME and start one as a "
                     "detached job (plain PyTorch and transformers from the Colab image, models read from local "
-                    "folders with HF_HUB_OFFLINE=1). prune: remove the block of transformer layers whose removal "
+                    "folders; prune, train and evaluate run with HF_HUB_OFFLINE=1, benchmark downloads only "
+                    "lm-eval's task datasets, without a token). prune: remove the block of transformer layers whose removal "
                     "costs the least loss (or the least angular distance, or --layers A-B) and save the shorter model. train: "
                     "train every weight of the student to reproduce the teacher (KL, hidden states), with "
                     "checkpoints and --resume. evaluate: "
                     "loss, perplexity and greedy answers of models on the held-out rows of a dataset (sharegpt, messages "
-                    "or plain text rows). "
+                    "or plain text rows). benchmark: lm-evaluation-harness tasks (--tasks quick, long or any lm-eval "
+                    "task; gated datasets refused) for every model, each later model compared with the first with "
+                    "paired stderrs; needs `schu-colab setup NAME --preset lm-eval`. "
                     "Everything after `--` goes to the script; `-- --help` prints its arguments here and starts "
                     "nothing. The job's log, wait and kill are `schu-colab job logs|wait|kill NAME ID`.")
     parser.add_argument("name", metavar="NAME")

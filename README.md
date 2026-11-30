@@ -312,6 +312,8 @@ Presets (they combine with each other and with recipe files; `schu-colab presets
 - `gpu-webgl`: the NVIDIA Vulkan and EGL vendor files, so Chromium can render WebGL on the GPU.
 - `lazarus`: Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages.
 - `unsloth`: Unsloth for LLM fine-tuning, as its official Colab notebooks install it (a GPU session).
+- `lm-eval`: the lm-evaluation-harness for `distill NAME benchmark`, under pip constraints that keep the
+  image's torch, transformers, datasets and their neighbours.
 
 [docs/recipes.md](docs/recipes.md) is the full reference: every key's fields and rules, download,
 checksum and unpack behaviour, the `hf` layout and links, markers and reruns, and each preset's items.
@@ -320,9 +322,10 @@ checksum and unpack behaviour, the `hf` layout and links, markers and reruns, an
 
 `schu-colab distill` runs shipped scripts on a GPU session to make a smaller student from a causal
 language model below 1B parameters: `prune` removes a block of the teacher's transformer layers, `train`
-trains every weight of the shorter model to reproduce the teacher, and `evaluate` compares them on
-held-out rows. They use the Colab image's PyTorch, transformers and datasets, read models and data from
-local folders made by `setup` (no Hub calls), and run as detached jobs.
+trains every weight of the shorter model to reproduce the teacher, `evaluate` compares them on
+held-out rows, and `benchmark` scores them on standard lm-evaluation-harness tasks. They use the Colab
+image's PyTorch, transformers and datasets, read models and data from local folders made by `setup` (no
+Hub calls; `benchmark` downloads its task datasets), and run as detached jobs.
 
 ```bash
 schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml   # /content/models/SmolLM2-135M-Instruct, /content/data/FineTome-100k
@@ -411,7 +414,7 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   continues the prompts as raw text. It writes
   `--out` (JSON) and prints a table; a dataset too small for held-out rows is an error.
 
-All three take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32 for `prune`
+`prune`, `train` and `evaluate` take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32 for `prune`
 and `evaluate`; weights stay float32) and `--template-arg KEY=VALUE` for the chat template (such as
 `enable_thinking=false`).
 
@@ -428,3 +431,32 @@ schu-colab distill gpu2 train --id train2 -- --teacher /content/models/SmolLM2-1
 
 In Python:
 `Session(NAME).distill("prune", [...args], id=None)` returns the job's `JobStatus`.
+
+### Benchmarks
+
+`benchmark` runs lm-evaluation-harness tasks on every `--model`, after `setup NAME --preset lm-eval`
+(lm-eval installed under pip constraints that keep the image's torch, transformers, datasets and their
+neighbours as they are):
+
+```bash
+schu-colab setup gpu1 --preset lm-eval
+schu-colab distill gpu1 benchmark --id bench1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --tasks quick --out /content/students/bench.json
+schu-colab job wait gpu1 bench1 --timeout 540
+```
+
+- `--tasks` takes group names and any lm-eval task, group or tag names, comma-separated
+  (`--tasks quick,sciq`): `quick` is boolq, piqa, truthfulqa_mc2, arc_easy, winogrande, hellaswag,
+  openbookqa, arc_challenge and lambada_openai, zero-shot; `long` is mmlu and gsm8k, five-shot. A task
+  named by itself takes lm-eval's default shots; `--num-fewshot N` sets them for every task.
+- Before any model loads, the Hub dataset of every task is checked with the Hub API, without a token:
+  a gated, private or unknown one is refused, naming the task, its repo and the `--tasks` left without it.
+- Every model is scored with the same prompts (no chat template), in one dtype (`--precision`, default
+  bf16; fp32 on a GPU without bfloat16), with lm-eval's automatic batch size (at most
+  `--max-batch-size`, default 64), on the full test sets. `--limit N` scores only the first N documents
+  of each task (of each subtask of a group such as mmlu): a quick check, not comparable with full runs.
+- `--out` holds per task the shots, the headline metric, the dataset, the documents scored and the
+  chance level (and, where every document offers the same answers, as in boolq, the majority-class
+  rate); per model each score with its stderr and, for every model after the first, the difference from
+  the first with a paired stderr over the same documents; the settings, package versions and seconds.
+  lm-eval's own results of each model are next to it (`OUT.N-NAME.lm-eval.json`), with the per-document
+  values of the headline metric instead of the full sample records.

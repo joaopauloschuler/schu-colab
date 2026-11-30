@@ -226,3 +226,18 @@ schu-colab new tune1 --gpu T4
 schu-colab setup tune1 --preset unsloth
 schu-colab run tune1 -- python3 -c "import unsloth, torch; print(unsloth.__version__, torch.__version__, torch.cuda.is_available())"
 ```
+
+### lm-eval
+
+The lm-evaluation-harness (https://github.com/EleutherAI/lm-evaluation-harness) with its Hugging Face
+backend, `lm-eval[hf]` at one pinned release, for `schu-colab distill NAME benchmark`. Three `run`
+items: the first writes `/content/.schu-colab/lm-eval/constraints.txt`, one `NAME==VERSION` line per
+installed package among torch, torchvision, torchaudio, transformers, tokenizers, safetensors,
+datasets, accelerate, peft, numpy and huggingface_hub, as the image has them; the second runs
+`pip install -q -c /content/.schu-colab/lm-eval/constraints.txt 'lm-eval[hf]==...'`, so pip fails
+rather than change any of them; the third checks that `lm_eval` imports and that every constrained
+version is unchanged. It downloads no model or dataset (lm-eval downloads a task's dataset when it runs).
+
+```bash
+schu-colab setup gpu1 --preset lm-eval
+```

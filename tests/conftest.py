@@ -6,7 +6,8 @@ test can cost money. Every test gets these guards; a test that needs one of thos
 ``rsync`` may run when its ``-e`` program lies inside the test's ``tmp_path`` (a fake ``ssh`` that
 runs the far side on this computer; ``tests/test_files.py``). No test binds a socket to an IPv4
 address other than loopback or ``0.0.0.0`` (a LAN address would open a port to the network;
-``--bind`` tests fake :func:`schu_colab.forwards.port_free` or ``socket``).
+``--bind`` tests fake :func:`schu_colab.forwards.port_free` or ``socket``). No test opens a URL
+(``urllib.request.urlopen`` is refused).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import os
 import shlex
 import socket
 import subprocess
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +101,10 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         if hasattr(os, name):
             real = getattr(os, name)
             monkeypatch.setattr(os, name, _guard_path_first(real))
+    def no_network(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a test opened a URL (benchmark's gated check takes an injected fetcher)")
+
+    monkeypatch.setattr(urllib.request, "urlopen", no_network)
     monkeypatch.setattr("schu_colab.doctor.KEY", tmp_path / "ssh-key" / "colab_ed25519")
     monkeypatch.setattr("schu_colab.ssh.SOCKET_DIR", tmp_path / "ssh-sockets")
     monkeypatch.setattr("schu_colab.ledger.LEDGER", tmp_path / "ledger" / "ledger.jsonl")

@@ -26,6 +26,9 @@
   require a newer huggingface_hub. ``run`` items run after every apt, pip, git and download item of the same
   ``setup``, so these pins win over a recipe's ``pip`` items. The first item stops the preset, before it
   installs any of its packages, on a VM whose ``nvidia-smi -L`` lists no GPU. It downloads no model.
+- **lm-eval**: the lm-evaluation-harness (``lm-eval[hf]``, :data:`LM_EVAL_VERSION`) for ``distill NAME benchmark``,
+  installed under a pip constraints file written from the image's own versions of :data:`LM_EVAL_PROTECTED`,
+  so pip fails rather than change them; the last item checks that ``lm_eval`` imports and those versions held.
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
@@ -118,6 +121,42 @@ UNSLOTH_DESCRIPTION = (f"Unsloth ({UNSLOTH_URL}, LLM fine-tuning) in Colab's Pyt
                        "setup, so these pins win over a recipe's pip items. Needs a GPU session (it stops before "
                        "installing any of its packages when nvidia-smi -L lists no GPU). Downloads no model.")
 
+LM_EVAL_URL = "https://github.com/EleutherAI/lm-evaluation-harness"
+#: The lm-eval release the preset installs (task configs change between releases, and with them the scores).
+LM_EVAL_VERSION = "0.4.13"
+#: The image's packages the lm-eval preset must leave as they are.
+LM_EVAL_PROTECTED = ("torch", "torchvision", "torchaudio", "transformers", "tokenizers", "safetensors", "datasets",
+                     "accelerate", "peft", "numpy", "huggingface_hub")
+#: The pip constraints file the lm-eval preset writes on the VM.
+LM_EVAL_CONSTRAINTS = "/content/.schu-colab/lm-eval/constraints.txt"
+_PROTECTED = repr(LM_EVAL_PROTECTED)
+#: The lm-eval preset's ``run`` items, in order.
+LM_EVAL_RUN = (
+    "# lm-eval: constraints: the image's protected packages\n"
+    f"mkdir -p {LM_EVAL_CONSTRAINTS.rsplit('/', 1)[0]}\n"
+    "python3 -c \"from importlib import metadata\n"
+    "lines = []\n"
+    f"for name in {_PROTECTED}:\n"
+    "    try: lines.append(name + '==' + metadata.version(name))\n"
+    "    except metadata.PackageNotFoundError: print('not installed (not constrained):', name)\n"
+    f"open('{LM_EVAL_CONSTRAINTS}', 'w', encoding='utf-8').write(''.join(line + chr(10) for line in lines))\"\n"
+    f"cat {LM_EVAL_CONSTRAINTS}",
+    f"# lm-eval: lm-eval[hf]=={LM_EVAL_VERSION} under those constraints\n"
+    f"pip install -q -c {LM_EVAL_CONSTRAINTS} 'lm-eval[hf]=={LM_EVAL_VERSION}'",
+    "# lm-eval: import check, protected packages unchanged\n"
+    "python3 -c \"from importlib import metadata; import lm_eval, lm_eval.models.huggingface\n"
+    f"lines = open('{LM_EVAL_CONSTRAINTS}', encoding='utf-8').read().split()\n"
+    "changed = [line for line in lines if line.split('==')[0] + '==' + metadata.version(line.split('==')[0]) != line]\n"
+    "assert not changed, 'changed: ' + ', '.join(changed)\n"
+    "print('lm_eval', metadata.version('lm-eval'), 'imports; protected packages unchanged')\"",
+)
+LM_EVAL_DESCRIPTION = (f"The lm-evaluation-harness ({LM_EVAL_URL}) with its Hugging Face backend, lm-eval[hf] "
+                       f"{LM_EVAL_VERSION}, for `distill NAME benchmark`. It first writes a pip constraints file "
+                       f"({LM_EVAL_CONSTRAINTS}) pinning the image's own versions of "
+                       f"{', '.join(LM_EVAL_PROTECTED[:-1])} and {LM_EVAL_PROTECTED[-1]}, and installs under it, so pip "
+                       "fails rather than change any of them; then checks that lm_eval imports and that those versions "
+                       "are unchanged. Downloads no model or dataset (lm-eval downloads a task's dataset when it runs).")
+
 
 def node_item(spec: str) -> GitItem:
     """The git item of a ComfyUI custom node: ``OWNER/REPO`` (on GitHub) or an https URL, ``@REF`` optional."""
@@ -152,6 +191,12 @@ def unsloth() -> Recipe:
     return Recipe("unsloth", run=UNSLOTH_RUN, source="preset unsloth", description=UNSLOTH_DESCRIPTION)
 
 
+def lm_eval() -> Recipe:
+    """lm-eval[hf] installed under constraints that keep the image's torch, transformers, datasets and the other
+    :data:`LM_EVAL_PROTECTED` packages, then an import check."""
+    return Recipe("lm-eval", run=LM_EVAL_RUN, source="preset lm-eval", description=LM_EVAL_DESCRIPTION)
+
+
 @dataclass(frozen=True)
 class Preset:
     """A registered preset: its ``build`` function and the ``setup`` options it takes besides ``--preset``.
@@ -163,7 +208,7 @@ class Preset:
 
 #: Every preset, by name, in listing order.
 REGISTRY: dict[str, Preset] = {"comfyui": Preset(comfyui, (NODES,)), "gpu-webgl": Preset(gpu_webgl),
-                               "lazarus": Preset(lazarus), "unsloth": Preset(unsloth)}
+                               "lazarus": Preset(lazarus), "unsloth": Preset(unsloth), "lm-eval": Preset(lm_eval)}
 PRESETS = tuple(REGISTRY)
 
 

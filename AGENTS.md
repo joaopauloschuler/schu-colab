@@ -74,6 +74,8 @@ subversion, zip and unzip from Ubuntu's apt packages, with their recommended pac
 official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsloth install-kernels`). It
 replaces the image's transformers, huggingface_hub and datasets with the versions Unsloth's notebooks
 pin (these win over a recipe's pip items) and downloads no model.
+`schu-colab setup gpu1 --preset lm-eval` installs the lm-evaluation-harness for `distill NAME benchmark`
+under pip constraints that keep the image's torch, transformers, datasets and their neighbours.
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 
@@ -134,6 +136,20 @@ order, so `--max-rows` takes rows from the first files and the held-out tail com
 ```bash
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned
 ```
+
+Benchmarks (lm-evaluation-harness tasks; the first `--model` is the reference, each later one gets its
+difference from it with a paired stderr):
+
+```bash
+schu-colab setup gpu1 --preset lm-eval
+schu-colab distill gpu1 benchmark --id bench1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --tasks quick --out /content/students/bench.json
+schu-colab job wait gpu1 bench1 --timeout 540        # repeat until it ends
+```
+
+`--tasks` mixes the groups `quick` (nine zero-shot multiple-choice tasks) and `long` (mmlu, gsm8k,
+five-shot) with any lm-eval task names (`--tasks quick,sciq`); `--num-fewshot N` sets the shots of all.
+Tasks whose dataset is gated are refused before any model loads, with the `--tasks` left without them.
+`--limit N` (the first N documents per task) is a quick check only; leave it out for real scores.
 
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
 reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`

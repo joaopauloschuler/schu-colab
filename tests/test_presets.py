@@ -14,6 +14,8 @@ from schu_colab.errors import SchuColabError
 UNSLOTH_LABELS = ("check for an NVIDIA GPU", "datasets==4.3.0, sentencepiece, protobuf, hf tools",
                   "unsloth, unsloth_zoo and their libraries, --no-deps", "install-kernels", "torchao>=0.16.0, --no-deps",
                   "transformers==4.57.6", "trl==0.22.2, --no-deps")
+LM_EVAL_LABELS = ("constraints: the image's protected packages", "lm-eval[hf]==0.4.13 under those constraints",
+                  "import check, protected packages unchanged")
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +42,7 @@ def test_presets_json_lists_name_description_options_and_items(capsys: pytest.Ca
     assert cli.main(["presets", "--json"]) == 0
     document = json.loads(capsys.readouterr().out)
     assert document["ok"] is True and document["command"] == "presets"
-    comfyui, webgl, lazarus, unsloth = document["presets"]
+    comfyui, webgl, lazarus, unsloth, lm_eval = document["presets"]
     assert set(comfyui) == {"name", "description", "options", "items"}
     assert comfyui["name"] == "comfyui" and comfyui["description"] == presets.COMFYUI_DESCRIPTION
     assert comfyui["options"] == [{"flag": "--nodes", "value": "OWNER/REPO[@REF],...",
@@ -53,6 +55,8 @@ def test_presets_json_lists_name_description_options_and_items(capsys: pytest.Ca
                                  for package in ("fpc", "fpc-source", "lazarus", "git-lfs", "subversion", "zip", "unzip")]}
     assert unsloth == {"name": "unsloth", "description": presets.UNSLOTH_DESCRIPTION, "options": [],
                        "items": [{"section": "run", "label": f"run unsloth: {what}"} for what in UNSLOTH_LABELS]}
+    assert lm_eval == {"name": "lm-eval", "description": presets.LM_EVAL_DESCRIPTION, "options": [],
+                       "items": [{"section": "run", "label": f"run lm-eval: {what}"} for what in LM_EVAL_LABELS]}
 
 
 def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str]) -> None:
@@ -72,6 +76,9 @@ def test_presets_text_has_one_block_per_preset(capsys: pytest.CaptureFixture[str
     assert blocks[3].splitlines() == ["unsloth", f"  {presets.UNSLOTH_DESCRIPTION}", "  installs:",
                                       *(f"    run unsloth: {what}" for what in UNSLOTH_LABELS),
                                       "  use: schu-colab setup NAME --preset unsloth"]
+    assert blocks[4].splitlines() == ["lm-eval", f"  {presets.LM_EVAL_DESCRIPTION}", "  installs:",
+                                      *(f"    run lm-eval: {what}" for what in LM_EVAL_LABELS),
+                                      "  use: schu-colab setup NAME --preset lm-eval"]
 
 
 def test_one_preset_unsloth(capsys: pytest.CaptureFixture[str]) -> None:
@@ -83,6 +90,22 @@ def test_one_preset_unsloth(capsys: pytest.CaptureFixture[str]) -> None:
         assert words in presets.UNSLOTH_DESCRIPTION
 
 
+def test_the_lm_eval_preset_installs_under_constraints_of_the_image_versions() -> None:
+    recipe = presets.preset("lm-eval")
+    assert recipe.run == presets.LM_EVAL_RUN and not (recipe.apt or recipe.pip or recipe.git or recipe.hf)
+    write, install, check = presets.LM_EVAL_RUN
+    assert repr(presets.LM_EVAL_PROTECTED) in write and f"open('{presets.LM_EVAL_CONSTRAINTS}', 'w'" in write
+    assert set(presets.LM_EVAL_PROTECTED) == {"torch", "torchvision", "torchaudio", "transformers", "tokenizers",
+                                              "safetensors", "datasets", "accelerate", "peft", "numpy",
+                                              "huggingface_hub"}
+    assert install.splitlines()[1] == (f"pip install -q -c {presets.LM_EVAL_CONSTRAINTS} "
+                                       f"'lm-eval[hf]=={presets.LM_EVAL_VERSION}'")
+    assert "import lm_eval, lm_eval.models.huggingface" in check and "assert not changed" in check
+    for words in ("constraints file", "fails rather than change", "lm_eval imports", "distill NAME benchmark",
+                  "Downloads no model or dataset"):
+        assert words in presets.LM_EVAL_DESCRIPTION
+
+
 def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["presets", "gpu-webgl", "--json"]) == 0
     assert [found["name"] for found in json.loads(capsys.readouterr().out)["presets"]] == ["gpu-webgl"]
@@ -90,7 +113,7 @@ def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.startswith("gpu-webgl\n")
 
 
-KNOWN = "comfyui, gpu-webgl, lazarus, unsloth"
+KNOWN = "comfyui, gpu-webgl, lazarus, unsloth, lm-eval"
 
 
 @pytest.mark.parametrize("name", ["nope", ""])
@@ -129,7 +152,7 @@ def test_nodes_go_only_with_a_preset_that_takes_them() -> None:
     assert presets.taking(presets.NODES) == ["comfyui"]
     with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
         presets.preset("gpu-webgl", ["a/b"])
-    for name in ("gpu-webgl", "lazarus", "unsloth"):
+    for name in ("gpu-webgl", "lazarus", "unsloth", "lm-eval"):
         with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):
             presets.preset(name, ["a/b"])
         with pytest.raises(SchuColabError, match="^--nodes goes with --preset comfyui$"):

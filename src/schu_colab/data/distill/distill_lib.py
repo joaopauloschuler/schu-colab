@@ -21,6 +21,10 @@ torch, transformers or datasets import them when called.
   row of another shape stops the script, naming it.
 - **Row limit**: ``--max-rows N`` reads only the first N rows of the split; the held-out tail is taken
   from those.
+- **Benchmarks** (``benchmark.py``): the task groups (:data:`TASK_GROUPS`), the walk from an lm-eval name to its
+  tasks and their Hub dataset repos, the gated-dataset check (an injected fetcher), and the report from
+  lm-eval's results documents and sample records: headline metric, chance levels, runs of different shot
+  counts merged, paired differences between models, the table.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import json
 import math
 import os
 import random
+import re
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
@@ -84,6 +89,20 @@ KEEP_CHECKPOINTS = 2
 WINDOW_ROWS = 4096
 #: End-of-turn tokens of common chat templates; with the tokenizer's eos token they close an assistant turn.
 END_OF_TURN = ("<|im_end|>", "<|eot_id|>", "<end_of_turn>", "<|end|>", "<|end_of_text|>", "</s>")
+
+
+#: The environment variables that carry a Hugging Face token.
+TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_API_TOKEN")
+
+
+def no_token(environ: Any = None) -> None:
+    """Let Hugging Face libraries download (``benchmark``'s task datasets) without any token: in ``environ`` (default
+    ``os.environ``) the token variables and the offline switches removed, the stored token disabled
+    (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``)."""
+    environ = os.environ if environ is None else environ
+    for name in (*TOKEN_VARIABLES, "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        environ.pop(name, None)
+    environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
 
 
 def offline() -> None:
@@ -338,8 +357,68 @@ def train_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class TaskGroup(NamedTuple):
+    """A ``benchmark.py`` task group: lm-eval task names and the few-shot count they run with."""
+    tasks: tuple[str, ...]
+    shots: int
+
+
+#: ``benchmark.py``'s task groups: shortcuts for lists of lm-eval task names (any other task can be named too).
+TASK_GROUPS = {
+    "quick": TaskGroup(("boolq", "piqa", "truthfulqa_mc2", "arc_easy", "winogrande", "hellaswag", "openbookqa",
+                        "arc_challenge", "lambada_openai"), 0),
+    "long": TaskGroup(("mmlu", "gsm8k"), 5),
+}
+#: The default largest batch of lm-eval's automatic batch size.
+MAX_BATCH_SIZE = 64
+_TASK_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
+
+
+def _task_list(text: str) -> list[str]:
+    names = [name.strip() for name in text.split(",")]
+    for name in names:
+        if not _TASK_NAME.fullmatch(name):
+            raise argparse.ArgumentTypeError(f"{name!r} is not a task or group name (a comma-separated list such as "
+                                             "quick,mmlu)")
+    return names
+
+
+def benchmark_parser() -> argparse.ArgumentParser:
+    """The arguments of ``benchmark.py``."""
+    groups = "; ".join(f"{name}: {', '.join(group.tasks)} ({group.shots}-shot)" for name, group in TASK_GROUPS.items())
+    parser = argparse.ArgumentParser(
+        prog="benchmark.py",
+        description="Score causal language models on lm-evaluation-harness tasks (lm-eval, installed by "
+                    "`schu-colab setup NAME --preset lm-eval`), every model with the same prompts (no chat template), "
+                    "the same dtype and the same few-shot counts, each loaded from its folder once. Tasks whose "
+                    "dataset is gated on the Hugging Face Hub are refused before any model loads (no token is used); "
+                    "lm-eval downloads the task datasets. Writes --out (JSON: per task its metric, documents, chance "
+                    "level; per model each score with its stderr and, for every model after the first, the "
+                    "difference from the first with a paired stderr), lm-eval's results per model next to it, and "
+                    f"prints a table. Task groups: {groups}.")
+    parser.add_argument("--model", required=True, action="append", type=Path, metavar="DIR",
+                        help="a model folder (repeat for several; the first is the reference the others are compared "
+                             "with)")
+    parser.add_argument("--tasks", required=True, type=_task_list, metavar="NAMES",
+                        help="comma-separated task group names (" + ", ".join(TASK_GROUPS) + ") and lm-eval task or "
+                             "group names, e.g. quick,mmlu (`python3 -m lm_eval ls tasks` on the VM lists them)")
+    parser.add_argument("--out", required=True, type=Path, metavar="FILE.json", help="the report file")
+    parser.add_argument("--num-fewshot", type=_not_negative, metavar="N",
+                        help="few-shot examples for every task (default: the group's count; a task named by itself "
+                             "takes lm-eval's default for it)")
+    parser.add_argument("--limit", type=_positive, metavar="N",
+                        help="a quick check only: score the first N documents of each task (of each subtask of a "
+                             "group such as mmlu); default: every document")
+    parser.add_argument("--precision", choices=PRECISIONS, default="bf16",
+                        help="the dtype every model's weights are loaded in (default bf16; fp32 when the GPU has no "
+                             "bfloat16)")
+    parser.add_argument("--max-batch-size", type=_positive, default=MAX_BATCH_SIZE, metavar="N",
+                        help=f"the largest batch of lm-eval's automatic batch size (default {MAX_BATCH_SIZE})")
+    return parser
+
+
 #: The parser of each script, by the name ``schu-colab distill`` knows it under.
-PARSERS = {"prune": prune_parser, "evaluate": evaluate_parser, "train": train_parser}
+PARSERS = {"prune": prune_parser, "evaluate": evaluate_parser, "train": train_parser, "benchmark": benchmark_parser}
 
 
 # -- pure logic -------------------------------------------------------------------------------------
@@ -916,6 +995,359 @@ def resume_conflicts(saved: dict[str, Any], now: dict[str, Any]) -> list[str]:
     argument the checkpoint does not record, from a run before it existed, is not compared). ``train`` records
     the resolved layout under ``format`` and ``column``, so a detected layout and the same one given match."""
     return [key for key in RESUME_FIXED if key in saved and saved[key] != now.get(key)]
+
+
+class ChosenTask(NamedTuple):
+    """One task ``benchmark.py`` runs: the lm-eval task or group ``name``, the ``--tasks`` item it came from
+    (``given``, a group name or the name itself), its :data:`TASK_GROUPS` group (None for a task named by
+    itself) and its few-shot count (None: lm-eval's default for the task)."""
+    name: str
+    given: str
+    group: str | None
+    shots: int | None
+
+
+def expand_tasks(items: Sequence[str], num_fewshot: int | None = None) -> list[ChosenTask]:
+    """The ``--tasks`` items with the :data:`TASK_GROUPS` names expanded, each task once (its first mention wins),
+    in order. The shots: ``num_fewshot`` when given, else the group's, else None."""
+    chosen: dict[str, ChosenTask] = {}
+    for item in items:
+        group = TASK_GROUPS.get(item)
+        for name in group.tasks if group else (item,):
+            shots = num_fewshot if num_fewshot is not None else group.shots if group else None
+            chosen.setdefault(name, ChosenTask(name, item, item if group else None, shots))
+    return list(chosen.values())
+
+
+def unknown_tasks(names: Iterable[str], known: Sequence[str]) -> list[str]:
+    """One line for each of ``names`` that is not in ``known`` (lm-eval's task, group and tag names), with the
+    closest known names."""
+    import difflib
+    present = set(known)
+    lines = []
+    for name in names:
+        if name not in present:
+            close = difflib.get_close_matches(name, known, n=3, cutoff=0.6)
+            lines.append(f"{name!r} is not an lm-eval task, group or tag" + (f" (close: {', '.join(close)})" if close else ""))
+    return lines
+
+
+#: ``datasets`` builder names that read data files rather than a Hub dataset repo.
+FILE_BUILDERS = ("json", "csv", "parquet", "text", "arrow")
+
+
+class TaskEntry(NamedTuple):
+    """What lm-eval's task index holds for a name: ``kind`` (``task``, ``group`` or ``tag``), the task's or
+    group's resolved config (None for a tag) and, for a task, the tags it carries. Any other kind is read as a
+    task."""
+    kind: str
+    config: dict[str, Any] | None
+    tags: frozenset[str] = frozenset()
+
+
+def leaf_tasks(name: str, index: dict[str, TaskEntry]) -> list[tuple[str, dict[str, Any]]]:
+    """``(task, config)`` of every task ``name`` stands for: itself (a task), the members of a group (its config's
+    ``task`` list: names, or inline configs), or every task carrying a tag; nested groups and tags expanded, each
+    task once."""
+    found: dict[str, dict[str, Any]] = {}
+
+    def walk(item: str | dict[str, Any], seen: frozenset[str]) -> None:
+        if isinstance(item, dict):
+            inner = item.get("task")
+            if isinstance(inner, str) and inner in index and not set(item) - {"task"}:
+                walk(inner, seen)
+            elif "group" in item:
+                for member in _members(item):
+                    walk(member, seen)
+            elif isinstance(inner, str):
+                found.setdefault(inner, item)
+            return
+        if item in seen:
+            return
+        entry = index.get(item)
+        if entry is None:
+            raise KeyError(item)
+        if entry.kind == "group":
+            for member in _members(entry.config or {}):
+                walk(member, seen | {item})
+        elif entry.kind == "tag":
+            for other, held in index.items():
+                if held.kind == "task" and item in held.tags:
+                    walk(other, seen | {item})
+        else:
+            found.setdefault(item, entry.config or {})
+
+    walk(name, frozenset())
+    return list(found.items())
+
+
+def _members(config: dict[str, Any]) -> list[str | dict[str, Any]]:
+    members = config.get("task", [])
+    return [members] if isinstance(members, (str, dict)) else list(members)
+
+
+def dataset_repo(config: dict[str, Any]) -> str | None:
+    """The Hub dataset repo a task config reads (``dataset_path``), or None when it names none or a ``datasets``
+    file builder (:data:`FILE_BUILDERS`) or a local path."""
+    path = config.get("dataset_path")
+    if not isinstance(path, str) or not path or path in FILE_BUILDERS or path.startswith(("/", ".")):
+        return None
+    return path
+
+
+HF_DATASET_API = "https://huggingface.co/api/datasets/"
+
+
+def gated_problems(repos: dict[str, str | None], fetch: Any) -> dict[str, str]:
+    """Per task of ``repos`` (task -> Hub dataset repo) whose dataset is not openly readable (gated, private,
+    missing, unreachable, or not known), the reason. ``fetch(url)`` returns the Hub API's JSON for a URL (no
+    token) and raises on an HTTP or network error. Each repo is asked once."""
+    answers: dict[str, str | None] = {}
+    problems = {}
+    for task, repo in repos.items():
+        if repo is None:
+            problems[task] = "its lm-eval config names no Hub dataset repo, so it cannot be checked for gating"
+            continue
+        if repo not in answers:
+            try:
+                info = fetch(HF_DATASET_API + repo)
+                gated = info.get("gated", False)
+                answers[repo] = (f"is gated ({gated})" if gated else "is private" if info.get("private") else None)
+            except Exception as error:  # an HTTP error (401/404: gated, private or missing) or no network
+                answers[repo] = f"cannot be read without a token or is unreachable ({type(error).__name__}: {error})"
+        if answers[repo]:
+            problems[task] = f"the dataset {repo} {answers[repo]}"
+    return problems
+
+
+def without(items: Sequence[str], refused: Iterable[str]) -> list[str]:
+    """The ``--tasks`` items left when every item in ``refused`` is taken out."""
+    gone = set(refused)
+    return [item for item in items if item not in gone]
+
+
+def stderr_key(metric: str) -> str:
+    """The stderr key lm-eval gives a ``metric,filter`` key (``acc,none`` -> ``acc_stderr,none``)."""
+    name, comma, filtered = metric.partition(",")
+    return f"{name}_stderr{comma}{filtered}"
+
+
+#: The metrics :func:`headline_metric` prefers, best first, and the filters.
+HEADLINE_METRICS = ("acc_norm", "acc", "exact_match", "f1", "mcc", "em", "bleu")
+HEADLINE_FILTERS = ("none", "strict-match", "flexible-extract")
+
+
+def headline_metric(values: dict[str, Any]) -> str | None:
+    """The ``metric,filter`` key a task's results are summarised by: the first of :data:`HEADLINE_METRICS` that
+    the task has, with the first of :data:`HEADLINE_FILTERS` (else any filter); else its first numeric metric."""
+    metrics = [key for key in values if "," in key and "_stderr," not in key and isinstance(values[key], (int, float))]
+    for name in HEADLINE_METRICS:
+        mine = [key for key in metrics if key.split(",", 1)[0] == name]
+        for filtered in HEADLINE_FILTERS:
+            if f"{name},{filtered}" in mine:
+                return f"{name},{filtered}"
+        if mine:
+            return mine[0]
+    return metrics[0] if metrics else None
+
+
+def score_of(values: dict[str, Any], metric: str) -> dict[str, float | None]:
+    """``{"score", "stderr"}`` of ``metric`` in one task's results (a stderr lm-eval gives as ``N/A`` is None)."""
+    def number(found: Any) -> float | None:
+        return float(found) if isinstance(found, (int, float)) and not isinstance(found, bool) else None
+
+    return {"score": number(values.get(metric)), "stderr": number(values.get(stderr_key(metric)))}
+
+
+#: The per-task maps of an lm-eval results document (a group's scores are under ``groups``, not ``results``).
+RUN_KEYS = ("results", "groups", "n-shot", "n-samples", "configs", "higher_is_better", "versions", "group_subtasks",
+            "samples")
+
+
+def task_values(merged: dict[str, Any], task: str) -> dict[str, Any]:
+    """The scores lm-eval gives ``task``: its ``results`` entry, or for a group its ``groups`` entry."""
+    return (merged.get("results") or {}).get(task) or (merged.get("groups") or {}).get(task) or {}
+
+
+#: Metrics whose task score is not the mean of per-document values, so no paired stderr applies.
+NOT_MEAN_METRICS = ("perplexity", "word_perplexity", "byte_perplexity", "bits_per_byte", "bleu", "chrf", "ter")
+
+
+def merge_runs(runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """lm-eval results documents of runs with different few-shot counts, merged into one: the per-task maps
+    (:data:`RUN_KEYS`) joined; a task in two runs raises ValueError."""
+    keys = RUN_KEYS
+    merged: dict[str, Any] = {key: {} for key in keys}
+    for run in runs:
+        for key in keys:
+            for task, value in (run.get(key) or {}).items():
+                if task in merged[key]:
+                    raise ValueError(f"{task} is in two lm-eval runs ({key})")
+                merged[key][task] = value
+    return merged
+
+
+def subtasks(task: str, group_subtasks: dict[str, Sequence[str]]) -> list[str]:
+    """The tasks whose documents ``task`` is scored on: itself, or for a group its tasks (nested groups expanded)."""
+    members = group_subtasks.get(task)
+    if not members:
+        return [task]
+    return [leaf for member in members for leaf in subtasks(member, group_subtasks)]
+
+
+def doc_values(samples: dict[str, Sequence[dict[str, Any]]], tasks: Sequence[str], metric: str) -> dict[str, float]:
+    """Per document (``task/doc_id``) the value of ``metric`` (``name,filter``) in lm-eval's sample records of
+    ``tasks``; records of other filters and non-numeric values are left out."""
+    name, _, filtered = metric.partition(",")
+    found = {}
+    for task in tasks:
+        for record in samples.get(task, ()):
+            value = record.get(name)
+            if record.get("filter", "none") == filtered and isinstance(value, (int, float)) and not isinstance(value, bool):
+                found[f"{task}/{record['doc_id']}"] = float(value)
+    return found
+
+
+def paired_difference(base: dict[str, float], other: dict[str, float]) -> dict[str, Any]:
+    """The mean per-document difference ``other - base`` over the documents both score, its paired stderr (the
+    sample standard deviation of the differences over sqrt(n)) and n; None values below 2 documents."""
+    shared = sorted(base.keys() & other.keys())
+    differences = [other[key] - base[key] for key in shared]
+    count = len(differences)
+    if count < 2:
+        return {"difference": None, "stderr": None, "documents": count}
+    mean = sum(differences) / count
+    spread = math.sqrt(sum((value - mean) ** 2 for value in differences) / (count - 1))
+    return {"difference": mean, "stderr": spread / math.sqrt(count), "documents": count}
+
+
+def choice_records(samples: dict[str, Sequence[dict[str, Any]]], tasks: Sequence[str]) -> list[dict[str, Any]]:
+    """``{"target", "choices"}`` of each document of ``tasks`` (one record per document: the first filter's):
+    the target index and the continuations of a multiple-choice request (``arguments``, as lm-eval logs them)."""
+    found = []
+    for task in tasks:
+        seen = set()
+        for record in samples.get(task, ()):
+            if record["doc_id"] in seen:
+                continue
+            seen.add(record["doc_id"])
+            arguments = record.get("arguments") or []
+            if isinstance(arguments, dict):
+                arguments = list(arguments.values())
+            choices = [list(pair.values())[1] if isinstance(pair, dict) else pair[1] for pair in arguments
+                       if (isinstance(pair, dict) and len(pair) >= 2) or (isinstance(pair, (list, tuple)) and len(pair) >= 2)]
+            found.append({"target": record.get("target"), "choices": choices})
+    return found
+
+
+def chance_levels(records: Sequence[dict[str, Any]]) -> dict[str, float | None]:
+    """``chance``: the expected accuracy of a uniform random choice (mean of 1/choices per document), None unless
+    every document has choices; ``majority``: when every document offers the same choices and its target is an
+    index, the share of the most common target (always giving that answer), else None."""
+    if not records or not all(record["choices"] for record in records):
+        return {"chance": None, "majority": None}
+    chance = sum(1 / len(record["choices"]) for record in records) / len(records)
+    majority = None
+    indices = all(isinstance(record["target"], int) and not isinstance(record["target"], bool) for record in records)
+    if indices and len({tuple(record["choices"]) for record in records}) == 1:
+        counts: dict[int, int] = {}
+        for record in records:
+            counts[record["target"]] = counts.get(record["target"], 0) + 1
+        majority = max(counts.values()) / len(records)
+    return {"chance": chance, "majority": majority}
+
+
+def task_summary(chosen: ChosenTask, merged: dict[str, Any], repos: Sequence[str | None]) -> dict[str, Any]:
+    """The report's entry for one task, from the first model's merged lm-eval results: group, shots run (lm-eval's
+    ``n-shot``), headline metric and whether higher is better, dataset repos, documents scored, subtask count,
+    and the chance and majority levels for a multiple-choice task with lm-eval's own scoring (None otherwise)."""
+    metric = headline_metric(task_values(merged, chosen.name))
+    leaves = subtasks(chosen.name, merged["group_subtasks"])
+    documents = sum(int((merged["n-samples"].get(leaf) or {}).get("effective", 0)) for leaf in leaves)
+    configs = [merged["configs"].get(leaf, {}) for leaf in leaves]
+    plain_choice = all(config.get("output_type") == "multiple_choice" and not config.get("process_results")
+                       for config in configs)
+    levels = chance_levels(choice_records(merged["samples"], leaves)) if plain_choice else {"chance": None, "majority": None}
+    shots = sorted({merged["n-shot"].get(leaf) for leaf in leaves if merged["n-shot"].get(leaf) is not None})
+    name = (metric or "").split(",", 1)[0]
+    higher = merged["higher_is_better"].get(chosen.name, {}).get(name)
+    if higher is None and leaves:
+        higher = merged["higher_is_better"].get(leaves[0], {}).get(name)
+    return {"task": chosen.name, "given": chosen.given, "group": chosen.group,
+            "shots": shots[0] if len(shots) == 1 else shots, "metric": metric, "higher_is_better": higher,
+            "datasets": sorted({repo for repo in repos if repo}), "documents": documents,
+            "subtasks": len(leaves) if leaves != [chosen.name] else 0, **levels}
+
+
+def model_scores(merged: dict[str, Any], summaries: Sequence[dict[str, Any]]) -> dict[str, dict[str, float | None]]:
+    """Per task of ``summaries`` (:func:`task_summary`), one model's score and stderr of the task's headline metric."""
+    return {summary["task"]: score_of(task_values(merged, summary["task"]), summary["metric"] or "")
+            for summary in summaries}
+
+
+def model_docs(merged: dict[str, Any], summaries: Sequence[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Per task, one model's per-document values of the headline metric (:func:`doc_values` over its subtasks);
+    empty for a metric that is not a mean of per-document values (:data:`NOT_MEAN_METRICS`)."""
+    found = {}
+    for summary in summaries:
+        metric = summary["metric"] or ""
+        mean = metric and metric.split(",", 1)[0] not in NOT_MEAN_METRICS
+        found[summary["task"]] = (doc_values(merged["samples"], subtasks(summary["task"], merged["group_subtasks"]), metric)
+                                  if mean else {})
+    return found
+
+
+def compare(base: dict[str, Any], other: dict[str, Any], summaries: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per task, ``other``'s score minus ``base``'s (each ``{"scores", "docs"}``: :func:`model_scores`,
+    :func:`model_docs`), with the paired stderr over the documents both scored (:func:`paired_difference`);
+    no stderr, with the reason, for a metric that is not a per-document mean."""
+    found = {}
+    for summary in summaries:
+        task = summary["task"]
+        first, second = base["scores"][task]["score"], other["scores"][task]["score"]
+        paired = paired_difference(base["docs"].get(task, {}), other["docs"].get(task, {}))
+        entry = {"difference": None if first is None or second is None else second - first,
+                 "stderr": paired["stderr"], "documents": paired["documents"]}
+        if not base["docs"].get(task):
+            entry["why"] = f"{summary['metric']} is not a mean of per-document values: no paired stderr"
+        found[task] = entry
+    return found
+
+
+def _cell(value: float | None, stderr: float | None, scale: float = 100.0, sign: bool = False) -> str:
+    if value is None:
+        return "-"
+    text = f"{value * scale:+.1f}" if sign else f"{value * scale:.1f}"
+    return text + (f" ± {stderr * scale:.1f}" if stderr is not None else "")
+
+
+def benchmark_table(report: dict[str, Any]) -> str:
+    """The job log's table: one line per task (shots, metric, documents, chance), each model's score ± stderr and,
+    for every model after the first, its difference from the first ± the paired stderr. Metrics on a 0-1 scale
+    are shown in percent; others (such as perplexity) as they are."""
+    models = report["models"]
+    head = f"{'task':<16} {'shots':>5} {'metric':<22} {'docs':>7} {'chance':>7}"
+    for position, model in enumerate(models):
+        head += f" {model['label'][:22]:>22}" + (f" {'diff':>14}" if position else "")
+    lines = [head]
+    for task in report["tasks"]:
+        name = task["task"]
+        ratio = all(0 <= (model["scores"].get(name, {}).get("score") or 0) <= 1 for model in models)
+        scale = 100.0 if ratio else 1.0
+        chance = "-" if task["chance"] is None else f"{task['chance'] * 100:.1f}"
+        line = f"{name[:16]:<16} {str(task['shots']):>5} {str(task['metric'])[:22]:<22} {task['documents']:>7} {chance:>7}"
+        for position, model in enumerate(models):
+            found = model["scores"].get(name, {})
+            line += f" {_cell(found.get('score'), found.get('stderr'), scale):>22}"
+            if position:
+                change = model["differences"].get(name, {})
+                line += f" {_cell(change.get('difference'), change.get('stderr'), scale, sign=True):>14}"
+        lines.append(line)
+    majority = [f"{task['task']} {task['majority'] * 100:.1f}" for task in report["tasks"] if task["majority"] is not None]
+    lines.append("scores in percent where the metric is 0-1; diff: model minus the first model, ± the paired stderr")
+    if majority:
+        lines.append("majority-class rate (always the most common answer): " + ", ".join(majority))
+    return "\n".join(lines)
 
 
 def chunk_rows(vocabulary: int, elements: int = 1 << 25) -> int:

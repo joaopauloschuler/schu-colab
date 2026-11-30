@@ -86,5 +86,6 @@ def test_every_command_line_of_the_readme_distill_section_parses() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     section = readme.split("## Distilling small language models", 1)[1].split("\n## ", 1)[0]
     lines = command_lines(section)
-    assert [line.split()[1] for line in lines] == ["setup", "distill", "distill", "distill", "job", "distill", "job", "pull", "sync", "sync", "distill"]
+    assert [line.split()[1] for line in lines] == ["setup", "distill", "distill", "distill", "job", "distill", "job", "pull", "sync", "sync", "distill",
+                                                   "setup", "distill", "job"]
     assert_parses(lines)

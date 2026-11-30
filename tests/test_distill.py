@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FOLDER = ROOT / "src" / "schu_colab" / "data" / "distill"
 lib = distill.script_library()
 PRUNE_ARGS = ["--model", "/content/models/M", "--data", "/content/data/D", "--out", "/content/students/S"]
+BENCHMARK_ARGS = ["--model", "/content/models/T", "--model", "/content/students/S", "--tasks", "quick",
+                  "--out", "/content/b.json"]
 TRAIN_ARGS = ["--teacher", "/content/models/M", "--student", "/content/students/S", "--data", "/content/data/D",
               "--out", "/content/students/T", "--minutes", "60"]
 
@@ -34,7 +36,7 @@ def test_each_script_prints_its_help_with_the_standard_library_only(script: str)
     result = subprocess.run([sys.executable, "-B", str(FOLDER / f"{script}.py"), "--help"], capture_output=True,
                             text=True, timeout=60, encoding="utf-8")
     assert result.returncode == 0, result.stderr
-    assert f"usage: {script}.py" in result.stdout and "--data DIR" in result.stdout
+    assert f"usage: {script}.py" in result.stdout and "--out" in result.stdout
     assert distill.script_help(script) == lib.PARSERS[script]().format_help()
 
 
@@ -775,3 +777,15 @@ def test_answers_continue_the_raw_prompt_when_the_tokenizer_has_no_chat_template
     chat = Tokenizer()
     chat.chat_template = "{{ messages }}"
     assert evaluate.prompt_ids(chat, "Hi", {}) == [1, len("<u>Hi</u><a>"), 0]
+
+
+def test_distill_starts_benchmark_with_its_arguments(fake_vm: dict[str, Any],
+                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["distill", "vm1", "benchmark", "--id", "b1", "--json", "--", *BENCHMARK_ARGS]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["ok"] and document["id"] == "b1" and document["out"] == "/content/b.json"
+    assert fake_vm["start"][0] == ["python3", "-u", f"{distill.REMOTE_DIR}/benchmark.py", *BENCHMARK_ARGS]
+    assert cli.main(["distill", "vm1", "benchmark", "--json", "--", "--model", "m", "--tasks", "a b", "--out", "x"]) == 2
+    assert "'a b' is not a task or group name" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["distill", "vm1", "benchmark", "--", "--help"]) == 0
+    assert "usage: benchmark.py" in capsys.readouterr().out
