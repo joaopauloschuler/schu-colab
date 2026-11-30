@@ -129,3 +129,6 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   then NAME's master and this user's leftover `colab ssh --proxy-mode -s NAME` and ssh processes end on the local
   computer; then a new master opens, retried while Colab still refuses it. Refuses a connection that answers unless
   `--force`; holds the session's open lock; reports the forwards it ended. The 429 error and `doctor NAME` name it.
+  Review fixes: a new connection is tried first (opens: nothing ends); the VM payload runs in a namespace of its own
+  with a deadline; only the sshd listening on 127.0.0.1:2222; Colab's listing checked before every open; in-flight
+  calls end with their master (and reconnect); the 429 error has a kind; a bounded wait for the open lock.

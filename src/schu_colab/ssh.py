@@ -206,10 +206,15 @@ class Session:
         """Whether a master for this session answers (``ssh -O check``, local and cheap)."""
         return run_command(self.ssh_args("-O", "check", LOGIN), CONTROL_SECONDS).ok
 
+    @property
+    def lock_file(self) -> Path:
+        """The lock that serialises opening this session's master."""
+        return self.socket_dir / f"{short_hash(self.name)}.lock"
+
     @contextmanager
     def open_lock(self) -> Iterator[None]:
-        """Hold the lock that serialises opening this session's master (other processes' :meth:`connect` waits)."""
-        with (self.socket_dir / f"{short_hash(self.name)}.lock").open("a", encoding="utf-8") as handle:
+        """Hold :attr:`lock_file` (other processes' :meth:`connect` waits)."""
+        with self.lock_file.open("a", encoding="utf-8") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             try:
                 yield
@@ -411,6 +416,8 @@ def end_master(name: str) -> bool:
 
 #: What ``colab ssh`` says when Colab refuses a second SSH connection to a runtime.
 ALREADY_CONNECTED = ("HTTP 429", "Already-active SSH session")
+#: The :class:`SchuColabError` kind of that refusal.
+REFUSED = "ssh-refused-429"
 
 
 def _read_text(path: Path) -> str:
@@ -428,9 +435,10 @@ def open_error(name: str, code: int, ssh_output: str, proxy_output: str) -> Schu
         return SchuColabError(
             f"cannot open an SSH connection to {name}: Colab refuses it because it counts another SSH connection to "
             f"this runtime ({reason}). That connection may be open from another computer or another process here, "
-            f"or it ended without Colab noticing. `schu-colab ssh {name} --reset` ends what is left of it here and on "
-            "the VM (it cuts SSH calls in flight and port forwards; detached jobs and services keep running)",
-            f"schu-colab ssh {name} --reset")
+            f"or it ended without Colab noticing. `schu-colab ssh {name} --reset` ends the SSH connections to {name} on "
+            "the VM (one from another computer too) and the leftovers here, then reconnects; detached jobs and services "
+            "keep running (`schu-colab ssh --help` says what else ends)",
+            f"schu-colab ssh {name} --reset", kind=REFUSED)
     if not reason:
         reason = f"ssh exited with code {code} and printed no reason"
     return SchuColabError(f"cannot open an SSH connection to {name}: {reason}", f"schu-colab status {name}")
@@ -473,7 +481,7 @@ def _run_ssh(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _render_ssh(result: dict[str, Any]) -> str:
-    if result.get("reset"):
+    if "line" not in result:  # ssh NAME --reset
         from schu_colab.reset import format_reset
         return format_reset(result)
     return str(result["line"])
@@ -500,19 +508,21 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "It opens no shell. Check NAME is listed first: the ProxyCommand creates a missing session. "
                     "--reset is the way out when Colab refuses every new SSH connection with \"Already-active SSH "
                     "session (HTTP 429)\": Colab's server on the VM allows one SSH connection at a time and keeps "
-                    "counting one whose network path died. --reset ends, on the VM through `colab exec` (the kernel "
-                    "channel, no SSH), every SSH connection's sshd process and the commands running in it; then, on the "
-                    "local computer, NAME's SSH master and this user's `colab ssh --proxy-mode -s NAME` and ssh "
-                    "processes on NAME's socket. Then it opens a new connection, trying again for up to 60 s while "
-                    "Colab still refuses it; schu-colab commands that reconnect meanwhile wait for it. Commands running "
-                    "over SSH end on the VM; a schu-colab run, push, pull or sync still running starts its call once "
-                    "more on the new connection (as after any dropped connection), and `job logs --follow` reads on. "
-                    "Port forwards end (listed, with the command that starts each again). Detached jobs and services "
-                    "keep running, and so does the keepalive. When the current connection "
-                    "answers it refuses unless --force. If Colab still refuses after the reset, waiting may clear it; "
-                    "the remaining way is `schu-colab stop NAME` and `schu-colab new`. Never creates a session.")
+                    "counting one whose network path died. --reset first checks the current connection (it answers: "
+                    "refused unless --force) and tries a new one (it opens: nothing was stuck, nothing ends). Only "
+                    "after a 429 refusal, or with --force, it ends: on the VM through `colab exec` (the kernel channel, "
+                    "no SSH), the connection processes of the sshd listening on 127.0.0.1:2222 (an SSH connection from "
+                    "another computer too) and the processes still under them in their SSH sessions; on the local "
+                    "computer, NAME's SSH master and this user's `colab ssh --proxy-mode -s NAME` processes. Then it "
+                    "opens a new connection, trying again for up to 60 s while Colab still refuses it. A schu-colab run, "
+                    "push, pull or sync in flight waits for it and starts its call once more from the start, so do not "
+                    "reset while a command that is not safe to repeat is in flight; `job logs --follow` reads on. Port "
+                    "forwards end (listed, with the command that starts each again). Detached jobs, services, the "
+                    "keepalive and processes already reparented away from their sshd keep running. If Colab still "
+                    "refuses after the reset, waiting may clear it; the remaining way is `schu-colab stop NAME` and "
+                    "`schu-colab new`. Never creates a session.")
     ssh.add_argument("name", metavar="NAME")
     ssh.add_argument("--reset", action="store_true",
-                     help="end what is left of earlier SSH connections to NAME (here and on the VM), then reconnect")
-    ssh.add_argument("--force", action="store_true", help="with --reset: reset even when the connection answers")
+                     help="when Colab refuses SSH (HTTP 429): end the old SSH connections to NAME, then reconnect")
+    ssh.add_argument("--force", action="store_true", help="with --reset: end the connections without checking first")
     ssh.set_defaults(handler=_run_ssh, render=_render_ssh)

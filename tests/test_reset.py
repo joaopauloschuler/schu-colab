@@ -1,11 +1,20 @@
-"""``schu-colab ssh NAME --reset`` (ssh, colab exec and the local process table are all faked)."""
+"""``schu-colab ssh NAME --reset`` (ssh, colab exec and the local process table are all faked).
+
+:data:`schu_colab.reset.VM_SCRIPT` signals the processes of the computer it runs on. Tests exec it only with ``RUN``
+false (its functions only; without ``RUN`` it raises NameError) or through :func:`schu_colab.reset.vm_payload` with a
+deadline already past (it prints and returns before it reads /proc).
+"""
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
+import importlib.util
+import io
 import json
 import signal
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,23 +31,33 @@ REFUSAL = "[colab] Already-active SSH session (HTTP 429): another `colab ssh` is
 def vm_line(connections: int = 1, foreground: int = 2) -> str:
     """A result line of the VM script."""
     return reset.MARK + " " + json.dumps({
-        "listeners": [133], "connections": [{"pid": 500 + i, "age": 300, "cmd": "sshd: root@notty"}
-                                            for i in range(connections)],
-        "foreground": [{"pid": 600 + i, "cmd": "sleep 600"} for i in range(foreground)], "killed": [], "left": []})
+        "vm_time": time.time(), "listeners": [133],
+        "connections": [{"pid": 500 + i, "age": 300, "cmd": "sshd: root@notty"} for i in range(connections)],
+        "foreground": [{"pid": 600 + i, "cmd": "sleep 600"} for i in range(foreground)],
+        "needed_sigkill": [], "still_alive": []})
+
+
+def vm_names(**names: Any) -> dict[str, Any]:
+    """VM_SCRIPT's namespace with RUN false: its functions, nothing run."""
+    found = {"MARK": reset.MARK, "DEADLINE": 0.0, "PORT": reset.SSHD_PORT, "RUN": False, **names}
+    exec(compile(reset.VM_SCRIPT, "vm-script", "exec"), found)
+    return found
 
 
 class Here:
-    """The local process table, the signals sent, colab exec calls and time, for one reset."""
+    """The local process table, the signals sent, colab exec calls, Colab's answers and time, for one reset."""
 
     def __init__(self, vm: FakeVm) -> None:
         self.vm = vm
         self.table: dict[int, list[str]] = {}
-        self.stubborn: set[int] = set()   # pids that ignore SIGTERM
+        self.stubborn: set[int] = set()    # pids that ignore SIGTERM
         self.signals: list[tuple[int, int]] = []
         self.execs: list[list[str]] = []
         self.scripts: list[str] = []
         self.exec_results = [CommandResult(0, vm_line())]
-        self.refusals = 0                 # opens Colab refuses with HTTP 429 before one succeeds
+        self.refusals = 0                  # opens Colab refuses with HTTP 429 before one succeeds
+        self.listed_checks = 0
+        self.listed = True
         self.now = 0.0
 
     def list_processes(self) -> list[tuple[int, list[str]]]:
@@ -49,7 +68,10 @@ class Here:
         if pid not in self.table:
             return False
         if number == signal.SIGKILL or (number == signal.SIGTERM and pid not in self.stubborn):
-            del self.table[pid]
+            if "ControlMaster=yes" in self.table.pop(pid):  # its calls end with ssh's 255
+                for client in [p for p, words in self.table.items() if "ControlMaster=no" in words
+                               and p not in self.stubborn]:
+                    del self.table[client]
         return True
 
     def process_alive(self, pid: int) -> bool:
@@ -66,6 +88,12 @@ class Here:
             Path(self.vm.option(args, "ProxyCommand").rsplit("2>", 1)[1]).write_text(REFUSAL, encoding="utf-8")
             return CommandResult(255, "")
         return self.vm.run_command(args, timeout_seconds)
+
+    def status(self, name: str) -> Any:
+        self.listed_checks += 1
+        if not self.listed:
+            raise SchuColabError(f"no session named {name!r}", "schu-colab list")
+        return self.vm.status(name)
 
     def sleep(self, seconds: float) -> None:
         self.now += seconds
@@ -84,7 +112,7 @@ def here(monkeypatch: pytest.MonkeyPatch) -> Here:
     monkeypatch.setattr(ssh, "run_command", fake.ssh_command)
     monkeypatch.setattr(ssh, "stream_command", vm.stream_command)
     monkeypatch.setattr(ssh, "find_program", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(ssh.sessions, "session_status", vm.status)
+    monkeypatch.setattr(ssh.sessions, "session_status", fake.status)
     monkeypatch.setattr(reset, "list_processes", fake.list_processes)
     monkeypatch.setattr(reset, "signal_process", fake.signal_process)
     monkeypatch.setattr(reset, "process_alive", fake.process_alive)
@@ -94,18 +122,17 @@ def here(monkeypatch: pytest.MonkeyPatch) -> Here:
     return fake
 
 
-def _reset(here: Here, name: str = "sc3", force: bool = False) -> dict[str, Any]:
-    said: list[str] = []
+def _reset(here: Here, force: bool = False, said: list[str] | None = None) -> dict[str, Any]:
+    lines = said if said is not None else []
 
     def say(line: str) -> None:
-        said.append(f"{len(here.execs)} {len(here.signals)} {line}")
+        if not line.startswith("created the SSH key"):
+            lines.append(f"{len(here.execs)} {line}")
 
-    result = reset.reset(name, force=force, say=say, sleep=here.sleep, clock=here.clock)
-    assert "0 0 resetting SSH to sc3: " in said[-1] and "detached jobs and services keep running" in said[-1]
-    return result
+    return reset.reset("sc3", force=force, say=say, sleep=here.sleep, clock=here.clock)
 
 
-# -- refusals -----------------------------------------------------------------------------------------
+# -- the flow -----------------------------------------------------------------------------------------
 
 def test_a_session_colab_does_not_list_is_refused_before_anything_ends(here: Here) -> None:
     with pytest.raises(SchuColabError) as error:
@@ -117,18 +144,49 @@ def test_a_session_colab_does_not_list_is_refused_before_anything_ends(here: Her
 def test_a_connection_that_answers_is_refused_without_force(here: Here) -> None:
     here.vm.master = True
     with pytest.raises(SchuColabError) as error:
-        reset.reset("sc3", say=lambda line: None)
-    assert "--force" in error.value.message and "detached jobs and services keep running" in error.value.message
+        _reset(here)
+    assert "--force" in error.value.message and "from the start" in error.value.message
     assert error.value.next_command == "schu-colab run sc3 -- true"
     assert here.execs == [] and here.signals == [] and here.vm.master
 
 
-def test_force_resets_a_connection_that_answers(here: Here) -> None:
+def test_nothing_stuck_opens_and_ends_nothing(here: Here) -> None:
+    said: list[str] = []
+    result = _reset(here, said=said)
+    assert result["ok"] and result["opened"] and result["reset"] is False
+    assert "nothing was stuck" in result["reason"] and result["next"] == "schu-colab run sc3 -- true"
+    assert here.execs == [] and here.signals == [] and here.vm.opens == 1
+    assert reset.format_reset(result).startswith("nothing was stuck")
+    assert [line.split(" ", 1)[1] for line in said] == ["checking the current SSH connection to sc3",
+                                                        "trying a new SSH connection to sc3"]
+
+
+def test_a_429_resets_the_vm_then_here_then_opens(here: Here) -> None:
+    here.refusals = 1
+    said: list[str] = []
+    result = _reset(here, said=said)
+    assert result["ok"] and result["reset"] and here.vm.opens == 1 and len(here.execs) == 1
+    assert [item["pid"] for item in result["vm"]["connections"]] == [500]
+    phases = [line.split(" ", 1)[1].split(" (")[0].split(":")[0] for line in said]
+    assert phases == ["checking the current SSH connection to sc3", "trying a new SSH connection to sc3",
+                      "Colab refuses it", "ending the SSH connections on the VM through colab exec",
+                      "ending leftover SSH processes on the local computer", "opening a new SSH connection"]
+    assert said[3].startswith("0 ") and said[4].startswith("1 ")  # the VM step comes before the local one
+
+
+def test_another_first_open_failure_is_reported_and_nothing_ends(here: Here, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ssh, "run_command", lambda args, timeout: CommandResult(255, "")
+                        if "ControlMaster=yes" in args else here.vm.run_command(args, timeout))
+    result = _reset(here)
+    assert not result["ok"] and not result["reset"] and result["reason"].endswith("printed no reason")
+    assert result["next"] == "schu-colab status sc3" and here.execs == [] and here.signals == []
+
+
+def test_force_resets_a_connection_that_answers_without_trying_first(here: Here) -> None:
     here.vm.master = True
     result = _reset(here, force=True)
-    assert result["ok"] and result["opened"] and here.vm.opens == 1
+    assert result["ok"] and result["reset"] and here.vm.opens == 1 and len(here.execs) == 1
     assert result["local"]["master_ended"] is True
-    assert result["vm"]["ok"] and [item["pid"] for item in result["vm"]["connections"]] == [500]
 
 
 def test_force_needs_reset() -> None:
@@ -137,44 +195,60 @@ def test_force_needs_reset() -> None:
     assert error.value.next_command == "schu-colab ssh sc3 --reset --force"
 
 
+def test_every_open_checks_colab_still_lists_the_session(here: Here) -> None:
+    here.refusals = 3
+    result = _reset(here)
+    assert result["ok"] and here.listed_checks == 1 + 1 + 3  # prepare, the first try, three opens in open_again
+
+
+def test_a_session_that_ends_meanwhile_is_never_opened_again(here: Here, monkeypatch: pytest.MonkeyPatch) -> None:
+    here.refusals = 1000
+    real = reset.end_local
+
+    def end_local(*args: Any) -> dict[str, Any]:
+        here.listed = False  # the session ends while the reset runs
+        return real(*args)
+
+    monkeypatch.setattr(reset, "end_local", end_local)
+    opens_before = here.refusals
+    result = _reset(here)
+    assert not result["ok"] and result["next"] == "schu-colab list" and "no session named" in result["reason"]
+    assert opens_before - here.refusals == 1  # only the first try reached colab ssh
+
+
 # -- the local side -----------------------------------------------------------------------------------
 
-def test_only_this_sessions_leftovers_are_ended(here: Here) -> None:
+def test_only_this_sessions_leftovers_end_and_calls_end_with_the_master(here: Here) -> None:
     control = str(ssh.Session("sc3").control_path)
     other = str(ssh.Session("sc30").control_path)
     here.table = {
         10: ["/x/bin/python3", "/x/bin/colab", "ssh", "--proxy-mode", "-s", "sc3", "-i", "k"],
         11: ["/x/bin/colab", "ssh", "--session=sc3", "--proxy-mode"],
-        12: ["/usr/bin/ssh", "-F", "/dev/null", "-o", f"ControlPath={control}", "-o", "ControlMaster=yes", "root@colab"],
+        12: ["/usr/bin/ssh", "-o", f"ControlPath={control}", "-o", "ControlMaster=yes", "-f", "-N", "root@colab"],
+        13: ["/usr/bin/ssh", "-o", f"ControlPath={control}", "-o", "ControlMaster=no", "root@colab", "sleep 1"],
+        14: ["/usr/bin/ssh", "-o", f"ControlPath={control}", "-o", "ControlMaster=no", "root@colab", "stuck"],
         20: ["/x/bin/python3", "/x/bin/colab", "ssh", "--proxy-mode", "-s", "sc30", "-i", "k"],
-        21: ["/usr/bin/ssh", "-o", f"ControlPath={other}", "root@colab"],
+        21: ["/usr/bin/ssh", "-o", f"ControlPath={other}", "-o", "ControlMaster=yes", "root@colab"],
         22: ["/x/bin/python3", "/x/bin/colab", "ssh", "-s", "sc3"],                     # no --proxy-mode
         23: ["grep", "colab ssh --proxy-mode -s sc3"],
         24: ["/x/bin/python3", "/x/bin/colab", "exec", "-s", "sc3", "--proxy-mode"],  # not `colab ssh`
     }
-    here.stubborn = {11}
-    result = _reset(here)
-    local = result["local"]
-    assert here.signalled() == {10, 11, 12}
-    assert [(item["pid"], item["kind"]) for item in local["processes"]] == [(10, "proxy"), (11, "proxy"), (12, "ssh")]
-    assert local["killed"] == [11] and local["left"] == []
-    assert (11, signal.SIGKILL) in here.signals and (10, signal.SIGKILL) not in here.signals
-    assert set(here.table) == {20, 21, 22, 23, 24}
-
-
-def test_a_socket_left_without_a_master_is_removed(here: Here) -> None:
-    session = ssh.Session("sc3")
-    session.control_path.parent.mkdir(parents=True, exist_ok=True)
-    session.control_path.write_text("", encoding="utf-8")
+    here.stubborn = {11, 14}
     result = reset.end_local("sc3", here.sleep, here.clock)
-    assert result == {"master_ended": False, "socket_removed": True, "processes": [], "killed": [], "left": []}
-    assert not session.control_path.exists()
+    assert here.signalled() == {10, 11, 12, 14}
+    assert (13, signal.SIGTERM) not in here.signals  # ended with its master: ssh's 255, so `run` reconnects
+    assert [(item["pid"], item["kind"]) for item in result["processes"]] == [
+        (10, "proxy"), (11, "proxy"), (12, "master"), (13, "client"), (14, "client")]
+    assert result["needed_sigterm"] == [11, 14] and result["needed_sigkill"] == [11, 14] and result["still_alive"] == []
+    assert set(here.table) == {20, 21, 22, 23, 24}
 
 
 @pytest.mark.parametrize(("words", "found"), [
     (["/x/python3", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], True),
     (["/x/colab", "ssh", "--proxy-mode", "--session", "sc3"], True),
+    (["/x/colab", "ssh", "--proxy-mode", "-ssc3"], True),
     (["/x/colab", "ssh", "--proxy-mode", "-s", "sc3x"], False),
+    (["/x/colab", "ssh", "--proxy-mode", "-ssc3x"], False),
     (["/x/colab", "ssh", "--proxy-mode", "-i", "sc3"], False),
     (["/x/colab-other", "ssh", "--proxy-mode", "-s", "sc3"], False),
     (["sh", "-c", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], False),
@@ -184,33 +258,83 @@ def test_proxy_matching_is_exact(words: list[str], found: bool) -> None:
     assert reset.is_proxy(words, "sc3") is found
 
 
+def test_signalling_a_process_of_another_user_is_reported_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = importlib.util.find_spec("schu_colab.reset")
+    assert spec is not None and spec.loader is not None
+    fresh = importlib.util.module_from_spec(spec)  # the real signal_process (conftest replaces the module's one)
+    spec.loader.exec_module(fresh)
+
+    def refused(pid: int, number: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr("os.kill", refused)
+    assert fresh.signal_process(1, signal.SIGTERM) is False
+
+
 # -- the VM side --------------------------------------------------------------------------------------
 
-def test_the_vm_script_goes_through_colab_exec_with_a_timeout(here: Here) -> None:
+def test_the_payload_goes_through_colab_exec_with_a_deadline(here: Here) -> None:
+    before = time.time()
     result = reset.end_on_vm("sc3")
     args = here.execs[0]
     assert args[:4] == ["/usr/bin/colab", "exec", "-s", "sc3"]
     assert args[args.index("--timeout") + 1] == str(reset.VM_IDLE_SECONDS)
-    assert here.scripts == [reset.VM_SCRIPT]
     assert not Path(args[args.index("-f") + 1]).exists()  # the script file is temporary
-    compile(reset.VM_SCRIPT, "vm-script", "exec")
+    payload = here.scripts[0]
+    assert payload.startswith("exec(") and payload.count("\n") == 1  # one statement: nothing bound in the notebook
+    deadline = float(payload.split("'DEADLINE': ")[1].split(",")[0])
+    assert before + reset.VM_SECONDS - reset.DEADLINE_SLACK <= deadline <= time.time() + reset.VM_SECONDS
     assert result["ok"] and result["tries"] == 1 and len(result["foreground"]) == 2
+    assert abs(result["clock_offset_seconds"]) < 5
+
+
+def test_an_expired_payload_signals_nothing_and_binds_no_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_kill(*args: Any) -> None:
+        raise AssertionError("the expired script signalled")
+
+    def no_proc(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the expired script read /proc")
+
+    monkeypatch.setattr("os.kill", no_kill)
+    monkeypatch.setattr("os.listdir", no_proc)
+    notebook: dict[str, Any] = {}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(compile(reset.vm_payload(time.time() - 1), "cell", "exec"), notebook)
+    assert set(notebook) == {"__builtins__"}
+    found = reset.parse_vm_output(out.getvalue())
+    assert found is not None and found["expired"] is True
+
+
+def test_the_vm_script_without_run_does_nothing() -> None:
+    with pytest.raises(NameError):
+        exec(compile(reset.VM_SCRIPT, "vm-script", "exec"), {"__name__": "__main__"})
+
+
+def test_a_payload_that_ran_after_its_deadline_is_reported(here: Here) -> None:
+    here.exec_results = [CommandResult(0, reset.MARK + ' {"expired": true, "vm_time": 1.0}')]
+    result = reset.end_on_vm("sc3")
+    assert not result["ok"] and "ran after its deadline and ended nothing" in result["error"]
 
 
 @pytest.mark.parametrize(("output", "connections"), [
     ("noise\n" + vm_line(0, 0) + "\n", 0),
     ("Starting the kernel client\n" + vm_line(2, 1), 2),
+    ("│ " + vm_line(1, 0) + " │", 1),
+    (vm_line(1, 0) + f"\n{reset.MARK} {{truncated", 1),
 ])
-def test_vm_results_are_read_from_the_mark_line(output: str, connections: int) -> None:
+def test_vm_results_are_read_from_the_last_good_mark_line(output: str, connections: int) -> None:
     found = reset.parse_vm_output(output)
     assert found is not None and len(found["connections"]) == connections
 
 
 @pytest.mark.parametrize("output", [
-    "", "no result", f"{reset.MARK} not json", f"{reset.MARK} []", f"{reset.MARK} " + json.dumps({"listeners": [1]}),
-    f"{reset.MARK} " + json.dumps({"listeners": [], "connections": [{"pid": "x"}], "foreground": [], "killed": [],
-                                    "left": []}),
-    f"{reset.MARK} " + json.dumps({"listeners": ["1"], "connections": [], "foreground": [], "killed": [], "left": []}),
+    "", "no result", f"{reset.MARK} not json", f"{reset.MARK} []",
+    f"{reset.MARK} " + json.dumps({"vm_time": 1, "listeners": [1]}),
+    f"{reset.MARK} " + json.dumps({"listeners": [], "connections": [], "foreground": [], "needed_sigkill": [],
+                                    "still_alive": []}),
+    f"{reset.MARK} " + json.dumps({"vm_time": 1, "listeners": [], "connections": [{"pid": "x"}], "foreground": [],
+                                    "needed_sigkill": [], "still_alive": []}),
 ])
 def test_malformed_vm_output_gives_no_result(output: str) -> None:
     assert reset.parse_vm_output(output) is None
@@ -220,9 +344,10 @@ def test_a_failed_or_hung_exec_is_tried_again_then_reported(here: Here) -> None:
     here.exec_results = [CommandResult(124, "Starting the kernel client\n(timed out after 60 s)"),
                          CommandResult(1, "Traceback\nRuntimeError: Connection was lost.")]
     result = reset.end_on_vm("sc3")
-    assert len(here.execs) == reset.VM_TRIES
-    assert result == {"ok": False, "tries": 2, "error": "`colab exec` gave no result within 60 s; "
-                                                         "`colab exec` exited 1: RuntimeError: Connection was lost."}
+    assert len(here.execs) == reset.VM_TRIES and here.scripts[0] != here.scripts[1]  # each try has its own deadline
+    assert not result["ok"] and result["tries"] == 2
+    assert "gave no result within 60 s (the kernel may be busy running a cell" in result["error"]
+    assert result["error"].endswith("`colab exec` exited 1: RuntimeError: Connection was lost.")
 
 
 def test_a_second_exec_that_answers_is_used(here: Here) -> None:
@@ -231,31 +356,50 @@ def test_a_second_exec_that_answers_is_used(here: Here) -> None:
     assert result["ok"] and result["tries"] == 2
 
 
-def test_the_vm_script_ends_ssh_connections_and_their_commands_only() -> None:
-    names: dict[str, Any] = {"__name__": "not-main"}
-    exec(compile(reset.VM_SCRIPT, "vm-script", "exec"), names)
+def test_the_vm_script_ends_the_colab_sshds_connections_and_their_commands_only() -> None:
+    names = vm_names()
 
     def row(ppid: int, sid: int, exe: str) -> dict[str, Any]:
         return {"ppid": ppid, "sid": sid, "exe": exe, "cmd": exe, "age": 1}
 
     procs = {
-        1: row(0, 1, "docker-init"), 132: row(1, 1, "bash"), 133: row(132, 1, "sshd"),      # the listener
+        1: row(0, 1, "docker-init"), 132: row(1, 1, "bash"), 133: row(132, 1, "sshd"),      # the listener on :2222
         500: row(133, 500, "sshd"), 501: row(500, 501, "bash"), 502: row(501, 501, "sleep"),  # a connection, a command
         503: row(501, 503, "bash"), 504: row(503, 503, "python3"),                            # setsid: a detached job
         600: row(133, 600, "sshd-session"), 601: row(600, 600, "sshd-session"), 602: row(601, 602, "bash"),
-        700: row(1, 700, "bash"), 701: row(700, 700, "python3"),                              # a job started earlier
+        700: row(1, 700, "bash"), 701: row(700, 700, "python3"),                              # reparented already
+        800: row(1, 800, "sshd"), 801: row(800, 801, "sshd"), 802: row(801, 802, "bash"),    # the user's own sshd
         4347: row(1, 4347, "python3"), 900: row(4347, 4347, "python3"),                       # the kernel, this script
     }
-    listeners, connections, foreground = names["choose"](procs, 900)
+    sockets = {133: {"111", "5"}, 800: {"222"}, 500: {"333"}}
+    listeners = names["listeners_of"](procs, {"111"}, lambda pid: sockets.get(pid, set()))
     assert listeners == [133]
-    assert connections == [500, 600]
-    assert foreground == [501, 502, 602]
+    assert names["choose"](procs, 900, listeners) == ([500, 600], [501, 502, 602])
+
+
+def test_the_listening_socket_of_port_2222_on_loopback_is_found() -> None:
+    names = vm_names()
+    text = ("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:08AE 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 111 1\n"
+            "   1: 00000000:08AE 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 222 1\n"
+            "   2: 0100007F:08AE 0100007F:9A3C 01 00000000:00000000 00:00000000 00000000     0        0 333 1\n"
+            "   3: 0100007F:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 444 1\n")
+    assert names["listening_inodes"](text, 2222) == {"111"}
+
+
+def test_no_colab_sshd_found_means_nothing_ends_on_the_vm(here: Here) -> None:
+    here.refusals = 1
+    here.exec_results = [CommandResult(0, reset.MARK + " " + json.dumps({
+        "vm_time": time.time(), "listeners": [], "connections": [], "foreground": [], "needed_sigkill": [],
+        "still_alive": []}))]
+    text = reset.format_reset(_reset(here))
+    assert "VM: no sshd listening on 127.0.0.1:2222 found; nothing ended there" in text
 
 
 # -- opening again ------------------------------------------------------------------------------------
 
 def test_ssh_opens_after_colab_releases_the_connection(here: Here) -> None:
-    here.refusals = 3
+    here.refusals = 4
     result = _reset(here)
     assert result["ok"] and result["opened"] and here.vm.opens == 1
     assert result["open_seconds"] == 3 * reset.RETRY_PAUSE
@@ -265,29 +409,31 @@ def test_ssh_opens_after_colab_releases_the_connection(here: Here) -> None:
 def test_ssh_still_refused_after_the_reset_says_what_remains(here: Here) -> None:
     here.refusals = 1000
     result = _reset(here)
-    assert not result["ok"] and not result["opened"]
-    assert here.now <= reset.RELEASE_SECONDS + reset.SIGNAL_WAIT
+    assert not result["ok"] and not result["opened"] and result["reset"]
+    assert here.now <= reset.RELEASE_SECONDS + 2 * reset.SIGNAL_WAIT
     assert "Colab still refuses a new SSH connection to sc3 (HTTP 429)" in result["reason"]
-    assert "still counts an old connection" in result["reason"]
     assert "Waiting may clear it" in result["reason"] and "stop the session" in result["reason"]
     assert result["next"] == "schu-colab ssh sc3 --reset   (later; else schu-colab stop sc3, then schu-colab new)"
 
 
-def test_another_open_failure_is_not_retried(here: Here, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ssh, "run_command", lambda args, timeout: CommandResult(255, "")
-                        if "ControlMaster=yes" in args else here.vm.run_command(args, timeout))
-    result = _reset(here)
-    assert not result["ok"] and result["reason"].endswith("printed no reason")
-    assert result["next"] == "schu-colab status sc3" and here.now < reset.RETRY_PAUSE
+def test_refusal_is_recognised_by_its_kind_not_its_text(here: Here) -> None:
+    error = SchuColabError("HTTP 429 Already-active SSH session", "x")
+    assert error.kind == ""
+    here.refusals = 1
+    session = ssh.Session("sc3", say=lambda line: None)
+    session.prepare()
+    found = reset.try_open(session)
+    assert found is not None and found.kind == ssh.REFUSED and found.next_command == "schu-colab ssh sc3 --reset"
 
+
+# -- the open lock ------------------------------------------------------------------------------------
 
 def test_the_open_lock_is_held_while_the_reset_runs(here: Here, monkeypatch: pytest.MonkeyPatch) -> None:
     held: list[bool] = []
     real = reset.end_on_vm
 
     def end_on_vm(name: str) -> dict[str, Any]:
-        lock = ssh.Session(name).socket_dir / f"{ssh.short_hash(name)}.lock"
-        with lock.open("a", encoding="utf-8") as handle:
+        with ssh.Session(name).lock_file.open("a", encoding="utf-8") as handle:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 held.append(False)
@@ -296,8 +442,23 @@ def test_the_open_lock_is_held_while_the_reset_runs(here: Here, monkeypatch: pyt
         return real(name)
 
     monkeypatch.setattr(reset, "end_on_vm", end_on_vm)
+    here.refusals = 1
     _reset(here)
     assert held == [True]
+
+
+def test_a_lock_held_too_long_names_its_holder(here: Here) -> None:
+    session = ssh.Session("sc3")
+    session.prepare()
+    said: list[str] = []
+    with session.lock_file.open("a", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with pytest.raises(SchuColabError) as error:
+            _reset(here, said=said)
+    assert any("waiting for another schu-colab command" in line for line in said)
+    assert f"for {reset.LOCK_SECONDS:g} s and still holds its lock" in error.value.message
+    assert error.value.next_command.startswith("schu-colab ssh sc3 --reset")
+    assert here.execs == [] and here.signals == [] and here.vm.opens == 0
 
 
 # -- the error that points here, doctor, output ---------------------------------------------------------
@@ -306,8 +467,7 @@ def test_the_429_error_and_doctor_name_the_reset(here: Here) -> None:
     here.refusals = 2
     with pytest.raises(SchuColabError) as error:
         ssh.Session("sc3", say=lambda line: None).run("true")
-    assert error.value.next_command == "schu-colab ssh sc3 --reset"
-    assert "HTTP 429" in error.value.message and "--reset" in error.value.message
+    assert error.value.next_command == "schu-colab ssh sc3 --reset" and error.value.kind == ssh.REFUSED
     check = ssh.check_connection("sc3")
     assert not check.ok and check.fix == "schu-colab ssh sc3 --reset"
 
@@ -318,6 +478,7 @@ def test_json_and_text_output_report_both_sides_and_the_forwards(here: Here, cap
     session.socket_dir.mkdir(parents=True, exist_ok=True)
     forwards.write_state(session.forwards_file, [forwards.Forward(8188, 8188), forwards.Forward(9000, 8080, "0.0.0.0")])
     here.table = {10: ["/x/colab", "ssh", "--proxy-mode", "-s", "sc3"]}
+    here.refusals = 1
     assert cli.main(["ssh", "sc3", "--reset", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["ok"] and result["reset"] and result["local"]["processes"][0]["pid"] == 10
@@ -327,17 +488,25 @@ def test_json_and_text_output_report_both_sides_and_the_forwards(here: Here, cap
     assert result["next"] == "schu-colab forward sc3 8188"
 
     here.exec_results = [CommandResult(124, "")]
+    here.vm.master = True
     assert cli.main(["ssh", "sc3", "--reset", "--force"]) == 0
     text = capsys.readouterr().out
     assert "local computer: master ended" in text
-    assert "VM: not reached: `colab exec` gave no result within 60 s" in text
+    assert "VM: not reached: `colab exec` gave no result within 60 s (the kernel may be busy" in text
     assert "SSH opens again" in text and text.rstrip().endswith("next: schu-colab run sc3 -- true")
 
 
 def test_text_lists_what_ended_on_the_vm(here: Here) -> None:
+    here.refusals = 1
     text = reset.format_reset(_reset(here))
     assert "local computer: nothing left over" in text
-    assert "VM: 1 SSH connection process(es) ended: 500 (sshd: root@notty, 300 s old), 2 command(s) in them" in text
+    assert "VM: 1 SSH connection process(es) ended: 500 (sshd: root@notty, 300 s old), 2 command process(es) " \
+           "under them" in text
+
+
+def test_nothing_stuck_prints_its_text(here: Here, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["ssh", "sc3", "--reset"]) == 0
+    assert capsys.readouterr().out.startswith("nothing was stuck: a new SSH connection opened, and nothing was ended")
 
 
 def test_a_failed_reset_exits_1_with_its_next_command(here: Here, capsys: pytest.CaptureFixture[str]) -> None:
@@ -346,7 +515,9 @@ def test_a_failed_reset_exits_1_with_its_next_command(here: Here, capsys: pytest
     assert "SSH does not open: Colab still refuses" in capsys.readouterr().out
 
 
-def test_the_help_states_the_release_wait() -> None:
+def test_the_help_states_the_release_wait_and_port() -> None:
     parser = cli.build_parser()
     commands = next(action for action in parser._actions if action.dest == "command")
-    assert f"for up to {reset.RELEASE_SECONDS:g} s" in commands.choices["ssh"].description
+    description = commands.choices["ssh"].description
+    assert f"for up to {reset.RELEASE_SECONDS:g} s" in description
+    assert f"127.0.0.1:{reset.SSHD_PORT}" in description
