@@ -1,6 +1,7 @@
 """``schu-colab log [NAME] [--run N] [--save FILE]``: the commands logged per session and run, saved for a replay.
 
-The log itself is :mod:`schu_colab.steplog`; the saved formats are :mod:`schu_colab.replayfile`. Only ``--save``
+The log itself is :mod:`schu_colab.steplog`; the saved formats are :mod:`schu_colab.replayfile` and
+:mod:`schu_colab.pyexport`. Only ``--save``
 reaches the session, and only while the run is still the session's current one and something is missing: the end
 of a detached job, the step count of a time-budgeted ``distill train`` (:func:`schu_colab.steplog.refresh`).
 Steps are numbered as ``log NAME`` lists them ("log step N"); a saved file numbers its own steps from 1.
@@ -13,7 +14,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
-from schu_colab import replayfile, snapshots, steplog
+from schu_colab import pyexport, replayfile, snapshots, steplog
 from schu_colab.errors import SchuColabError
 from schu_colab.sessions import check_name
 
@@ -27,32 +28,46 @@ def _step(number: int, line: dict[str, Any]) -> dict[str, Any]:
     return step
 
 
-def check_target(name: str, run: steplog.LogRun, path: Path, force: bool) -> str:
-    """The format of ``path``; a bad ending, or an existing file without ``force``, raises :class:`SchuColabError`."""
+def check_target(name: str, run: steplog.LogRun, path: Path, force: bool, skip_missing: bool = False) -> str:
+    """The format of ``path``; a bad ending, an existing file without ``force`` or ``skip_missing`` for another format
+    than ``.py`` raises :class:`SchuColabError`."""
     kind = replayfile.format_of(path)
+    if skip_missing and kind != "py":
+        raise SchuColabError("--skip-missing-files is for a .py file",
+                             f"schu-colab log {name} --run {run.number} --save {shlex.quote(str(path.with_suffix('.py')))}")
     if path.exists() and not force:
         raise SchuColabError(f"{path} exists",
                              f"schu-colab log {name} --run {run.number} --save {shlex.quote(str(path))} --force")
     return kind
 
 
-def save(name: str, run: steplog.LogRun, path: Path, force: bool = False, failed: bool = False) -> dict[str, Any]:
-    """Write ``run`` to ``path`` (YAML, mode 0600, or a shell script, mode 0700, from its ending) and return what was
-    saved (call :func:`schu_colab.steplog.refresh` first to use the job states found on the session)."""
-    kind = check_target(name, run, path, force)
-    document, left_out, notes = replayfile.from_run(name, run, failed)
-    if not document.steps:
-        raise SchuColabError(f"run {run.number} of {name} has no step to save", f"schu-colab log {name} --run {run.number}")
-    text = replayfile.dump_yaml(document) if kind == "yaml" else replayfile.dump_shell(document)
-    snapshots.write_private(path, text.encode("utf-8"), 0o700 if kind == "sh" else snapshots.PRIVATE_FILE)
-    return {"saved": str(path), "format": kind, "steps_saved": len(document.steps), "left_out": left_out,
-            "notes": notes, "replay_with": sum(bool(step.replay_with) for step in document.steps),
-            "notice": replayfile.SECRETS_NOTICE}
+def save(name: str, run: steplog.LogRun, path: Path, force: bool = False, failed: bool = False,
+         skip_missing: bool = False) -> dict[str, Any]:
+    """Write ``run`` to ``path`` (YAML or a Python script, mode 0600, or a shell script, mode 0700, from its ending)
+    and return what was saved (call :func:`schu_colab.steplog.refresh` first to use the job states found on the
+    session)."""
+    kind = check_target(name, run, path, force, skip_missing)
+    if kind == "py":
+        retry = (f"schu-colab log {name} --run {run.number} --save {shlex.quote(str(path))}"
+                 + (" --force" if force else "") + (" --failed" if failed else ""))
+        text, left_out, notes, count = pyexport.build(name, run, failed, skip_missing, retry)
+        substituted = sum(1 for line in replayfile.select(run, failed)[0] if replayfile.step_of(line).replay_with)
+    else:
+        document, left_out, notes = replayfile.from_run(name, run, failed)
+        if not document.steps:
+            raise SchuColabError(f"run {run.number} of {name} has no step to save",
+                                 f"schu-colab log {name} --run {run.number}")
+        text = replayfile.dump_yaml(document) if kind == "yaml" else replayfile.dump_shell(document)
+        count, substituted = len(document.steps), sum(bool(step.replay_with) for step in document.steps)
+    data = text.encode("utf-8")
+    snapshots.write_private(path, data, 0o700 if kind == "sh" else snapshots.PRIVATE_FILE)
+    return {"saved": str(path), "format": kind, "steps_saved": count, "bytes": len(data), "left_out": left_out,
+            "notes": notes, "replay_with": substituted, "notice": replayfile.SECRETS_NOTICE}
 
 
 def _run_log(args: argparse.Namespace) -> dict[str, Any]:
     if args.name is None:
-        if args.run is not None or args.save:
+        if args.run is not None or args.save or args.skip_missing:
             raise SchuColabError("--run and --save need a session NAME", "schu-colab log NAME --save run.yaml")
         return {"command": "log", "ok": True,
                 "sessions": [{"name": name, "runs": [run.summary() for run in steplog.runs(name)]}
@@ -60,13 +75,13 @@ def _run_log(args: argparse.Namespace) -> dict[str, Any]:
     check_name(args.name)
     run = steplog.pick_run(args.name, args.run)
     if args.save:
-        check_target(args.name, run, Path(args.save), args.force)  # before the session is asked
+        check_target(args.name, run, Path(args.save), args.force, args.skip_missing)  # before the session is asked
         steplog.refresh(args.name, run)
     result: dict[str, Any] = {"command": "log", "ok": True, "session": args.name, **run.summary(),
                               "runs": len(steplog.runs(args.name)),
                               "steps": [_step(number, line) for number, line in enumerate(run.steps, 1)]}
     if args.save:
-        result.update(save(args.name, run, Path(args.save), args.force, args.failed))
+        result.update(save(args.name, run, Path(args.save), args.force, args.failed, args.skip_missing))
     return result
 
 
@@ -97,7 +112,8 @@ def _render(result: dict[str, Any]) -> str:
             if key in step:
                 lines.append(f"       {key}: {step[key]}")
     if "saved" in result:
-        lines.append(f"saved {result['steps_saved']} step(s) to {result['saved']} ({result['format']})")
+        lines.append(f"saved {result['steps_saved']} step(s) to {result['saved']} ({result['format']}, "
+                     f"{result['bytes']} bytes)")
         lines += [f"left out {item}" for item in result["left_out"]]
         lines += [f"note: {item}" for item in result["notes"]]
         lines.append(f"note: {result['notice']}")
@@ -108,17 +124,23 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     """Register ``schu-colab log``."""
     parser = subparsers.add_parser(
         "log", parents=[parent], help="the commands run on each session; save a run for `replay`",
-        usage="schu-colab log [NAME [--run N] [--save FILE.yaml|FILE.sh [--force] [--failed]]] [--json]",
+        usage="schu-colab log [NAME [--run N] [--save FILE.yaml|FILE.sh|FILE.py [--force] [--failed] "
+              "[--skip-missing-files]]] [--json]",
         description="Without NAME: the session names in the command log with their runs (a run is one life of the "
                     "name; runs without steps are not listed or numbered). With NAME: the steps of its latest run (or "
                     "--run N, 1 = the oldest). --save writes the run as a replay file (.yaml/.yml, for `schu-colab "
-                    "replay`) or a shell script (.sh); failed steps (a detached job that failed too) and steps "
+                    "replay`), a shell script (.sh) or a Python script (.py) that runs the steps inside a Colab VM "
+                    "without schu-colab (`python FILE.py` or a notebook cell); failed steps (a detached job that "
+                    "failed too) and steps "
                     "interrupted before they started a job are left out unless --failed. A time-budgeted `distill "
                     "train` whose step count is known is saved with --steps N in place of --minutes. Command lines "
                     "may contain secrets: check the file before sharing it.")
     parser.add_argument("name", metavar="NAME", nargs="?")
     parser.add_argument("--run", type=int, metavar="N", help="the run of NAME (1 = oldest; default the latest)")
-    parser.add_argument("--save", metavar="FILE", help="write the run to FILE (.yaml, .yml or .sh)")
+    parser.add_argument("--save", metavar="FILE", help="write the run to FILE (.yaml, .yml, .sh or .py)")
     parser.add_argument("--force", action="store_true", help="overwrite FILE")
     parser.add_argument("--failed", action="store_true", help="keep the failed and interrupted steps in FILE")
+    parser.add_argument("--skip-missing-files", dest="skip_missing", action="store_true",
+                        help="(.py) write the file even when a push/sync step has files the log did not keep (too "
+                             "large); that step then stops the script unless the files are already on the VM")
     parser.set_defaults(handler=_run_log, render=_render)

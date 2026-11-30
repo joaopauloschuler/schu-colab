@@ -20,9 +20,11 @@ import json
 import os
 import re
 import secrets
+import stat
 from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
+from typing import NamedTuple
 
 from schu_colab.files import SINGLE, local_hashes
 
@@ -115,30 +117,45 @@ def _files(path: Path, exclude: Sequence[str]) -> dict[str, int]:
     return found
 
 
+class Snapshot(NamedTuple):
+    """What :func:`snapshot` found: the ``digest`` (None when the path does not exist), ``kept`` (relative path, ``.``
+    for a file, to the blob kept for it), ``skipped`` (the relative paths not kept) and ``executable`` (the kept paths
+    with an execute bit)."""
+
+    digest: str | None
+    kept: dict[str, str]
+    skipped: list[str]
+    executable: list[str]
+
+
 def snapshot(word: str, blobs: Path | None = None, budget: list[int] | None = None, exclude: Sequence[str] = ()
-             ) -> tuple[str | None, dict[str, str], int]:
-    """The digest of the local file or folder ``word`` (None when it does not exist), with ``blobs`` the map of
-    relative path (``.`` for a file) to the blob kept for it, and the number of files not kept (too large, over
-    ``budget[0]`` bytes left, or a ``sizes`` digest). ``exclude``: rsync patterns of files to leave out of both."""
+             ) -> Snapshot:
+    """The digest of the local file or folder ``word`` and, with ``blobs``, the contents kept there: files too large,
+    over ``budget[0]`` bytes left, or under a ``sizes`` digest are skipped. ``exclude``: rsync patterns of files to
+    leave out of both."""
     path = Path(word).expanduser()
     if not path.exists():
-        return None, {}, 0
+        return Snapshot(None, {}, [], [])
     sizes = _files(path, exclude)
     if sum(sizes.values()) > HASH_CAP:
-        return _map_digest("sizes", sizes), {}, len(sizes)
+        return Snapshot(_map_digest("sizes", sizes), {}, sorted(sizes), [])
     hashes = local_hashes(path, None if path.is_file() else list(sizes))
     digest = f"sha256:{hashes[SINGLE]}" if path.is_file() else _map_digest("tree", hashes)
     if blobs is None:
-        return digest, {}, 0
+        return Snapshot(digest, {}, [], [])
     kept: dict[str, str] = {}
+    executable: list[str] = []
     for rel, sha in hashes.items():
         size = sizes.get(rel, 0)
         if sha is None or size > BLOB_CAP or (budget is not None and size > budget[0]):
             continue
-        kept[rel] = keep((path if rel == SINGLE else path / rel).read_bytes(), blobs)
+        source = path if rel == SINGLE else path / rel
+        kept[rel] = keep(source.read_bytes(), blobs)
+        if source.stat().st_mode & stat.S_IXUSR:
+            executable.append(rel)
         if budget is not None:
             budget[0] -= size
-    return digest, kept, len(hashes) - len(kept)
+    return Snapshot(digest, kept, [rel for rel in hashes if rel not in kept], executable)
 
 
 def _set_mode(path: Path, mode: int) -> None:

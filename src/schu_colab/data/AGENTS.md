@@ -159,6 +159,8 @@ schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay n
 - A replay file is code: replay only files you trust; `--dry-run` lists the commands and the local files they read.
 - `replay` refuses a job `--id` the session already has unless `--new-ids`.
 - The first failing step stops the replay, which names `--from N` to go on.
+- `log gpu1 --save exp.py` writes a Python script that runs the steps inside any Colab VM without schu-colab
+  (`python exp.py [--from N]` there, or a notebook cell); see docs/replay.md for what it cannot carry.
 - A replay runs the same commands; the Colab image, Hub content not pinned to a commit and GPU arithmetic can differ.
 
 docs/replay.md in the schu-colab checkout is the full guide.

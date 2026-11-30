@@ -116,11 +116,10 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   table, links); distill, benchmark and replay detail moved to `docs/distill.md`, `docs/benchmarks.md` and
   `docs/replay.md`, flag-level facts to `--help`; AGENTS.md recipes (f)–(h) trimmed; a size limit and a
   command-table check on the README in `tests/test_guide.py`.
-- [ ] **Step 31 — `log NAME --save x.py`.** A self-contained Python script that runs a logged run inside a Colab VM
-  without schu-colab. From each merged step (`steplog.merged`): `setup` runs the blob `vm.setup_script`;
-  `distill`/`benchmark` write the blobs of `vm.scripts` (paths under `/content/.schu-colab/`) and run `vm_line` in
-  `/content` (with `replay_with`, the line is rebuilt from the substituted words with `scripts.command`); `run` runs `vm_line` (the remote line,
-  `cd` included); `job start` runs `vm_line` in its `--cwd` in the foreground; `serve` starts `vm_line` in the
-  background and waits for the port; `push`/`sync` write the blobs of `contents`. Files not kept (`contents_skipped`
-  counts them; `contents_note` when a sync's exclude patterns were not followed exactly) cannot be embedded: the
-  script must say so and stop or skip.
+- [x] **Step 31 — `log NAME --save x.py`.** A self-contained Python script (standard library only) that runs a logged
+  run inside a Colab VM without schu-colab (`python x.py [--from N] [--content DIR]`, or a notebook cell with `FROM`
+  and `CONTENT`): each step as the VM-side command it became, in order, every job to its end, stopping at the first
+  failing step; output shown and kept per step under `/content/.schu-colab/runs/`; the files of `push`/`sync`, the
+  compiled setup scripts and the shipped VM scripts embedded; `--steps N` for a time-budgeted train; a step whose
+  files the log did not keep refused unless `--skip-missing-files` (then it checks the VM). The log now records the
+  path a `push`/`sync` wrote, the names of files not kept and the executable bits (`schu_colab.pyexport`).

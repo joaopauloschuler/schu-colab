@@ -35,8 +35,8 @@ from schu_colab.steplog import PLACEHOLDER, LogRun, minutes_words, out_of, state
 #: The format number of the YAML file and its key.
 FORMAT = 1
 FORMAT_KEY = "schu_colab_replay"
-#: The accepted file endings and their formats (``.py`` is reserved for a later format).
-SUFFIXES = {".yaml": "yaml", ".yml": "yaml", ".sh": "sh"}
+#: The accepted file endings and their formats (``.py``: :mod:`schu_colab.pyexport`).
+SUFFIXES = {".yaml": "yaml", ".yml": "yaml", ".sh": "sh", ".py": "py"}
 #: The keys a step may have.
 STEP_KEYS = ("command", "files", "replay_with", "schu_colab")
 #: Said whenever a file is saved.
@@ -102,7 +102,7 @@ class ReplayFile:
 
 
 def format_of(path: str | Path) -> str:
-    """``yaml`` or ``sh`` from the file ending; any other ending raises :class:`SchuColabError`."""
+    """``yaml``, ``sh`` or ``py`` from the file ending; any other ending raises :class:`SchuColabError`."""
     suffix = Path(path).suffix.lower()
     if suffix not in SUFFIXES:
         raise SchuColabError(f"cannot save as {suffix or 'a file without an ending'!r}: use "
@@ -110,7 +110,8 @@ def format_of(path: str | Path) -> str:
     return SUFFIXES[suffix]
 
 
-def _source(line: dict[str, Any]) -> dict[str, Any]:
+def source_of(line: dict[str, Any]) -> dict[str, Any]:
+    """The schu-colab ``version``, ``commit`` and ``dirty`` flag a log line records."""
     return {key: line.get(key) for key in ("version", "commit", "dirty")}
 
 
@@ -129,11 +130,12 @@ def saved_command(line: dict[str, Any]) -> list[str]:
     return [word for word in argv[:end] if word != "--json"] + argv[end:]
 
 
-def from_run(name: str, run: LogRun, failed: bool = False) -> tuple[ReplayFile, list[str], list[str]]:
-    """The replay file of ``run``, what was left out and notes, numbered as ``log NAME`` numbers the steps: failed
-    steps (a detached job that ended with another exit code too) and steps interrupted before they started a job are
-    left out unless ``failed``; ``job kill`` always (a replay waits for every job). A step interrupted after it
-    started its job is kept, and so is a ``train --resume`` whose earlier run was left out (noted)."""
+def select(run: LogRun, failed: bool = False) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """The merged lines of ``run`` a saved file keeps, what was left out and notes, numbered as ``log NAME`` numbers
+    the steps: failed steps (a detached job that ended with another exit code too) and steps interrupted before they
+    started a job are left out unless ``failed``; ``job kill`` always (a replay waits for every job). A step
+    interrupted after it started its job is kept, and so is a ``train --resume`` whose earlier run was left out
+    (noted)."""
     left_out, notes, chosen = [], [], []
     dropped_outs: dict[str, int] = {}
     for number, line in enumerate(run.steps, 1):
@@ -153,19 +155,32 @@ def from_run(name: str, run: LogRun, failed: bool = False) -> tuple[ReplayFile, 
                 earlier = dropped_outs.get(out_of(line["argv"]) or "")
                 if earlier:
                     notes.append(f"{what} resumes the checkpoints of log step {earlier}, which is left out")
-            chosen.append(line)
+            chosen.append({**line, "log_step": number})
             continue
         if line.get("command") == "distill train":
             dropped_outs[out_of(line["argv"]) or ""] = number
-    top = _source(chosen[-1]) if chosen else _source(run.lines[-1]) if run.lines else {}
+    return chosen, left_out, notes
+
+
+def step_of(line: dict[str, Any]) -> Step:
+    """The saved step of a merged log line: its argument list, files and the ``--minutes`` to ``--steps``
+    substitution of a time-budgeted ``distill train`` whose step count is known."""
+    step = Step(saved_command(line), dict(line.get("files") or {}))
+    words = minutes_words(line["argv"])
+    if line.get("train_steps") is not None and words:
+        step.replay_with.append({"replace": words, "with": ["--steps", str(line["train_steps"])]})
+    return step
+
+
+def from_run(name: str, run: LogRun, failed: bool = False) -> tuple[ReplayFile, list[str], list[str]]:
+    """The replay file of ``run``, what was left out and notes (:func:`select`)."""
+    chosen, left_out, notes = select(run, failed)
+    top = source_of(chosen[-1]) if chosen else source_of(run.lines[-1]) if run.lines else {}
     steps = []
     for line in chosen:
-        step = Step(saved_command(line), dict(line.get("files") or {}))
-        words = minutes_words(line["argv"])
-        if line.get("train_steps") is not None and words:
-            step.replay_with.append({"replace": words, "with": ["--steps", str(line["train_steps"])]})
-        if _source(line) != top:
-            step.schu_colab = _source(line)
+        step = step_of(line)
+        if source_of(line) != top:
+            step.schu_colab = source_of(line)
         steps.append(step)
     return ReplayFile(name, run.key, run.machine, top, steps), left_out, notes
 

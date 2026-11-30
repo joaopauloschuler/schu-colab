@@ -235,7 +235,8 @@ def test_push_keeps_digests_and_small_contents(remote: list[Any], tmp_path: Path
     [step] = _steps()
     assert step["files"][str(folder)].startswith("tree:")
     assert step["contents"][str(folder)] == {"a.txt": step["contents"][str(folder)]["a.txt"]}  # no null entries
-    assert step["contents_skipped"] == {str(folder): 1}
+    assert step["contents_skipped"] == {str(folder): 1} and step["contents_missing"] == {str(folder): ["sub/big.bin"]}
+    assert step["target"] == "/content/x" and "contents_exec" not in step
     assert (steplog.blobs_dir() / step["contents"][str(folder)]["a.txt"]).read_text(encoding="utf-8") == "alpha"
     assert snapshots.snapshot(str(folder))[0] == step["files"][str(folder)]
     (folder / "a.txt").write_text("beta", encoding="utf-8")
@@ -277,9 +278,12 @@ def test_large_inputs_are_digested_by_sizes(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(snapshots, "HASH_CAP", 3)
     path = tmp_path / "f"
     path.write_text("abcd", encoding="utf-8")
-    digest, kept, skipped = snapshots.snapshot(str(path), tmp_path / "blobs")
-    assert digest.startswith("sizes:") and kept == {} and skipped == 1
-    assert snapshots.snapshot(str(tmp_path / "missing")) == (None, {}, 0)
+    digest, kept, skipped, _ = snapshots.snapshot(str(path), tmp_path / "blobs")
+    assert digest.startswith("sizes:") and kept == {} and skipped == ["."]
+    assert snapshots.snapshot(str(tmp_path / "missing")) == (None, {}, [], [])
+    monkeypatch.setattr(snapshots, "HASH_CAP", 100)
+    path.chmod(0o755)
+    assert snapshots.snapshot(str(path), tmp_path / "blobs").executable == ["."]
 
 
 def _transfer(name: str) -> Any:
@@ -492,9 +496,9 @@ def test_log_lists_sessions_and_runs_and_saves_with_care(remote: list[Any], tmp_
     assert listed["sessions"][0]["name"] == "s1" and listed["sessions"][0]["runs"][0]["steps"] == 1
     assert cli.main(["log", "s1"]) == 0
     assert "schu-colab run s1 -- echo hi" in capsys.readouterr().out
-    for bad in ("run.py", "run.txt", "run"):
+    for bad in ("run.txt", "run"):
         assert cli.main(["log", "s1", "--save", str(tmp_path / bad)]) == 2
-        assert ".yaml, .yml, .sh" in capsys.readouterr().err
+        assert ".yaml, .yml, .sh, .py" in capsys.readouterr().err
     target = tmp_path / "run.yml"
     assert cli.main(["log", "s1", "--save", str(target)]) == 0
     assert "secrets" in capsys.readouterr().out

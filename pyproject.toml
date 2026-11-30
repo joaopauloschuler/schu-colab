@@ -32,4 +32,4 @@ testpaths = ["tests"]
 addopts = "-p no:cacheprovider"
 
 [tool.setuptools.package-data]
-schu_colab = ["data/AGENTS.md", "data/distill/*.py", "data/benchmark/*.py", "data/hub/*.py"]
+schu_colab = ["data/AGENTS.md", "data/distill/*.py", "data/benchmark/*.py", "data/hub/*.py", "data/export/*.py"]

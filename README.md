@@ -62,7 +62,7 @@ schu-colab cost gpu1
 | `presets [PRESET]` | describes the shipped presets |
 | `distill NAME SCRIPT -- ARGS` | prunes, trains and evaluates small language models |
 | `benchmark NAME -- ARGS` | scores language models on lm-evaluation-harness tasks |
-| `log [NAME]` | shows the command log; `--save` writes a run to a file |
+| `log [NAME]` | shows the command log; `--save` writes a run to a file (YAML, shell or Python) |
 | `replay FILE NAME` | runs a saved run on an existing session |
 
 Each command has `--help` with its flags and defaults.

@@ -10,7 +10,8 @@ so a command that was killed still has its first line. Line kinds (``kind``):
 - ``job`` (``of``: a step's id): the job the step started, with the exact command line it runs on the VM
   (``vm_line``), written as soon as the job is started;
 - ``end`` (``of``): ``ok`` (null: interrupted, with ``interrupted`` saying how), ``seconds``, ``error``, ``exit``,
-  ``job``, ``out``, ``vm_line`` (``run``: the remote line), ``train_steps``; for ``new``, its ``run`` and ``machine``;
+  ``job``, ``out``, ``vm_line`` (``run``: the remote line), ``target`` (``push``, ``sync``: the path written on the
+  VM), ``train_steps``; for ``new``, its ``run`` and ``machine``;
 - ``result`` (``of``): what ``log --save`` found later: ``job_state`` and ``job_exit`` of a detached job,
   ``train_steps``.
 
@@ -58,6 +59,8 @@ TAIL_BYTES = 256 * 1024
 #: Prints a train.json's ``steps`` and its modification time.
 TRAIN_STEPS = ("import json, os, sys\np = sys.argv[1]\n"
                "print(json.dumps({'steps': json.load(open(p))['steps'], 'mtime': os.path.getmtime(p)}))")
+#: The most names of files not kept that a step records (``contents_missing``; ``contents_skipped`` counts them all).
+MISSING_NAMES = 1000
 #: The time limit of the train.json read and of the git calls.
 FETCH_SECONDS = 60.0
 GIT_SECONDS = 5.0
@@ -384,11 +387,14 @@ def inputs(args: argparse.Namespace) -> dict[str, Any]:
     found: dict[str, Any] = {}
     budget = [snapshots.STEP_BLOBS]
     for word in words.get(args.command, lambda: [])():
-        digest, kept, skipped = snapshots.snapshot(word, blobs_dir() if exact else None, budget, exclude)
-        found.setdefault("files", {})[word] = digest
-        found.setdefault("contents", {})[word] = kept
-        if skipped:
-            found.setdefault("contents_skipped", {})[word] = skipped
+        taken = snapshots.snapshot(word, blobs_dir() if exact else None, budget, exclude)
+        found.setdefault("files", {})[word] = taken.digest
+        found.setdefault("contents", {})[word] = taken.kept
+        if taken.skipped:
+            found.setdefault("contents_skipped", {})[word] = len(taken.skipped)
+            found.setdefault("contents_missing", {})[word] = taken.skipped[:MISSING_NAMES]
+        if taken.executable:
+            found.setdefault("contents_exec", {})[word] = taken.executable
     if not exact:
         found["contents_note"] = "no contents kept: an exclude pattern uses escapes or [[:class:]] not followed here"
     if args.command == "setup":
@@ -493,6 +499,8 @@ def finish(pending: Pending | None, result: dict[str, Any] | None, error: BaseEx
             end["job"] = result["id"]
             if "out" in result:
                 end["out"] = result["out"]
+        if line["command"] in ("push", "sync") and result.get("target"):
+            end["target"] = result["target"]
         if line["command"] == "run":
             from schu_colab.ssh import remote_command
             words = args.passed
