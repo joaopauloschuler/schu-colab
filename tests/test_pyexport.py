@@ -152,7 +152,8 @@ def test_files_the_log_did_not_keep_are_refused_or_checked_on_the_vm(tmp_path: P
     with pytest.raises(SchuColabError, match="exclude patterns are not followed exactly"):
         pyexport.build("s1", _run([note]), RETRY)
     unknown = _execute(_save(tmp_path, [note], skip_missing=True), root)
-    assert unknown.returncode == 1 and "(missing there: .)" in unknown.stderr and not (root / "d").exists()
+    assert unknown.returncode == 1 and f"put them in {root}/d, then run again" in unknown.stderr
+    assert not (root / "d").exists()
 
 
 @pytest.mark.parametrize("data", [b"plain\n", b"a'''b", b"ends with '", b"back\\slash \\n", b"crlf\r\n", b"\x00nul",
@@ -242,7 +243,8 @@ def test_an_interrupted_script_stops_the_whole_step_group(tmp_path: Path, signum
     root = tmp_path / "vm"
     root.mkdir()
     process = subprocess.Popen([sys.executable, str(script), "--content", str(root)], stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, text=True)
+                               stderr=subprocess.PIPE, text=True,  # SIGINT ignored, as for a background job of bash
+                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_IGN))
     deadline = time.monotonic() + 20
     while not (marker.exists() and marker.read_text(encoding="utf-8").strip()) and time.monotonic() < deadline:
         time.sleep(0.05)

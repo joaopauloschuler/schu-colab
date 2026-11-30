@@ -226,9 +226,9 @@ def test_training_folders_with_checkpoints_and_ended_services_are_refused_in_one
     assert cli.main(["replay", str(path), "s2"]) == 2
     assert "trains into /content/o, which holds checkpoints on s2" in capsys.readouterr().err
     assert len(vm["checks"]) == 1 and "/content/o/checkpoints" in vm["checks"][0]
-    vm["checked"] = _status_line("svc-80")
-    assert cli.main(["replay", str(path), "s2"]) == 2
-    assert "serves 'svc-80', a job that has ended on s2" in capsys.readouterr().err
+    vm["checked"] = _status_line("svc-80")  # an ended service: serve replaces it, nothing to say
+    assert cli.main(["replay", str(path), "s2", "--dry-run"]) == 0
+    assert "svc-80" not in capsys.readouterr().out
     vm["checked"] = _status_line("svc-80", alive=True)
     assert cli.main(["replay", str(path), "s2", "--dry-run"]) == 0
     assert "service svc-80 already runs on s2" in capsys.readouterr().out

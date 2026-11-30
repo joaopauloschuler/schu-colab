@@ -46,7 +46,7 @@ only files you trust.
 
 - `replay` never creates a session: a NAME that `colab sessions` does not list is refused, naming the `new` command for the recorded machine.
 - Refused before the first step: a bad command or recipe, a missing local file, and a job id given twice or already on the session.
-- Also refused: a `distill train --out` that holds checkpoints without `--resume`, and a `serve` name of an ended job.
+- Also refused: a `distill train --out` that holds checkpoints without `--resume`.
 - A changed local file, other hardware and a running service of the same name give warnings.
 - `--new-ids` drops the `--id` of every job step.
 - Each `job start`, `distill` and `benchmark` job ends before the next step; a `serve` step's server goes on running.
@@ -78,6 +78,8 @@ pasted into a notebook cell. The steps are listed at its top and the files they 
 - `sync --delete` deletes nothing. Of a file's mode only the execute bit is carried; symbolic links and empty
   folders of a pushed folder are not carried.
 - The file prints the recorded machine and warns when `nvidia-smi` shows another GPU; it never refuses.
+- In a notebook the steps inherit the kernel's environment (its PATH, PYTHONPATH, locale and MPLBACKEND, among
+  others), which differs from the SSH environment the steps were recorded under.
 - `--from N` (or `FROM = N` at the top, in a notebook) starts at step N. Running it again runs every step again;
   a `distill train` whose `--out` holds checkpoints refuses on its own.
 - `--content DIR` (or `CONTENT`) moves every path under `/content` in the steps to DIR, for a separate copy or a

@@ -5,7 +5,7 @@ logged kind of step on NAME); the recipes of ``setup`` steps (they must load); N
 replay never creates a session); the local files the steps read (missing: refused; changed: a warning); the hardware
 (different: a warning); job ids given twice in the file; and, in one call to the session, job ids it already has,
 ``distill train --out`` folders that already hold checkpoints (without ``--resume``) and ``serve`` names taken by a
-job that has ended (refused) or still runs (a warning). ``--new-ids`` drops the ``--id`` of every job step, so the
+job that still runs (a warning). ``--new-ids`` drops the ``--id`` of every job step, so the
 jobs get fresh ids; words inside remote commands that name a job id are not changed.
 
 Then the steps run in order through :func:`schu_colab.cli.execute`, so the command log records them as usual; a
@@ -119,7 +119,7 @@ def _vm_path(path: str) -> str:
 def check_session(path: str, name: str, plan: list[Planned]) -> list[str]:
     """Refuse what would fail on the session, asking it once (only when a step names a job id, a training ``--out``
     or a service): a job id it already has, a ``distill train --out`` that holds checkpoints (without ``--resume``),
-    a ``serve`` name of a job that has ended; a service that still runs is a warning."""
+    a service that still runs under a ``serve`` step's name is a warning (``serve`` replaces an ended one)."""
     from schu_colab import jobs, scripts, services
     from schu_colab.distill import FOLDER
     from schu_colab.ssh import Session
@@ -152,10 +152,7 @@ def check_session(path: str, name: str, plan: list[Planned]) -> list[str]:
     warnings = []
     for item, service in served:
         job = found.get(service)
-        if job is not None and not job.running:
-            raise SchuColabError(f"step {item.number} serves {service!r}, a job that has ended on {name}: give the "
-                                 f"step another --name in {path}", f"schu-colab job list {name}")
-        if job is not None:
+        if job is not None and job.running:
             warnings.append(f"step {item.number}: service {service} already runs on {name}; the step uses it when its "
                             "command is the same and fails otherwise")
     return warnings

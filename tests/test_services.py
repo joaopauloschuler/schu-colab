@@ -107,6 +107,7 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
         return JobStatus(job_id, "running")
 
     monkeypatch.setattr(jobs, "start", start)
+    monkeypatch.setattr(jobs, "remove", lambda session, job_id: calls.append({"removed": job_id}) or "removed")
     return calls
 
 
@@ -124,7 +125,8 @@ def test_serve_waits_until_the_port_answers(monkeypatch: pytest.MonkeyPatch, sta
     _probes(monkeypatch, clock, [(False, "starting"), (False, "running"), (False, "running"), (True, "running")])
     service = services.serve(Vm(), ["python3", "-m", "http.server", "8765"], 8765, sleep=clock.sleep,
                              clock=lambda: clock.now)
-    assert started == [{"command": ["python3", "-m", "http.server", "8765"], "cwd": None, "id": "svc-8765",
+    assert started == [{"removed": "svc-8765"},  # an ended job of the name gives way (a running one is kept)
+                       {"command": ["python3", "-m", "http.server", "8765"], "cwd": None, "id": "svc-8765",
                         "files": {"port": "8765"}}]
     assert service.answers and service.name == "svc-8765" and clock.pauses == [0.5, 1.0, 2.0]
     assert service.seconds == 4.7

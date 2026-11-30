@@ -136,7 +136,8 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
     to ``wait`` seconds (default :data:`WAIT_SECONDS`) until ``127.0.0.1:port`` on the VM answers; with
     ``forward``, then forward it here on ``bind`` (default ``127.0.0.1``; see :func:`schu_colab.forwards.forward`).
 
-    The same command under a name whose job still runs is not started again. A job that ends first,
+    The same command under a name whose job still runs is not started again; the folder of an ended job of that name
+    (a service stopped with ``job kill``, or one that exited) is removed first, so the name can serve again. A job that ends first,
     or a port still silent after ``wait``, raises :class:`SchuColabError` (the job then goes on). A ``bind``
     other than the default without ``forward`` is an error, raised before anything starts.
     """
@@ -149,6 +150,7 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
     name = service_name(port, name)
     limit = WAIT_SECONDS if wait is None else wait
     began = clock()
+    jobs.remove(session, name)  # an ended job of this name only; a running one is left alone
     jobs.start(session, command, cwd, name, files={"port": str(port)})
     polls = 0
     next_note = began + PROGRESS_SECONDS
@@ -237,7 +239,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         description="Start COMMAND on the session NAME as a detached job whose id is SVC (default svc-PORT), then "
                     "wait until 127.0.0.1:PORT on the VM accepts a TCP connection and print the time it took. A job "
                     "that ends first fails with its last log lines. The same command under a running SVC is not "
-                    "started again. Then `schu-colab forward NAME PORT` reaches it from here; --forward does that "
+                    "started again; an ended job named SVC (and its log) is replaced. Then `schu-colab forward NAME PORT` reaches it from here; --forward does that "
                     "once the port answers, and --bind ADDRESS does it bound to ADDRESS (see `schu-colab forward "
                     "--help`: anything but 127.x opens the service to other computers, unprotected).")
     serve_parser.add_argument("name", metavar="NAME")

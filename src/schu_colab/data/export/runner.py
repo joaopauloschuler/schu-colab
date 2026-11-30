@@ -192,9 +192,9 @@ def _files_step(number: int, step: dict, root: str) -> None:
         absent = ([rel for rel in paths if not os.path.exists(dest if rel == "." else os.path.join(dest, rel))]
                   if paths is not None else [] if os.path.exists(dest) else ["."])
         if absent:
-            shown = ", ".join(absent[:5]) + (" ..." if len(absent) > 5 else "")
-            raise StepFailed(f"step {number}: {missing['what']} not in this script: put them in {dest} (missing "
-                             f"there: {shown}), then run again from step {number}")
+            shown = "" if absent == ["."] else f" (missing there: {', '.join(absent[:5])}{' ...' if len(absent) > 5 else ''})"
+            raise StepFailed(f"step {number}: {missing['what']} not in this script: put them in {dest}{shown}, then "
+                             f"run again from step {number}")
         _say(f"WARNING: {missing['what']} not in this script; "
              f"{'they are' if paths is not None else dest + ' is'} already on this VM and used as found")
     for rel, sha, executable in step["files"]:
@@ -392,6 +392,7 @@ if __name__ == "__main__":
         _chosen = _options(sys.argv[1:])
         for _signal in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(_signal, _raise_stopped)
+        signal.signal(signal.SIGINT, signal.default_int_handler)  # also when started with SIGINT ignored (a job)
         try:
             main(_chosen.start, _chosen.content)
         except StepFailed as _error:
