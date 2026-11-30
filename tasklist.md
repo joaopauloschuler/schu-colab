@@ -89,8 +89,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   model (`distill NAME benchmark` stays the same command); `--model` takes a folder on the VM or a public ungated
   Hugging Face model repo id (checked with the Hub API, loaded at its listed commit); `--trust-remote-code`;
   a run out of GPU memory runs again at half the batch size; `Session(NAME).benchmark(...)`.
-- [ ] **Step 26 — greedy layer dropping in `prune`.** Each round drops the layer whose removal raises the loss
-  least; it stops at `--max-loss`, `--max-loss-ratio` (relative to the teacher's loss) or `--max-drops`.
+- [x] **Step 26 — greedy layer dropping in `prune`.** `--choose greedy`: each round drops the layer whose
+  removal raises the loss least; it stops at `--max-loss`, `--max-loss-ratio` (relative to the teacher's loss) or `--max-drops`.
 - [ ] **Step 27 — distill: dataset reading.** Held-out rows drawn as a seeded, evenly spaced sample over all rows
   read instead of the tail; in a folder of several files, `--max-rows` takes rows from every file (interleaved or
   in a seeded file order), deterministically; the dataset's signature or row count recorded in prune.json and

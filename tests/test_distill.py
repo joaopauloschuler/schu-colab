@@ -3,11 +3,14 @@ recipe, and the command with faked transfer and job functions. No torch here: th
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
 import subprocess
 import sys
+import types
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +65,216 @@ def test_prune_arguments_and_defaults() -> None:
                 ["--choose", "size"], ["--choose-rows", "0"]):
         with pytest.raises(SystemExit):
             lib.prune_parser().parse_args([*PRUNE_ARGS, *bad])
+
+
+@pytest.mark.parametrize("extra, message", [
+    (["--choose", "greedy"], "--choose greedy needs a stop rule"),
+    (["--choose", "greedy", "--max-drops", "8", "--remove", "8"], "--remove sets the size of one block"),
+    (["--choose", "greedy", "--max-loss", "3", "--fraction", "0.3"], "--fraction sets the size of one block"),
+    (["--choose", "greedy", "--max-drops", "2", "--layers", "3-4"], "--layers sets the size of one block"),
+    (["--choose", "greedy", "--max-loss-ratio", "0.9"], "--max-loss-ratio 0.9 is below 1"),
+    (["--max-drops", "8"], "--max-drops is a stop rule of --choose greedy; with --choose loss"),
+    (["--choose", "distance", "--max-loss", "3"], "--max-loss is a stop rule of --choose greedy; with --choose distance"),
+    (["--choose", "greedy", "--max-drops", "0"], "0 is not 1 or more"),
+    (["--choose", "greedy", "--max-loss", "0"], "0.0 is not above 0"),
+])
+def test_greedy_needs_a_stop_rule_and_no_block_size(extra: list[str], message: str,
+                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        lib.prune_parser().parse_args([*PRUNE_ARGS, *extra])
+    assert message in capsys.readouterr().err
+
+
+def test_greedy_takes_any_stop_rules_and_the_block_modes_keep_their_defaults() -> None:
+    parsed = lib.prune_parser().parse_args([*PRUNE_ARGS, "--choose", "greedy", "--max-drops", "8",
+                                            "--max-loss-ratio", "1.5", "--keep-first", "2"])
+    assert (parsed.choose, parsed.max_drops, parsed.max_loss, parsed.max_loss_ratio, parsed.fraction, parsed.remove,
+            parsed.keep_first) == ("greedy", 8, None, 1.5, None, None, 2)
+    assert lib.prune_parser().parse_args([*PRUNE_ARGS, "--choose", "greedy", "--max-loss-ratio", "1"]).max_loss_ratio == 1
+    assert lib.prune_parser().parse_args([*PRUNE_ARGS, "--remove", "3"]).fraction is None
+    assert lib.prune_parser().parse_args([*PRUNE_ARGS, "--choose", "distance"]).fraction == lib.DEFAULT_FRACTION
+    assert lib.prune_parser().parse_args([*PRUNE_ARGS, "--fraction", "0.4"]).fraction == 0.4
+
+
+def test_greedy_candidates_spare_the_protected_and_the_dropped_layers() -> None:
+    assert lib.greedy_candidates(8, range(8), 1, 1) == [1, 2, 3, 4, 5, 6]
+    assert lib.greedy_candidates(8, [0, 1, 3, 4, 7], 2, 2) == [3, 4]
+    assert lib.greedy_candidates(8, [0, 7], 1, 1) == []
+    assert lib.greedy_candidates(8, range(8), 0, 8) == []
+
+
+def test_greedy_picks_the_lowest_finite_loss_and_the_lowest_layer_on_a_tie() -> None:
+    assert lib.greedy_pick({3: 2.0, 1: 2.5, 5: 1.9}) == 5
+    assert lib.greedy_pick({4: 2.0, 2: 2.0, 6: 3.0}) == 2
+    assert lib.greedy_pick({1: math.nan, 2: math.inf, 3: 9.0}) == 3
+    assert lib.greedy_pick({1: math.nan, 2: -math.inf}) is None
+    assert lib.greedy_pick({}) is None
+
+
+def test_the_loss_threshold_is_the_lower_rule() -> None:
+    assert lib.loss_threshold(None, None, 1.6) == (None, None)
+    assert lib.loss_threshold(3.0, None, 1.6) == (3.0, "max_loss")
+    assert lib.loss_threshold(None, 1.5, 2.0) == (3.0, "max_loss_ratio")
+    assert lib.loss_threshold(2.5, 1.5, 2.0) == (2.5, "max_loss")
+    assert lib.loss_threshold(3.5, 1.5, 2.0) == (3.0, "max_loss_ratio")
+    assert lib.loss_threshold(3.0, 1.5, 2.0) == (3.0, "max_loss")  # a tie names --max-loss
+    assert lib.threshold_problem(3.0, "max_loss", 1.6) is None and lib.threshold_problem(None, None, 1.6) is None
+    assert "1.60000, is above the threshold 1.50000 (--max-loss)" in lib.threshold_problem(1.5, "max_loss", 1.6)
+    assert "is nan" in lib.threshold_problem(None, None, math.nan)
+
+
+def additive_loss(costs: dict[int, float], base: float = 1.0, calls: list[list[int]] | None = None) -> Any:
+    """A hand-made scorer: the loss of ``keep`` is ``base`` plus the cost of every layer left out (a missing cost
+    is 10), recording each ``keep`` it is asked for in ``calls``."""
+    def score(keep: list[int]) -> float:
+        if calls is not None:
+            calls.append(list(keep))
+        layers = max(costs) + 2
+        return base + sum(costs.get(index, 10.0) for index in range(layers) if index not in keep)
+    return score
+
+
+def test_greedy_rounds_drop_the_cheapest_layer_each_round_until_max_drops() -> None:
+    costs = {1: 0.5, 2: 0.1, 3: 0.3, 4: 0.2, 5: 0.9, 6: 0.05}  # 8 layers, 0 and 7 protected
+    calls: list[list[int]] = []
+    seen: list[tuple[int, dict[str, Any]]] = []
+    result = lib.greedy_rounds(additive_loss(costs, calls=calls), 8, 1, 1, 3, None, None,
+                               on_round=lambda record, stopped: seen.append((record["round"], stopped)))
+    assert result["dropped"] == [6, 2, 4] and result["keep"] == [0, 1, 3, 5, 7]
+    assert result["loss"] == pytest.approx(1.35)
+    assert result["stopped"] == {"rule": "max_drops", "why": "3 layers dropped (--max-drops 3)"}
+    assert [len(record["candidates"]) for record in result["rounds"]] == [6, 5, 4]  # no round 4 is scored
+    assert len(calls) == 15 and [0, 1, 2, 3, 4, 5, 7] in calls[:6]
+    first = result["rounds"][0]
+    assert first["dropped"] == 6 and first["loss"] == 1.05
+    assert {"layer": 5, "loss": 1.9} in first["candidates"]
+    assert [round_ for round_, _ in seen] == [1, 2, 3] and all(stopped == {} for _, stopped in seen)
+
+
+def test_greedy_rounds_stop_before_the_drop_that_passes_the_threshold() -> None:
+    costs = {1: 0.5, 2: 0.1, 3: 0.3, 4: 0.2}  # 6 layers; cumulative losses 1.1, 1.3, 1.6, 2.1
+    seen: list[dict[str, Any]] = []
+    result = lib.greedy_rounds(additive_loss(costs), 6, 1, 1, None, 1.5, "max_loss_ratio",
+                               on_round=lambda record, stopped: seen.append(stopped))
+    assert result["dropped"] == [2, 4] and result["loss"] == pytest.approx(1.3)
+    assert result["stopped"]["rule"] == "max_loss_ratio"
+    assert "the best drop, layer 3, would give loss 1.60000, above 1.50000 (--max-loss-ratio)" in result["stopped"]["why"]
+    assert result["rounds"][-1]["dropped"] is None and result["rounds"][-1]["loss"] is None
+    assert seen[-1] == result["stopped"] and seen[0] == {}
+    exact = lib.greedy_rounds(additive_loss(costs), 6, 1, 1, None, 1.6, "max_loss")
+    assert exact["dropped"] == [2, 4, 3]  # a loss equal to the threshold is not above it
+
+
+def test_greedy_drops_nothing_when_round_one_passes_the_threshold() -> None:
+    result = lib.greedy_rounds(additive_loss({1: 0.5, 2: 0.4}), 4, 1, 1, 5, 1.2, "max_loss")
+    assert result["dropped"] == [] and result["loss"] is None and result["keep"] == [0, 1, 2, 3]
+    assert len(result["rounds"]) == 1 and result["stopped"]["rule"] == "max_loss"
+
+
+def test_greedy_stops_when_every_removable_layer_is_dropped() -> None:
+    result = lib.greedy_rounds(additive_loss({1: 0.1, 2: 0.2, 3: 0.3}), 5, 1, 1, 40, None, None)
+    assert result["dropped"] == [1, 2, 3] and result["keep"] == [0, 4]
+    assert result["stopped"]["rule"] == "no_candidates" and len(result["rounds"]) == 3
+    none = lib.greedy_rounds(additive_loss({1: 0.1}), 3, 2, 1, 4, None, None)
+    assert none["dropped"] == [] and none["rounds"] == [] and none["stopped"]["rule"] == "no_candidates"
+
+
+def test_greedy_skips_non_finite_losses_and_stops_when_none_is_finite() -> None:
+    def score(keep: list[int]) -> float:
+        missing = set(range(5)) - set(keep)
+        if missing == {2}:
+            return math.nan
+        return math.inf if 1 in missing or 3 in missing else 1.0 + 0.1 * len(missing)
+    result = lib.greedy_rounds(score, 5, 1, 1, None, None, None)
+    first = result["rounds"][0]
+    assert first["dropped"] is None
+    assert [item["loss"] for item in first["candidates"]] == [None, None, None]
+    assert result["dropped"] == [] and result["stopped"]["rule"] == "no_finite_loss"
+    json.dumps(result, allow_nan=False)  # prune.json stays valid JSON
+
+    def partly(keep: list[int]) -> float:
+        return math.nan if 2 not in keep else 1.0 + 0.1 * (5 - len(keep)) + (0.05 if 3 not in keep else 0.0)
+    mixed = lib.greedy_rounds(partly, 5, 1, 1, 1, None, None)
+    assert mixed["dropped"] == [1] and mixed["rounds"][0]["candidates"][1] == {"layer": 2, "loss": None}
+
+
+def test_greedy_rounds_record_seconds_per_round() -> None:
+    clock = iter([0.0, 2.5, 3.0, 4.0])
+    result = lib.greedy_rounds(additive_loss({1: 0.1, 2: 0.2}), 4, 1, 1, 2, None, None, now=lambda: next(clock))
+    assert [record["seconds"] for record in result["rounds"]] == [2.5, 1.0]
+
+
+@pytest.fixture
+def prune(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """The VM script imported from the shipped folder with a fake model: the loss is 1.5 plus the cost of every
+    layer the ``skipping`` block leaves out (removed from ``sys.modules`` again afterwards)."""
+    monkeypatch.syspath_prepend(str(FOLDER))
+    import prune as module
+    costs = {1: 0.4, 2: 0.05, 3: 0.3, 4: 0.1, 5: 0.6, 6: 0.2}
+
+    @contextlib.contextmanager
+    def skipping(model: Any, name: str, layers: Any, keep: list[int]) -> Iterator[None]:
+        model.keep = keep
+        yield
+        model.keep = None
+
+    def mean_loss(model: Any, samples: Any, where: str, precision: str) -> float:
+        kept = range(len(model.layers)) if model.keep is None else model.keep
+        return 1.5 + sum(costs[index] for index in range(len(model.layers)) if index not in kept)
+
+    monkeypatch.setattr(module, "skipping", skipping)
+    monkeypatch.setattr(module, "mean_loss", mean_loss)
+    yield module
+    for name in ("prune", "distill_lib"):
+        sys.modules.pop(name, None)
+
+
+def greedy_args(*extra: str) -> Any:
+    return lib.prune_parser().parse_args([*PRUNE_ARGS, "--choose", "greedy", *extra])
+
+
+def test_prune_greedy_logs_a_line_per_round_and_records_the_rounds(prune: Any,
+                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+    model = types.SimpleNamespace(keep=None, layers=list(range(8)))
+    keep, loss, report = prune.choose_greedy_layers(greedy_args("--max-loss-ratio", "1.2", "--max-drops", "5"), model,
+                                                    "model.layers", model.layers, [[1, 2]], "cpu")
+    assert keep == [0, 1, 3, 5, 6, 7] and loss == pytest.approx(1.65)
+    removed, greedy = report["removed"], report["greedy"]
+    assert removed == {"layers": [2, 4], "order": [2, 4], "runs": [[2, 2], [4, 4]], "count": 2, "how": "greedy"}
+    assert (greedy["teacher_loss"], greedy["threshold"], greedy["threshold_rule"], greedy["removable"]) == (
+        1.5, 1.8, "max_loss_ratio", 6)
+    assert greedy["stopped"]["rule"] == "max_loss_ratio" and len(greedy["rounds"]) == 3
+    assert greedy["rounds"][2]["dropped"] is None and report["scan_seconds"] >= 0
+    out = capsys.readouterr().out
+    assert "round  1: dropped layer  2, loss 1.5500 (1.033 x teacher); 6 candidates, lowest 2: 1.5500, 4: 1.6000" in out
+    assert "round  3: stopped (max_loss_ratio): the best drop, layer 6, would give loss 1.85000, above 1.80000" in out
+    json.dumps(report, allow_nan=False)
+
+
+def test_prune_greedy_saves_nothing_when_no_layer_can_be_dropped(prune: Any) -> None:
+    model = types.SimpleNamespace(keep=None, layers=list(range(8)))
+    with pytest.raises(SystemExit, match="no layer dropped: the best drop, layer 2, would give loss 1.55000, above "
+                                         "1.52000 .--max-loss.; no model saved"):
+        prune.choose_greedy_layers(greedy_args("--max-loss", "1.52"), model, "model.layers", model.layers, [[1]], "cpu")
+    with pytest.raises(SystemExit, match="teacher's own loss on the scoring rows, 1.50000, is above the threshold "
+                                         "1.40000 .--max-loss.: give a threshold above it; nothing dropped"):
+        prune.choose_greedy_layers(greedy_args("--max-loss", "1.4"), model, "model.layers", model.layers, [[1]], "cpu")
+
+
+def test_prune_greedy_beyond_the_removable_layers_stops_when_none_is_left(prune: Any,
+                                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    model = types.SimpleNamespace(keep=None, layers=list(range(8)))
+    keep, _, report = prune.choose_greedy_layers(greedy_args("--max-drops", "40", "--keep-first", "2"), model,
+                                                 "model.layers", model.layers, [[1]], "cpu")
+    assert keep == [0, 1, 7] and report["removed"]["runs"] == [[2, 6]]
+    assert report["greedy"]["stopped"]["rule"] == "no_candidates"
+    assert "stopped (no_candidates): no layer left outside the first 2 and the last 1" in capsys.readouterr().out
+
+
+def test_removed_layers_are_listed_as_runs() -> None:
+    assert lib.removed_runs([0, 1, 5, 7, 9], 10) == [(2, 4), (6, 6), (8, 8)]
+    assert lib.removed_runs(list(range(10)), 10) == []
+    assert lib.removed_runs([3, 9], 10) == [(0, 2), (4, 8)]
 
 
 def test_evaluate_takes_several_models() -> None:
@@ -585,6 +798,25 @@ def test_hidden_states_follow_the_kept_layers() -> None:
             lib.hidden_pairs(bad, 9)
 
 
+def test_hidden_states_after_greedy_drops_with_several_gaps() -> None:
+    # 30 layers; dropped: 5 alone, 12 and 13 adjacent, 17, 28 next to the protected last layer, 1 next to the
+    # protected first layer.
+    keep = [index for index in range(30) if index not in {1, 5, 12, 13, 17, 28}]
+    assert lib.hidden_pairs(keep, 30) == [(1, 2), (4, 6), (10, 14), (13, 18), (23, 29), (24, 30)]
+    assert lib.hidden_pairs(keep, 30, "final") == [(24, 30)]
+    every = lib.hidden_pairs(keep, 30, "all")
+    assert every == [(j, keep[j]) for j in range(1, 24)] + [(24, 30)]
+    # Every odd layer but the protected last dropped: a boundary at every student layer but the last.
+    sparse = [0, *range(2, 29, 2), 29]
+    assert lib.hidden_pairs(sparse, 30) == [pair for pair in lib.hidden_pairs(sparse, 30, "all") if pair != (15, 29)]
+    assert lib.hidden_pairs(sparse, 30)[:2] == [(1, 2), (2, 4)] and lib.hidden_pairs(sparse, 30)[-1] == (16, 30)
+    # A greedy result maps the same way (the pairs depend only on keep).
+    result = lib.greedy_rounds(additive_loss({1: 0.01, 2: 0.5, 3: 0.02, 4: 0.5, 5: 0.03, 6: 0.5}), 8, 0, 1, 3,
+                               None, None)
+    assert result["keep"] == [0, 2, 4, 6, 7]
+    assert lib.hidden_pairs(result["keep"], 8) == [(1, 2), (2, 4), (3, 6), (5, 8)]
+
+
 def test_the_budget_clock_leaves_checkpoint_writing_out() -> None:
     now = [100.0]
     clock = lib.BudgetClock(30.0, lambda: now[0])
@@ -696,7 +928,7 @@ def test_distill_wait_json_waits_without_reading_the_log(fake_vm: dict[str, Any]
 def test_script_help_is_printed_here_and_starts_nothing(fake_vm: dict[str, Any],
                                                         capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["distill", "vm1", "prune", "--", "--help"]) == 0
-    assert "usage: prune.py" in capsys.readouterr().out and "--choose {loss,distance}" in scripts.script_help(distill.FOLDER, "prune")
+    assert "usage: prune.py" in capsys.readouterr().out and "--choose {loss,distance,greedy}" in scripts.script_help(distill.FOLDER, "prune")
     assert not fake_vm
 
 

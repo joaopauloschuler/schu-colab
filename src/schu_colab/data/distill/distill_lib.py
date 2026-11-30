@@ -1,11 +1,11 @@
 """Shared parts of the distillation scripts that ``schu-colab distill`` runs on a Colab VM.
 
 This module imports only the standard library at the top: the argument parsers and the pure logic
-(held-out split, the dataset layout, rows to chat messages, the block choice from a distance table, the layer
-count to remove, the per-layer config lists, parameter accounting, the training schedule, batches,
-checkpoint names and the student-to-teacher hidden-state map) run without torch, so ``schu-colab`` can
-check script arguments and print ``--help`` on a computer without torch. The functions that need
-torch, transformers or datasets import them when called.
+(held-out split, the dataset layout, rows to chat messages, the block choice from a distance table, the greedy
+rounds of layer dropping, the layer count to remove, the per-layer config lists, parameter accounting, the
+training schedule, batches, checkpoint names and the student-to-teacher hidden-state map) run without torch,
+so ``schu-colab`` can check script arguments and print ``--help`` on a computer without torch. The functions
+that need torch, transformers or datasets import them when called.
 
 - **Held-out rows**: the last :func:`held_out_count` rows of the dataset (in the order
   ``datasets.load_dataset`` gives them). ``prune`` measures on rows before them and ``evaluate`` reads
@@ -67,8 +67,10 @@ PROMPTS = (
     "Translate into Spanish: Good morning, how are you?",
 )
 PRECISIONS = ("fp32", "bf16", "fp16")
-#: How ``prune`` chooses the block.
-CHOICES = ("loss", "distance")
+#: How ``prune`` chooses what to remove: one block by loss or distance, or layers one at a time (greedy).
+CHOICES = ("loss", "distance", "greedy")
+#: The share of layers a block removes when neither ``--fraction``, ``--remove`` nor ``--layers`` is given.
+DEFAULT_FRACTION = 0.25
 #: Which hidden states ``train`` matches (:func:`hidden_pairs`).
 HIDDEN_STATES = ("boundary", "final", "all")
 #: Arguments a resumed training run must share with the run that wrote the checkpoint.
@@ -189,33 +191,76 @@ def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
                              "still do)")
 
 
+class _PruneParser(argparse.ArgumentParser):
+    """The checks between ``--choose`` and the other flags that argparse cannot express, and the block size
+    default (``--fraction`` :data:`DEFAULT_FRACTION` when no block size is given)."""
+
+    def parse_known_args(self, args: Sequence[str] | None = None,  # type: ignore[override]
+                         namespace: argparse.Namespace | None = None) -> tuple[argparse.Namespace, list[str]]:
+        parsed, extra = super().parse_known_args(args, namespace)
+        rules = {"--max-loss": parsed.max_loss, "--max-loss-ratio": parsed.max_loss_ratio,
+                 "--max-drops": parsed.max_drops}
+        sizes = {"--fraction": parsed.fraction, "--remove": parsed.remove, "--layers": parsed.layers}
+        if parsed.choose == "greedy":
+            given = [flag for flag, value in sizes.items() if value is not None]
+            if given:
+                self.error(f"{given[0]} sets the size of one block; --choose greedy drops layers one at a time and "
+                           "stops at --max-drops N, --max-loss X or --max-loss-ratio R")
+            if all(value is None for value in rules.values()):
+                self.error("--choose greedy needs a stop rule: --max-drops N, --max-loss X, --max-loss-ratio R "
+                           "(one or more; the first reached ends it)")
+            if parsed.max_loss_ratio is not None and parsed.max_loss_ratio < 1:
+                self.error(f"--max-loss-ratio {parsed.max_loss_ratio} is below 1: it would ask for a loss under the "
+                           "teacher's own; give 1 or more")
+        else:
+            given = [flag for flag, value in rules.items() if value is not None]
+            if given:
+                self.error(f"{given[0]} is a stop rule of --choose greedy; with --choose {parsed.choose} give the "
+                           "block size (--fraction, --remove or --layers)")
+            if all(value is None for value in sizes.values()):
+                parsed.fraction = DEFAULT_FRACTION
+        return parsed, extra
+
+
 def prune_parser() -> argparse.ArgumentParser:
     """The arguments of ``prune.py``."""
-    parser = argparse.ArgumentParser(
+    parser = _PruneParser(
         prog="prune.py",
-        description="Remove one contiguous block of transformer layers from a causal language model and save the "
-                    "shorter model and its tokenizer (save_pretrained, float32) with prune.json. Without --layers, "
-                    "the block is chosen among those that spare the first --keep-first and the last --keep-last "
-                    "layers: with --choose loss (default) the one whose removal gives the lowest mean token loss "
-                    "on --choose-rows rows before the held-out tail; with --choose distance the one whose input and "
-                    "output hidden states (last token, over --samples rows) have the smallest mean angular "
-                    "distance, arccos(cos)/pi. Both tables go to prune.json.")
+        description="Remove transformer layers from a causal language model and save the shorter model and its "
+                    "tokenizer (save_pretrained, float32) with prune.json. --choose loss, distance or an explicit "
+                    "--layers remove one contiguous block, chosen among those that spare the first --keep-first and "
+                    "the last --keep-last layers: with --choose loss (default) the one whose removal gives the "
+                    "lowest mean token loss on --choose-rows rows before the held-out tail; with --choose distance "
+                    "the one whose input and output hidden states (last token, over --samples rows) have the "
+                    "smallest mean angular distance, arccos(cos)/pi. --choose greedy drops one layer per round "
+                    "instead: each round scores the loss with each remaining unprotected layer skipped and drops "
+                    "the one with the lowest, until a stop rule (--max-drops, --max-loss, --max-loss-ratio) ends "
+                    "it; the removed layers need not be contiguous. The tables go to prune.json.")
     parser.add_argument("--model", required=True, type=Path, metavar="DIR", help="the model folder (the teacher)")
     parser.add_argument("--out", required=True, type=Path, metavar="DIR", help="where the pruned model goes")
     how = parser.add_mutually_exclusive_group()
-    how.add_argument("--fraction", type=_fraction, default=0.25,
-                     help="the share of layers to remove, rounded to the nearest count, a half up (default 0.25)")
-    how.add_argument("--remove", type=_positive, metavar="N", help="remove N layers")
+    how.add_argument("--fraction", type=_fraction,
+                     help=f"the share of layers to remove, rounded to the nearest count, a half up (default "
+                          f"{DEFAULT_FRACTION}; not with --choose greedy)")
+    how.add_argument("--remove", type=_positive, metavar="N", help="remove a block of N layers")
     how.add_argument("--layers", type=parse_layer_range, metavar="A-B",
                      help="remove exactly layers A..B (0-based, both included); its loss and the distances are "
                           "still measured")
     parser.add_argument("--choose", choices=CHOICES, default="loss",
-                        help="how the block is chosen: loss (default; every allowed block is skipped in turn and "
-                             "scored) or distance")
+                        help="how the layers are chosen: loss (default; every allowed block is skipped in turn and "
+                             "scored), distance, or greedy (one layer per round, see the stop rules)")
+    greedy = parser.add_argument_group("stop rules of --choose greedy (at least one; the first reached ends it)")
+    greedy.add_argument("--max-drops", type=_positive, metavar="N", help="drop at most N layers")
+    greedy.add_argument("--max-loss", type=_positive_float, metavar="X",
+                        help="stop before the drop that would put the loss above X")
+    greedy.add_argument("--max-loss-ratio", type=_positive_float, metavar="R",
+                        help="stop before the drop that would put the loss above R times the teacher's loss on the "
+                             "same rows (R >= 1)")
     parser.add_argument("--choose-rows", type=_positive, default=64, metavar="ROWS",
-                        help="rows the loss of each block is scored on (default 64)")
+                        help="rows the loss of each block or layer is scored on (default 64)")
     parser.add_argument("--samples", type=_positive, default=256,
-                        help="rows the angular distances are measured on (default 256)")
+                        help="rows the angular distances of the blocks are measured on (default 256; greedy "
+                             "measures no distances)")
     parser.add_argument("--keep-first", type=_not_negative, default=1, metavar="K",
                         help="never remove the first K layers (default 1)")
     parser.add_argument("--keep-last", type=_positive, default=1, metavar="K",
@@ -732,6 +777,115 @@ def choose_block(scores: dict[int, float], layers: int, count: int, keep_first: 
         raise ValueError(f"no block of {count} layers fits between the first {keep_first} and the last {keep_last} "
                          f"of {layers}; lower --keep-first or the count")
     return min(allowed, key=lambda start: (scores[start], start))
+
+
+def greedy_candidates(layers: int, keep: Sequence[int], keep_first: int, keep_last: int) -> list[int]:
+    """The layers a greedy round tries to drop: those still in ``keep`` that are neither among the first
+    ``keep_first`` nor the last ``keep_last`` of the ``layers`` layers."""
+    return [index for index in keep if keep_first <= index < layers - keep_last]
+
+
+def greedy_pick(losses: dict[int, float]) -> int | None:
+    """The layer whose loss is the smallest finite one (the lowest layer on a tie); None when no loss is finite."""
+    finite = [layer for layer, loss in losses.items() if math.isfinite(loss)]
+    return min(finite, key=lambda layer: (losses[layer], layer)) if finite else None
+
+
+def loss_threshold(max_loss: float | None, max_loss_ratio: float | None,
+                   teacher_loss: float) -> tuple[float | None, str | None]:
+    """``(threshold, rule)``: the loss a greedy drop may not exceed, the lower of ``max_loss`` and ``max_loss_ratio``
+    times ``teacher_loss`` (``max_loss`` on a tie), and the rule it comes from; ``(None, None)`` without either."""
+    limits = []
+    if max_loss is not None:
+        limits.append((max_loss, "max_loss"))
+    if max_loss_ratio is not None:
+        limits.append((max_loss_ratio * teacher_loss, "max_loss_ratio"))
+    if not limits:
+        return None, None
+    return min(limits, key=lambda item: item[0])
+
+
+def threshold_problem(threshold: float | None, rule: str | None, teacher_loss: float) -> str | None:
+    """Why a greedy run cannot start: the teacher's loss is not finite, or already above the threshold (no drop
+    could be expected to stay under it). None when it can."""
+    if not math.isfinite(teacher_loss):
+        return f"the teacher's loss on the scoring rows is {teacher_loss}: nothing to compare drops with"
+    if threshold is not None and teacher_loss > threshold:
+        flag = "--max-loss" if rule == "max_loss" else "--max-loss-ratio"
+        return (f"the teacher's own loss on the scoring rows, {teacher_loss:.5f}, is above the threshold "
+                f"{threshold:.5f} ({flag}): give a threshold above it")
+    return None
+
+
+def _finite(value: float) -> float | None:
+    return round(value, 5) if math.isfinite(value) else None
+
+
+def greedy_rounds(score: Any, layers: int, keep_first: int, keep_last: int, max_drops: int | None,
+                  threshold: float | None, rule: str | None, on_round: Any = None,
+                  now: Any = time.monotonic) -> dict[str, Any]:
+    """Drop layers one per round. Each round scores ``score(keep)`` (the loss with only the layers ``keep`` of the
+    ``layers`` layers) once per :func:`greedy_candidates` layer left out and drops :func:`greedy_pick`'s, unless a
+    stop rule ends it: ``max_drops`` layers dropped (checked before scoring), no candidate left, no finite loss, or
+    the best loss above ``threshold`` (from the rule ``rule``, :func:`loss_threshold`). ``on_round(record,
+    stopped)`` is called after each scored round (``stopped`` is ``{}`` when the round dropped a layer).
+
+    Returns ``{"keep", "dropped" (in drop order), "loss" (after the last drop, None when nothing was dropped),
+    "rounds", "stopped": {"rule", "why"}}``. A round record holds ``round`` (from 1), ``dropped`` (None in the
+    round that stopped), ``loss``, ``candidates`` (``[{"layer", "loss"}]``, a non-finite loss as None) and
+    ``seconds``; losses are rounded to 5 decimals."""
+    keep = list(range(layers))
+    dropped: list[int] = []
+    rounds: list[dict[str, Any]] = []
+    loss: float | None = None
+    while True:
+        if max_drops is not None and len(dropped) >= max_drops:
+            stopped = {"rule": "max_drops", "why": f"{len(dropped)} layers dropped (--max-drops {max_drops})"}
+            break
+        candidates = greedy_candidates(layers, keep, keep_first, keep_last)
+        if not candidates:
+            stopped = {"rule": "no_candidates", "why": f"no layer left outside the first {keep_first} and the last "
+                                                       f"{keep_last} (--keep-first, --keep-last)"}
+            break
+        began = now()
+        losses = {layer: float(score([index for index in keep if index != layer])) for layer in candidates}
+        best = greedy_pick(losses)
+        record: dict[str, Any] = {
+            "round": len(rounds) + 1, "dropped": None, "loss": None,
+            "candidates": [{"layer": layer, "loss": _finite(value)} for layer, value in losses.items()],
+            "seconds": round(now() - began, 1)}
+        if best is None:
+            stopped = {"rule": "no_finite_loss", "why": f"no candidate of round {record['round']} has a finite loss"}
+        elif threshold is not None and losses[best] > threshold:
+            flag = "--max-loss" if rule == "max_loss" else "--max-loss-ratio"
+            stopped = {"rule": rule, "why": f"the best drop, layer {best}, would give loss {losses[best]:.5f}, above "
+                                            f"{threshold:.5f} ({flag})"}
+        else:
+            stopped = {}
+            record["dropped"], record["loss"] = best, _finite(losses[best])
+            keep.remove(best)
+            dropped.append(best)
+            loss = losses[best]
+        rounds.append(record)
+        if on_round is not None:
+            on_round(record, stopped)
+        if stopped:
+            break
+    return {"keep": keep, "dropped": dropped, "loss": loss, "rounds": rounds, "stopped": stopped}
+
+
+def removed_runs(keep: Sequence[int], layers: int) -> list[tuple[int, int]]:
+    """The removed layers (those of ``range(layers)`` not in ``keep``) as ``(first, last)`` runs of adjacent ones."""
+    runs: list[list[int]] = []
+    kept = set(keep)
+    for index in range(layers):
+        if index in kept:
+            continue
+        if runs and runs[-1][1] == index - 1:
+            runs[-1][1] = index
+        else:
+            runs.append([index, index])
+    return [(first, last) for first, last in runs]
 
 
 def shorten_config(values: dict[str, Any], layers: int, keep: Sequence[int]) -> dict[str, Any]:

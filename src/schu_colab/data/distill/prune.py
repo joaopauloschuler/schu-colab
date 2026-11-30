@@ -1,12 +1,15 @@
-"""Remove one contiguous block of transformer layers from a causal language model (run on the VM).
+"""Remove transformer layers from a causal language model (run on the VM): one contiguous block, or layers
+dropped one at a time (``--choose greedy``).
 
 Every block of the chosen length is measured two ways: the mean token loss of the model with the block
 skipped, on rows before the held-out tail (``--choose loss``, the default, removes the allowed block with
 the lowest), and the mean angular distance between the last token's hidden state entering its first
 layer and leaving its last (Gromov et al. 2024, "The Unreasonable Ineffectiveness of the Deeper
-Layers"; ``--choose distance``). Writes the shorter model and its tokenizer to --out (save_pretrained,
-float32) and --out/prune.json, then loads the saved folder with AutoModelForCausalLM and checks that it
-loads every weight and equals the in-memory model. ``python3 prune.py --help`` lists the arguments.
+Layers"; ``--choose distance``). ``--choose greedy`` drops one layer per round, the one whose removal gives
+the lowest loss on the same rows, until ``--max-drops``, ``--max-loss`` or ``--max-loss-ratio`` (times the
+teacher's loss) stops it (:func:`distill_lib.greedy_rounds`). Writes the shorter model and its tokenizer to
+--out (save_pretrained, float32) and --out/prune.json, then loads the saved folder with AutoModelForCausalLM
+and checks that it loads every weight and equals the in-memory model. ``python3 prune.py --help`` lists the arguments.
 """
 
 from __future__ import annotations
@@ -118,18 +121,10 @@ def mean_loss(model: Any, samples: list[list[int]], where: str, precision: str) 
     return total / max(tokens, 1)
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Measure, choose, remove, save and check; see the module docstring."""
-    args = lib.prune_parser().parse_args(argv)
-    lib.offline()
-    began = time.monotonic()
-
-    where = lib.device()
-    kwargs = lib.template_kwargs(args.template_arg)
-    rows, layout = lib.open_rows(args)
-    lib.say(f"loading {args.model} on {where}")
-    model, tokenizer = lib.load_model(args.model, where)
-    name, layers = lib.decoder_layers(model)
+def choose_block_layers(args: Any, model: Any, name: str, layers: Any, samples: list[list[int]],
+                        choose_samples: list[list[int]], where: str) -> tuple[list[int], float, dict[str, Any]]:
+    """The block modes (``--choose loss``/``distance``, ``--layers``): ``(keep, the scan's loss of the removed
+    block, report entries)``; prints the block table."""
     total_layers = len(layers)
     if args.layers is not None:
         start, end = args.layers
@@ -143,20 +138,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.layers is None and not allowed:
         raise SystemExit(f"no block of {count} layers fits between the first {args.keep_first} and the last "
                          f"{args.keep_last} of {total_layers}; lower --keep-first or the count")
-    train, held_out = lib.split_rows(len(rows))
-    skips = lib.Skips(f"{args.data}, rows before the held-out tail")
-    with lib.data_errors(args.data):
-        samples = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
-            tokenizer, rows, lib.sample_rows(train, args.samples, args.seed), layout, args.max_seq, kwargs, skips)]
-        choose_samples = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
-            tokenizer, rows, lib.sample_rows(train, args.choose_rows, args.seed + 1), layout, args.max_seq, kwargs,
-            skips)]
-    lib.say(skips.summary())
-    skips.check()
-    if not samples or not choose_samples:
-        raise SystemExit(f"{skips.summary()}: no row left for the distances or the losses")
-    lib.say(f"{name}: {total_layers} layers; distances on {len(samples)} rows ({sum(map(len, samples))} tokens), "
-            f"losses on {len(choose_samples)} rows, of the {len(train)} before the held-out {len(held_out)}")
     distances = block_distances(measure(model, layers, samples, where, args.precision), count)
     if args.layers is None and args.choose == "distance":
         start = lib.choose_block(distances, total_layers, count, args.keep_first, args.keep_last)
@@ -180,14 +161,104 @@ def main(argv: list[str] | None = None) -> int:
         loss = "" if row["loss"] is None else f"loss {row['loss']:.4f}"
         print(f"  layers {row['start']:>2}-{row['end']:<2}  distance {row['distance']:.4f}  {loss:<12} {mark}",
               flush=True)
-    before = lib.count_parameters(model)
     keep = [index for index in range(total_layers) if not start <= index <= end]
+    removed = {"layers": list(range(start, end + 1)), "start": start, "end": end, "count": count, "how": how}
+    report = {"removed": removed,
+              "distance_rows": len(samples), "distance_tokens": sum(map(len, samples)), "blocks": table,
+              "scan_seconds": scan_seconds}
+    return keep, losses[start], report
+
+
+def choose_greedy_layers(args: Any, model: Any, name: str, layers: Any, choose_samples: list[list[int]],
+                         where: str) -> tuple[list[int], float, dict[str, Any]]:
+    """``--choose greedy`` (:func:`distill_lib.greedy_rounds`): ``(keep, the loss after the last drop, report
+    entries)``; prints one line per round. Stops the script, saving nothing, when no layer can be dropped."""
+    total_layers = len(layers)
+    teacher_loss = mean_loss(model, choose_samples, where, args.precision)
+    threshold, rule = lib.loss_threshold(args.max_loss, args.max_loss_ratio, teacher_loss)
+    problem = lib.threshold_problem(threshold, rule, teacher_loss)
+    if problem:
+        raise SystemExit(f"{problem}; nothing dropped, no model saved")
+    removable = len(lib.greedy_candidates(total_layers, range(total_layers), args.keep_first, args.keep_last))
+    limit = "none" if threshold is None else f"{threshold:.5f} ({rule})"
+    lib.say(f"greedy: teacher loss {teacher_loss:.5f}; loss limit {limit}; --max-drops {args.max_drops or 'none'}; "
+            f"{removable} removable layers (--keep-first {args.keep_first}, --keep-last {args.keep_last})")
+
+    def score(keep: list[int]) -> float:
+        with skipping(model, name, layers, keep):
+            return mean_loss(model, choose_samples, where, args.precision)
+
+    def show(record: dict[str, Any], stopped: dict[str, Any]) -> None:
+        ranked = sorted((item for item in record["candidates"] if item["loss"] is not None),
+                        key=lambda item: (item["loss"], item["layer"]))
+        others = ", ".join(f"{item['layer']}: {item['loss']:.4f}" for item in ranked[:4])
+        head = (f"stopped ({stopped['rule']}): {stopped['why']}" if stopped else
+                f"dropped layer {record['dropped']:>2}, loss {record['loss']:.4f} "
+                f"({record['loss'] / teacher_loss:.3f} x teacher)")
+        print(f"  round {record['round']:>2}: {head}; {len(record['candidates'])} candidates, lowest {others}; "
+              f"{record['seconds']} s", flush=True)
+
+    scan_began = time.monotonic()
+    result = lib.greedy_rounds(score, total_layers, args.keep_first, args.keep_last, args.max_drops, threshold, rule,
+                               on_round=show)
+    scan_seconds = round(time.monotonic() - scan_began, 1)
+    if not result["rounds"] or result["rounds"][-1]["dropped"] is not None:
+        lib.say(f"stopped ({result['stopped']['rule']}): {result['stopped']['why']}")
+    if not result["dropped"]:
+        raise SystemExit(f"no layer dropped: {result['stopped']['why']}; no model saved (scan {scan_seconds} s)")
+    keep = result["keep"]
+    runs = lib.removed_runs(keep, total_layers)
+    report = {"removed": {"layers": sorted(result["dropped"]), "order": result["dropped"],
+                          "runs": [list(run) for run in runs], "count": len(result["dropped"]), "how": "greedy"},
+              "greedy": {"teacher_loss": round(teacher_loss, 5), "max_drops": args.max_drops, "max_loss": args.max_loss,
+                         "max_loss_ratio": args.max_loss_ratio,
+                         "threshold": None if threshold is None else round(threshold, 5), "threshold_rule": rule,
+                         "removable": removable, "stopped": result["stopped"], "rounds": result["rounds"]},
+              "scan_seconds": scan_seconds}
+    return keep, result["loss"], report
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Measure, choose, remove, save and check; see the module docstring."""
+    args = lib.prune_parser().parse_args(argv)
+    lib.offline()
+    began = time.monotonic()
+    greedy = args.choose == "greedy"
+
+    where = lib.device()
+    kwargs = lib.template_kwargs(args.template_arg)
+    rows, layout = lib.open_rows(args)
+    lib.say(f"loading {args.model} on {where}")
+    model, tokenizer = lib.load_model(args.model, where)
+    name, layers = lib.decoder_layers(model)
+    total_layers = len(layers)
+    train, held_out = lib.split_rows(len(rows))
+    skips = lib.Skips(f"{args.data}, rows before the held-out tail")
+    with lib.data_errors(args.data):
+        samples = [] if greedy else [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
+            tokenizer, rows, lib.sample_rows(train, args.samples, args.seed), layout, args.max_seq, kwargs, skips)]
+        choose_samples = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
+            tokenizer, rows, lib.sample_rows(train, args.choose_rows, args.seed + 1), layout, args.max_seq, kwargs,
+            skips)]
+    lib.say(skips.summary())
+    skips.check()
+    if (not samples and not greedy) or not choose_samples:
+        raise SystemExit(f"{skips.summary()}: no row left for the distances or the losses")
+    distances = "" if greedy else f"distances on {len(samples)} rows ({sum(map(len, samples))} tokens), "
+    lib.say(f"{name}: {total_layers} layers; {distances}losses on {len(choose_samples)} rows "
+            f"({sum(map(len, choose_samples))} tokens), of the {len(train)} before the held-out {len(held_out)}")
+    if greedy:
+        keep, scan_loss, chosen = choose_greedy_layers(args, model, name, layers, choose_samples, where)
+    else:
+        keep, scan_loss, chosen = choose_block_layers(args, model, name, layers, samples, choose_samples, where)
+    before = lib.count_parameters(model)
     changed = apply_keep(model, name, layers, keep)
     after = lib.count_parameters(model)
     pruned_loss = mean_loss(model, choose_samples, where, args.precision)
-    if abs(pruned_loss - losses[start]) > 1e-6 * max(1.0, abs(pruned_loss)):
-        raise SystemExit(f"the pruned model's loss {pruned_loss} differs from the scan's {losses[start]} for layers "
-                         f"{start}-{end}")
+    removed = chosen["removed"]
+    if abs(pruned_loss - scan_loss) > 1e-6 * max(1.0, abs(pruned_loss)):
+        raise SystemExit(f"the pruned model's loss {pruned_loss} differs from the scan's {scan_loss} for layers "
+                         f"{removed['layers']}")
     args.out.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(args.out)
     tokenizer.save_pretrained(args.out)
@@ -195,22 +266,26 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "model": str(args.model), "out": str(args.out), "data": str(args.data), "layout": layout.as_dict(),
         "max_rows": args.max_rows, "rows": len(rows), "layer_list": name,
-        "layers_before": total_layers, "layers_after": len(keep), "keep": keep,
-        "removed": {"start": start, "end": end, "count": count, "how": how},
+        "layers_before": total_layers, "layers_after": len(keep), "keep": keep, "removed": removed,
         "keep_first": args.keep_first, "keep_last": args.keep_last,
-        "distance_rows": len(samples), "distance_tokens": sum(map(len, samples)),
+        **{key: value for key, value in chosen.items() if key in ("distance_rows", "distance_tokens")},
         "loss_rows": len(choose_samples), "loss_tokens": sum(map(len, choose_samples)),
         "skipped_rows": skips.skipped, "skips": skips.as_dict(), "max_seq": args.max_seq, "seed": args.seed,
-        "precision": args.precision, "blocks": table, "pruned_loss": round(pruned_loss, 5),
+        "precision": args.precision,
+        **{key: value for key, value in chosen.items() if key in ("blocks", "greedy")},
+        "pruned_loss": round(pruned_loss, 5),
         "parameters_before": before, "parameters_after": after,
         "config_cut": sorted(key for key in changed if key != "num_hidden_layers"),
-        "check": check, "scan_seconds": scan_seconds, "seconds": round(time.monotonic() - began, 1),
+        "check": check, "scan_seconds": chosen["scan_seconds"], "seconds": round(time.monotonic() - began, 1),
     }
     (args.out / "prune.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    lib.say(f"removed layers {start}-{end} ({count} of {total_layers}, by {how}); kept {keep}; "
+    what = (f"layers {removed['start']}-{removed['end']}" if "start" in removed else
+            "layers " + ", ".join(f"{first}" if first == last else f"{first}-{last}"
+                                  for first, last in removed["runs"]))
+    lib.say(f"removed {what} ({removed['count']} of {total_layers}, by {removed['how']}); kept {keep}; "
             f"{before['total']:,} -> {after['total']:,} parameters (embedding {after['embedding']:,}); "
-            f"loss {pruned_loss:.4f}; reload {'ok' if check['ok'] else 'FAILED'} {check}; scan {scan_seconds} s; "
-            f"report {args.out / 'prune.json'}; {report['seconds']} s")
+            f"loss {pruned_loss:.4f}; reload {'ok' if check['ok'] else 'FAILED'} {check}; "
+            f"scan {chosen['scan_seconds']} s; report {args.out / 'prune.json'}; {report['seconds']} s")
     return 0 if check["ok"] else 1
 
 

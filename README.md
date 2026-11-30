@@ -321,9 +321,9 @@ checksum and unpack behaviour, the `hf` layout and links, markers and reruns, an
 ## Distilling small language models
 
 `schu-colab distill` runs shipped scripts on a GPU session to make a smaller student from a causal
-language model below 1B parameters: `prune` removes a block of the teacher's transformer layers, `train`
-trains every weight of the shorter model to reproduce the teacher, and `evaluate` compares them on
-held-out rows. They use the Colab image's PyTorch, transformers and datasets, read models and data from
+language model below 1B parameters: `prune` removes a block of the teacher's transformer layers (or
+layers one at a time, `--choose greedy`), `train` trains every weight of the shorter model to reproduce
+the teacher, and `evaluate` compares them on held-out rows. They use the Colab image's PyTorch, transformers and datasets, read models and data from
 local folders made by `setup` (no Hub calls), and run as detached jobs. [Benchmarks](#benchmarks) scores
 the teacher and its students on standard lm-evaluation-harness tasks.
 
@@ -390,11 +390,21 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   writes `prune.json`: the distance and loss of every block, the chosen one and the rule that chose it,
   `keep` (the original indices of the kept layers, in order), the layer and parameter counts before and
   after, and a check that the saved folder loads every weight and equals the pruned model.
+- `prune --choose greedy` drops one layer per round instead of a block: each round scores the loss on the
+  same `--choose-rows` rows with each remaining unprotected layer skipped in turn and drops the one with
+  the lowest (the lower layer on a tie; a non-finite loss is never picked), so the removed layers need not
+  be adjacent. It needs a stop rule, `--max-drops N`, `--max-loss X` or `--max-loss-ratio R` (R >= 1,
+  times the teacher's loss on the same rows); with several, the first reached ends it, and a loss rule
+  stops before the drop that would exceed it. `--fraction`, `--remove` and `--layers` set a block size and
+  are refused with it, as the stop rules are without it. A threshold below the teacher's own loss, or a
+  first round with no drop under the threshold, stops the script with nothing saved. `prune.json` adds
+  `removed.layers`, `removed.order` and `removed.runs` and a `greedy` record: the teacher's loss, the
+  thresholds, every round's candidates and losses, and why it stopped; the log prints one line per round.
 - `train` trains every weight of the student (float32, under `--precision` autocast) against the frozen
   teacher. Per real token the loss is `T^2 KL(teacher || student)` of the next-token distributions, plus
   the cosine distance between student and teacher hidden states, plus optional cross-entropy on the
   data, each with its weight flag. The hidden states are paired through `keep` in the student's
-  `prune.json` (by default the state entering the first student layer after the removed block, and the
+  `prune.json` (by default the state entering the first student layer after each removed block, and the
   last layer's output); `--hidden-weight 0` trains without `prune.json`. Teacher and student must share
   the vocabulary. The budget is `--minutes` of the training loop (checkpoint writing not counted)
   and/or `--steps`, whichever ends first; the learning rate warms up, then follows a cosine over the

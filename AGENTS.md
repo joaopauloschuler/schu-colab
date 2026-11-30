@@ -105,7 +105,7 @@ schu-colab cost gpu1                                # hours, units, account bala
 schu-colab list                                     # "no sessions" when nothing is left
 ```
 
-(f) Distil a small language model (below 1B parameters): prune a block of its layers, train the shorter
+(f) Distil a small language model (below 1B parameters): prune some of its layers, train the shorter
 model to reproduce the original, and compare them on held-out rows:
 
 ```bash
@@ -115,6 +115,14 @@ schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Ins
 schu-colab distill gpu1 train --id train1 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 10
 schu-colab job wait gpu1 train1 --timeout 540        # repeat until it ends; job logs gpu1 train1 shows progress
 schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --data /content/data/FineTome-100k --out /content/students/eval.json
+```
+
+`prune --choose greedy --max-drops N` drops one layer per round instead of a block (the one whose removal
+gives the lowest loss); `--max-loss X` or `--max-loss-ratio R` (times the teacher's loss) stop it earlier,
+and at least one stop rule is required. `train` works the same on its student:
+
+```bash
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-greedy --choose greedy --max-drops 8 --max-loss-ratio 1.5
 ```
 
 The shipped recipes `recipes/distill-smollm2-135m.yaml`, `recipes/distill-qwen3-0.6b.yaml` and
