@@ -388,6 +388,6 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     parser.add_argument("--hours", type=float, default=HOURS, help=f"end the keepalive after this long (default {HOURS:g})")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--foreground", action="store_true", help="run the loop here instead (Ctrl-C ends it)")
-    group.add_argument("--status", action="store_true", help="show the keepalive of NAME")
+    group.add_argument("--status", action="store_true", help="show the keepalive of NAME: pid, settings, end time and its last log line")
     group.add_argument("--stop", action="store_true", help="end the keepalive of NAME (the session keeps running)")
     parser.set_defaults(handler=_run_keepalive, render=_render)

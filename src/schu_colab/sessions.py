@@ -329,6 +329,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     status.add_argument("name", metavar="NAME")
     status.set_defaults(handler=_run_status, render=lambda result: format_session(result["session"]))
     stop = subparsers.add_parser("stop", parents=[parent], help="stop the session NAME",
-                                 description="Stop exactly the session NAME and confirm Colab no longer lists it.")
+                                 description="Stop exactly the session NAME, after ending its keepalive and SSH master "
+                                             "(with its forwards), and confirm Colab no longer lists it.")
     stop.add_argument("name", metavar="NAME")
     stop.set_defaults(handler=_run_stop, render=lambda result: f"stopped: {format_session(result['stopped'])}")

@@ -2,7 +2,7 @@
 
 The full rules of `schu-colab setup`: the recipe format key by key, how the setup job runs, and what
 each shipped preset installs. The short version is the README section
-[Setting up a machine from a recipe](../README.md#setting-up-a-machine-from-a-recipe).
+[Setup recipes](../README.md#setup-recipes).
 
 ```bash
 schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [--nodes OWNER/REPO[@REF],...] [--only SECTION]... [--force]

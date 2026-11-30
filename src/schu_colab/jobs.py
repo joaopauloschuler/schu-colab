@@ -527,12 +527,13 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
 
     start_parser = verb("start", "start a command detached; print its id",
                         "Start COMMAND detached on the session NAME in /content (or --cwd) and print the job id. "
-                        "One word is a shell line; several words are quoted one by one.")
+                        "One word is a shell line; several words are quoted one by one. The same command under the id of a running "
+                        "job returns that job; another command under a taken id is refused.")
     start_parser.usage = "schu-colab job start NAME [--cwd DIR] [--id ID] [--json] -- COMMAND..."
     start_parser.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     start_parser.add_argument("--id", metavar="ID", help="the job id (default: HHMMSS-xxxx)")
     start_parser.set_defaults(handler=_run_start, render=lambda result: result["id"], takes_command=True)
-    status_parser = verb("status", "running, done (exit code) or gone, with the run time",
+    status_parser = verb("status", "running, done (exit code), starting, lost or gone, with the run time",
                          "Print the state of job ID: running, done (with its exit code), starting, lost (ended "
                          "without an exit code) or gone (no folder; exit 1), and its run time.")
     status_parser.add_argument("id", metavar="ID")

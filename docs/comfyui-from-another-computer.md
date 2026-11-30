@@ -8,9 +8,8 @@ the same local network.
 - **The VM** is the Colab machine; the session is named `comfy1`.
 - **The guest** is a VirtualBox virtual machine, when the local computer is one (last sections).
 
-The forward listens on an address of the local computer that the other computer can reach. The
-reference for `--bind` (accepted addresses, the warning, how to undo it) is the README section
-[Reaching a forwarded service from another computer on the local network](../README.md#reaching-a-forwarded-service-from-another-computer-on-the-local-network).
+The forward listens on an address of the local computer that the other computer can reach; the
+[`--bind` reference](#the---bind-reference) below lists the accepted addresses.
 
 ## Walkthrough
 
@@ -69,7 +68,7 @@ reference for `--bind` (accepted addresses, the warning, how to undo it) is the 
    `schu-colab forward comfy1 --list` shows `0.0.0.0:8188 -> VM 127.0.0.1:8188`.
 
 6. On the other computer, open `http://192.168.1.20:8188/` (the address from step 4). When it does
-   not load while step 5 worked, the network or a firewall stops it; when the local computer is a
+   not load while step 5 worked, the network between the two computers stops it; when the local computer is a
    VirtualBox guest, see the next section.
 
 7. Between uses:
@@ -103,6 +102,15 @@ reference for `--bind` (accepted addresses, the warning, how to undo it) is the 
    schu-colab stop comfy1
    schu-colab cost comfy1
    ```
+
+## The `--bind` reference
+
+- `--bind` takes an IPv4 address of the local computer or `0.0.0.0`, which stands for all of them.
+- A host name, an IPv6 address, a multicast, broadcast or reserved address, or an address the local computer does not have is refused.
+- `serve --bind` refuses a bad address before the job starts.
+- A local port below 1024 needs root on the local computer; give `--local` 1024 or more.
+- The command prints a warning and the URLs for other computers; `--json` carries them in `warning` and `lan_urls`.
+- `schu-colab forward NAME PORT --cancel` closes the port again.
 
 ## When the local computer is a VirtualBox guest
 

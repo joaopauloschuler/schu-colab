@@ -115,67 +115,21 @@ schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Ins
 schu-colab distill gpu1 train --id train1 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 10
 schu-colab job wait gpu1 train1 --timeout 540        # repeat until it ends; job logs gpu1 train1 shows progress
 schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --data /content/data/FineTome-100k --out /content/students/eval.json
-```
-
-`prune --choose greedy --max-drops N` drops one layer per round instead of a block (the one whose removal
-gives the lowest loss); `--max-loss X` or `--max-loss-ratio R` (times the teacher's loss) stop it earlier,
-and at least one stop rule is required. `train` works the same on its student:
-
-```bash
-schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-greedy --choose greedy --max-drops 8 --max-loss-ratio 1.5
-```
-
-The shipped recipes `recipes/distill-smollm2-135m.yaml`, `recipes/distill-qwen3-0.6b.yaml` and
-`recipes/distill-granite-4.0-350m.yaml` download the model to `/content/models/` and FineTome-100k. Qwen3
-takes `--template-arg enable_thinking=false` (it sets the generation prompt of `evaluate`'s answers);
-pass it to all three scripts.
-
-The scripts read three dataset layouts, detected from the columns: `sharegpt` (`{from, value}` lists),
-`messages` (`{role, content}` lists) and plain `text` (no chat template; `evaluate`'s assistant score is
-null). `--format sharegpt|messages|text` and `--column NAME` override the detection; `--max-rows N` reads
-only N rows (give all three scripts the same N; `train` and `evaluate` refuse a model from a run on other
-rows or another dataset, and a model whose report records no dataset: prune it again). Chat rows with
-other speakers (such as `tool`) are skipped and counted. The
-`recipes/dataset-*.yaml` recipes each download one dataset to `/content/data/` (smol-smoltalk, smoltalk,
-smoltalk2, The-Tome, three cosmopedia-v2 sizes, slimorca and TinyStories); the README lists their layouts.
-smoltalk has one folder per config: `--data /content/data/smoltalk/data/all` (or `data/<config>`). A
-dataset with several splits is read from its `train` split; from a folder of several files `--max-rows N`
-takes a share from the start of each file (by rows for parquet, else by size). The held-out rows (1000, at
-most a tenth) are drawn evenly across all the rows read, the same in all three scripts.
-
-```bash
-schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned
-```
-
-`--data hf:OWNER/REPO` or `hf:OWNER/REPO/SUBFOLDER` reads a public ungated Hugging Face dataset without
-downloading it (quick runs on datasets too large to download); it needs `--max-rows N`. Only parquet
-(by row groups, from as few files as the rows need, spread in name order) and JSON lines files are read;
-a repo without them is refused, naming its shipped dataset recipe when there is one. A read above a fixed
-size is refused: give a lower N or a SUBFOLDER. The commit read and the rows taken from each file go into
-the reports; `train` and `evaluate` read the commit their model's report records. The rows read stay in
-the datasets cache on the VM, so the same address, commit and `--max-rows` are read once.
-
-```bash
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data hf:HuggingFaceTB/smol-smoltalk --max-rows 20000 --out /content/students/smol-hub-pruned
 ```
 
-`distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
-reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`
-them). `train` writes a checkpoint to `OUT/checkpoints/` every `--save-minutes` (by default a third of `--minutes`, at most 10); after a
-`job kill` or a crash, the same `distill ... train` line with `--resume` added continues it, the
-minutes already trained counted against `--minutes`. To keep the checkpoints if the VM is lost,
-copy them to the local computer:
+- Give all three scripts the same `--data`, layout and `--max-rows N`: they hold out the same rows, and `train` and `evaluate` refuse a model whose report records another dataset or none: prune it again.
+- `--choose greedy` drops one layer per round and needs a stop rule: `--max-drops N`, `--max-loss X` or `--max-loss-ratio R`.
+- Qwen3, from `recipes/distill-qwen3-0.6b.yaml`, takes `--template-arg enable_thinking=false` in all three scripts.
+- `recipes/dataset-*.yaml` each download one dataset to `/content/data/`; docs/distill.md lists them and their layouts.
+- `--data hf:OWNER/REPO[/SUBFOLDER]` reads a public ungated dataset without downloading it and needs `--max-rows N`; a read too large is refused: give a lower N or a SUBFOLDER.
+- After a `job kill` or a crash, the same `distill ... train` line with `--resume` continues from `OUT/checkpoints/`.
+- `schu-colab sync gpu1 ckpt /content/students/smol-distilled/checkpoints --back` keeps the checkpoints if the VM is lost.
+- The reports are `OUT/prune.json`, `OUT/train.json` and `evaluate`'s `--out` on the VM: `pull` them.
 
-```bash
-schu-colab sync gpu1 smol-checkpoints /content/students/smol-distilled/checkpoints --back
-```
+docs/distill.md in the schu-colab checkout is the full guide.
 
-To score the teacher and its students on lm-evaluation-harness tasks, use (g); `distill NAME benchmark` is
-the same command as `benchmark NAME`.
-
-(g) Benchmark language models on lm-evaluation-harness tasks. `--model` is a folder on the VM or a public
-ungated Hugging Face model repo id (repeat it; every later model gets its difference from the first with a
-paired stderr; one model gets its scores with their stderr):
+(g) Benchmark language models on lm-evaluation-harness tasks:
 
 ```bash
 schu-colab setup gpu1 --preset lm-eval
@@ -185,23 +139,14 @@ schu-colab pull gpu1 /content/bench/smollm2.json
 schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --tasks arc_easy,piqa --out /content/students/bench.json
 ```
 
-A path that exists on the VM is a folder, read from its files only (it wins over a repo id of that name);
-anything else is a repo id, checked with the Hub API (no token) before anything loads: a gated, private or
-unknown repo, an adapter and a `@REV` suffix are refused, naming the model. A repo loads at the commit the API
-lists (recorded in the report). A model whose architecture or tokenizer is code from its repository needs
-`--trust-remote-code` (that code then runs on the VM; the refusal names the flag; code from another
-repository is refused).
-`--tasks` mixes the groups `quick` (nine zero-shot multiple-choice tasks) and `long` (mmlu, gsm8k,
-five-shot) with any lm-eval task names (`--tasks quick,sciq`); `--num-fewshot N` sets the shots of all.
-Before any model loads, tasks on gated or private datasets and tasks with no Hub dataset repo to check
-(Python-class tasks, file builders) are refused, with the `--tasks` that run the others. Scores use fp32
-and `--batch-size 32` by default; a run out of GPU memory is run again at half the batch size and the
-report notes it; bf16 or `--batch-size auto` make scores depend on the batch composition.
-`--limit N` (the first N documents per task) is a quick check only; leave it out for real scores.
-`Session("gpu1").benchmark([...args], id=None)` is the Python form.
+- `--model` is a folder on the VM or a public ungated Hugging Face repo id; repeat it to compare every later model with the first.
+- Gated, private or unknown repos and task datasets, adapters and `@REV` suffixes are refused before any model loads.
+- A model that ships its own code needs `--trust-remote-code`; that code then runs on the VM.
+- `--limit N` is a quick check only; leave it out for real scores.
 
-(h) Save what ran on a session and run it again. schu-colab logs every command that changes a session
-(`new`, `setup`, `run`, `job start|kill`, `serve`, `push`, `sync`, `distill`, `benchmark`; `stop` ends the run):
+docs/benchmarks.md in the schu-colab checkout is the full guide.
+
+(h) Save what ran on a session and run it again. schu-colab logs every command that changes a session:
 
 ```bash
 schu-colab log gpu1                                  # the steps of its latest run (--run N for an older one)
@@ -210,15 +155,13 @@ schu-colab replay exp.yaml gpu2 --dry-run            # the steps and warnings; n
 schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay never creates a session
 ```
 
-Command lines may contain secrets: check a saved file before sharing it. A replay file is code: `replay` runs
-every command in it and `push`/`sync` read local files, so replay only files you trust (`--dry-run` lists the
-commands and the local paths they read). In the YAML file the word `{name}` is the session; edit it by hand as
-needed (`replay` refuses a job `--id` the session already has, unless `--new-ids`, and a `train` `--out` that
-holds checkpoints there). `log/blobs` beside the log holds copies of small pushed and synced files and recipes. A `distill ... train --minutes M` is saved as `--steps N` when its step count is
-known. `replay` checks every step first (local files missing: refused; changed, or other hardware: a
-warning), waits for every job, stops at the first failing step and names `--from N` to go on. It does not
-reproduce the environment: the Colab image and its packages, Hub content not pinned to a commit and GPU
-arithmetic can differ.
+- Command lines may contain secrets: check a saved file before sharing it.
+- A replay file is code: replay only files you trust; `--dry-run` lists the commands and the local files they read.
+- `replay` refuses a job `--id` the session already has unless `--new-ids`.
+- The first failing step stops the replay, which names `--from N` to go on.
+- A replay runs the same commands; the Colab image, Hub content not pinned to a commit and GPU arithmetic can differ.
+
+docs/replay.md in the schu-colab checkout is the full guide.
 
 ## Python API
 

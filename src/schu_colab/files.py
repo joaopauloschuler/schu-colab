@@ -441,7 +441,7 @@ def _run_sync(args: argparse.Namespace) -> dict[str, Any]:
                 args.back, args.sha256).as_dict()
 
 
-_SHA_HELP = "compare every file by SHA-256 after the copy (default: on for a file, off for a folder)"
+_SHA_HELP = "compare every file by SHA-256 after the copy (default: on for a file, off for a folder); a mismatch exits 1"
 
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:

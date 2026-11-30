@@ -112,7 +112,11 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   (never creates a session; checks first; waits for every job). Review fixes: begin and end lines (interrupted
   commands, SIGTERM/SIGHUP), the job and its VM command line logged at launch, private modes, `sync` excludes
   followed, job states read at `--save`, up-front checks of recipes, ids, checkpoints and services, `--new-ids`.
-- [ ] **Step 30 — `log NAME --save x.py`.** A self-contained Python script that runs a logged run inside a Colab VM
+- [x] **Step 30 — README shortened.** The README is a front page (rules, install, quick start, a command
+  table, links); distill, benchmark and replay detail moved to `docs/distill.md`, `docs/benchmarks.md` and
+  `docs/replay.md`, flag-level facts to `--help`; AGENTS.md recipes (f)–(h) trimmed; a size limit and a
+  command-table check on the README in `tests/test_guide.py`.
+- [ ] **Step 31 — `log NAME --save x.py`.** A self-contained Python script that runs a logged run inside a Colab VM
   without schu-colab. From each merged step (`steplog.merged`): `setup` runs the blob `vm.setup_script`;
   `distill`/`benchmark` write the blobs of `vm.scripts` (paths under `/content/.schu-colab/`) and run `vm_line` in
   `/content` (with `replay_with`, the line is rebuilt from the substituted words with `scripts.command`); `run` runs `vm_line` (the remote line,

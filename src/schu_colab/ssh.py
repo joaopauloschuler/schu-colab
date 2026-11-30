@@ -421,8 +421,8 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         "run", parents=[parent], help="run a command on a session over SSH", usage="schu-colab run NAME "
         "[--cwd DIR] [--timeout SECONDS] [--json] -- COMMAND...",
         description="Run COMMAND on the session NAME in /content (or --cwd), streaming its stdout and stderr; "
-                    "exit with its exit code. One word is a shell line ('ls | wc -l'); several words are "
-                    "quoted one by one.")
+                    "exit with its exit code: 3 when --cwd does not exist, 124 after --timeout (the remote command "
+                    "may go on running). One word is a shell line ('ls | wc -l'); several words are quoted one by one.")
     run.add_argument("name", metavar="NAME")
     run.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     run.add_argument("--timeout", type=float, metavar="SECONDS",

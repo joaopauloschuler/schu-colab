@@ -86,6 +86,10 @@ python3 -m venv .venv
   shipped copy `src/schu_colab/data/AGENTS.md`). When you change a command it names, edit the
   shipped copy and copy it to `AGENTS.md`; `tests/test_guide.py` checks they are equal and that
   every `schu-colab ...` line in it parses.
+- `README.md` is a front page with a size limit (`README_MAX_LINES`, `README_MAX_WORDS` in
+  `tests/test_guide.py`). Each kind of detail has one home: flags and defaults in the command's
+  `--help`; agent recipes in `AGENTS.md`; topic guides in `docs/`. A new command adds one row to the
+  README's command table; its detail goes to those homes.
 - Docs describe only what exists. Plans go to `tasklist.md`, history to commit messages. No
   "untested" or "not run" notes, no "it used to be".
 - Write to the user in plain technical language: lead with the result, name the thing (module,
