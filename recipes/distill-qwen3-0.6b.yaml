@@ -1,0 +1,7 @@
+# The Qwen3-0.6B distillation test: `schu-colab setup NAME recipes/distill-qwen3-0.6b.yaml`, then
+# `schu-colab distill NAME prune -- --model /content/models/Qwen3-0.6B --data /content/data/FineTome-100k --template-arg enable_thinking=false ...`
+# (pass the same --template-arg to train and evaluate).
+description: Qwen3-0.6B in /content/models/ and the FineTome-100k chat dataset in /content/data/, for schu-colab distill.
+hf:
+  - {repo: unsloth/Qwen3-0.6B, dest: /content/models/}
+  - {repo: mlabonne/FineTome-100k, type: dataset, dest: /content/data/}

@@ -86,17 +86,40 @@ def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (),
           out: Callable[[str], None] | None = None, clock: Callable[[], float] = time.monotonic) -> SetupReport:
     """Apply ``recipes`` (the sections in ``only``, or all) on ``session`` as one detached job, give each
     ``###`` log line to ``out`` as it comes, and return the :class:`SetupReport` when the job has ended."""
+    return run_setup_script(session, recipes, compile_script(recipes, only, force, session.name), out, clock)
+
+
+def compile_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
+                   name: str = "NAME") -> str:
+    """The setup script for ``recipes`` (the sections in ``only``, or all); nothing to set up, an unknown section
+    or a script over :data:`SCRIPT_MAX` bytes raises :class:`SchuColabError` (``name``: the session, for the fix)."""
     if not recipes:
         raise SchuColabError("nothing to set up: give a recipe file or --preset",
-                             f"schu-colab setup {session.name} recipes/example.yaml")
+                             f"schu-colab setup {name} recipes/example.yaml")
     unknown = sorted(set(only) - set(SECTIONS))
     if unknown:
         raise SchuColabError(f"--only {unknown[0]!r} is not a section ({', '.join(SECTIONS)})",
-                             f"schu-colab setup {session.name} RECIPE --only hf")
+                             f"schu-colab setup {name} RECIPE --only hf")
     script = setupscript.setup_script(recipes, only, force)
     if len(script.encode("utf-8")) > SCRIPT_MAX:
         raise SchuColabError(f"the setup script is over {SCRIPT_MAX} bytes; split the recipe",
-                             f"schu-colab setup {session.name} RECIPE --only apt")
+                             f"schu-colab setup {name} RECIPE --only apt")
+    return script
+
+
+def compile_args(args: argparse.Namespace) -> tuple[list[Recipe], str]:
+    """The recipes and the compiled setup script of a parsed ``schu-colab setup`` command (the command, the command
+    log and ``replay``'s checks all use this)."""
+    nodes = [word for group in args.nodes or [] for word in group.split(",") if word]
+    recipes = gather(args.recipes, args.preset or [], nodes)
+    return recipes, compile_script(recipes, args.only or (), args.force, args.name)
+
+
+def run_setup_script(session: Session, recipes: Sequence[Recipe], script: str,
+                     out: Callable[[str], None] | None = None,
+                     clock: Callable[[], float] = time.monotonic) -> SetupReport:
+    """Run the compiled setup ``script`` of ``recipes`` as the job :func:`job_id` (an ended job of that id is removed
+    first) and return the :class:`SetupReport` when it has ended."""
     began = clock()
     name = job_id(recipes)
     jobs.remove(session, name)
@@ -113,10 +136,15 @@ def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (),
 
 
 def gather(paths: Sequence[str | Path], preset_names: Sequence[str], nodes: Sequence[str] = ()) -> list[Recipe]:
-    """The presets (in the order given) and then the recipe files; ``nodes`` go to ``comfyui``."""
-    if nodes and "comfyui" not in preset_names:
-        raise SchuColabError("--nodes goes with --preset comfyui", "schu-colab setup NAME --preset comfyui --nodes ...")
-    found = [presets.preset(name, nodes if name == "comfyui" else ()) for name in preset_names]
+    """The presets (in the order given) and then the recipe files; ``nodes`` go to the presets that take
+    ``--nodes`` (:func:`schu_colab.presets.taking`). An unknown preset name is an error before anything else
+    is read."""
+    for name in preset_names:
+        presets.registered(name)
+    takers = presets.taking(presets.NODES)
+    if nodes and not set(preset_names) & set(takers):
+        raise presets.nodes_error()
+    found = [presets.preset(name, nodes if name in takers else ()) for name in preset_names]
     return found + [load_recipe(path) for path in paths]
 
 
@@ -146,31 +174,36 @@ def _print_now(line: str) -> None:
 
 def _run_setup(args: argparse.Namespace) -> dict[str, Any]:
     from schu_colab.ssh import Session
+    recipes, script = compile_args(args)
     session = Session(args.name)
-    recipes = gather(args.recipes, args.preset or [], [word for group in args.nodes or [] for word in group.split(",")
-                                                       if word])
-    report = setup(session, recipes, args.only or (), args.force, session.say if args.json else _print_now)
+    report = run_setup_script(session, recipes, script, session.say if args.json else _print_now)
     return {"command": "setup", "ok": report.ok, **report.as_dict()}
 
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab setup``."""
     parser = subparsers.add_parser(
-        "setup", parents=[parent], help="install from recipe files and presets (apt/pip/git/hf/run), idempotent",
-        usage="schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [--nodes OWNER/REPO[@REF],...] "
+        "setup", parents=[parent], help="install from recipe files and presets (apt/pip/git/hf/url/run), idempotent",
+        usage=f"schu-colab setup NAME [RECIPE.yaml ...] [--preset P]... [{presets.NODES.flag} {presets.NODES.value}] "
               "[--only SECTION]... [--force] [--json]",
         description="Apply the presets and then the RECIPE files to the session NAME as one detached job "
-                    "(setup-<names>): apt, pip and git while the Hugging Face downloads run beside them, then the "
+                    "(setup-<names>): apt, pip and git while the Hugging Face and url downloads run beside them, then the "
                     "run lines. Prints the job's ### timing lines as they come and a summary at the end. Items done "
                     "before are skipped (markers in /content/.schu-colab/setup); --force runs them again. A recipe "
-                    "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest}; "
-                    "ungated only, no token) and run; see recipes/example.yaml.")
+                    "is YAML with the keys apt, pip, git ({url, dest, ref, requirements}), hf ({repo, file, dest, type}; "
+                    "type model or dataset, default model; no file: the whole repo; dest is a folder that gets a "
+                    "link named like the file or repo; ungated only, no token), url ({url, dest, sha256, extract}; https only, sha256 required, extract "
+                    "tar, zip, gz or none, default from the file name) and run, an optional description and apt_recommends "
+                    "(true: install the recipe's apt packages with --install-recommends; default false, "
+                    "--no-install-recommends); see "
+                    "recipes/example.yaml. `schu-colab presets` lists the presets, what each installs and its options.")
     parser.add_argument("name", metavar="NAME")
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")
-    parser.add_argument("--preset", action="append", choices=presets.PRESETS,
-                        help="a recipe shipped with schu-colab (repeatable)")
-    parser.add_argument("--nodes", action="append", metavar="OWNER/REPO[@REF]",
-                        help="ComfyUI custom nodes for --preset comfyui (comma-separated, repeatable)")
+    parser.add_argument("--preset", action="append", metavar="P",
+                        help=f"a recipe shipped with schu-colab: {', '.join(presets.PRESETS)} (repeatable; "
+                             "`schu-colab presets` lists them)")
+    parser.add_argument(presets.NODES.flag, action="append", metavar=presets.NODES.value,
+                        help=f"{presets.NODES.description} (with --preset {' or '.join(presets.taking(presets.NODES))})")
     parser.add_argument("--only", action="append", choices=SECTIONS, metavar="SECTION",
                         help=f"apply only this section ({', '.join(SECTIONS)}; repeatable)")
     parser.add_argument("--force", action="store_true", help="run every item again, markers or not")

@@ -48,6 +48,8 @@ SOCKET_DIR = Path.home() / ".cache" / "schu-colab" / "ssh"
 #: A Unix socket path must fit in 108 bytes (``sun_path``), its end byte included.
 SOCKET_PATH_MAX = 107
 LOGIN = "root@colab"
+#: The loopback address: a forward's default bind address (see :mod:`schu_colab.forwards`).
+LOCALHOST = "127.0.0.1"
 #: A master nobody uses ends after this long.
 PERSIST = "20m"
 #: The folder a command runs in unless ``cwd`` says otherwise.
@@ -163,15 +165,23 @@ class Session:
         """The local port forwards on the current master (see :mod:`schu_colab.forwards`)."""
         return self.socket_dir / f"{short_hash(self.name)}.forwards.json"
 
-    def _proxy(self) -> str:
-        colab = find_program("colab") or "colab"
-        return shlex.join([colab, "ssh", "--proxy-mode", "-s", self.name, "-i", str(self.key)])
+    @property
+    def proxy_errors(self) -> Path:
+        """Where the ``colab ssh`` ProxyCommand of a master being opened writes its stderr: ssh does not pass it on
+        once ``ControlPersist`` puts the master in the background."""
+        return self.socket_dir / f"{short_hash(self.name)}.proxy-errors"
 
-    def ssh_args(self, *extra: str, proxy: bool = False) -> list[str]:
+    def _proxy(self, errors: Path | None = None) -> str:
+        colab = find_program("colab") or "colab"
+        line = shlex.join([colab, "ssh", "--proxy-mode", "-s", self.name, "-i", str(self.key)])
+        return f"{line} 2>{shlex.quote(str(errors))}" if errors is not None else line
+
+    def ssh_args(self, *extra: str, proxy: bool = False, proxy_errors: Path | None = None) -> list[str]:
         """``ssh`` with schu-colab's options, then ``extra``. Only ``proxy=True`` carries the real
-        ``colab ssh`` ProxyCommand; otherwise the call can only go through the master."""
+        ``colab ssh`` ProxyCommand (its stderr to ``proxy_errors`` when given); otherwise the call can only go
+        through the master."""
         options = ["-F", "/dev/null", "-i", str(self.key), "-o", "IdentitiesOnly=yes",
-                   "-o", f"ProxyCommand={self._proxy() if proxy else 'false'}",
+                   "-o", f"ProxyCommand={self._proxy(proxy_errors) if proxy else 'false'}",
                    "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known_hosts}",
                    "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                    "-o", "LogLevel=ERROR", "-o", f"ControlPath={self.control_path}"]
@@ -217,16 +227,17 @@ class Session:
             self.known_hosts.unlink(missing_ok=True)  # a new VM has a new host key
             self.control_path.unlink(missing_ok=True)
             self.forwards_file.unlink(missing_ok=True)  # a new master has no forwards
+            self.proxy_errors.unlink(missing_ok=True)
             result = run_command(self.ssh_args("-o", "ControlMaster=yes", "-o", f"ControlPersist={PERSIST}",
-                                               "-f", "-N", LOGIN, proxy=True), OPEN_SECONDS)
+                                               "-f", "-N", LOGIN, proxy=True, proxy_errors=self.proxy_errors),
+                                 OPEN_SECONDS)
             if not result.ok or not self.master_up():
-                raise SchuColabError(f"cannot open an SSH connection to {self.name}: {last_line(result.output)}",
-                                     f"schu-colab doctor {self.name}")
+                raise open_error(self.name, result.returncode, result.output, _read_text(self.proxy_errors))
             self.opened = True
         probe = self._call(PROBE, CONTROL_SECONDS, echo=False)
         if probe.returncode != 0 or "schu-colab-ssh-ok" not in probe.stdout:
             raise SchuColabError(f"the SSH connection to {self.name} opened but does not run commands: "
-                                 f"{last_line(probe.stderr)}", f"schu-colab doctor {self.name}")
+                                 f"{last_line(probe.stderr) or 'no answer to the probe'}", f"schu-colab status {self.name}")
 
     def close(self) -> None:
         """End the master when this object opened it (safe to repeat)."""
@@ -319,25 +330,38 @@ class Session:
         from schu_colab import jobs
         return jobs.kill(self, id)
 
+    def distill(self, script: str, args: Sequence[str] = (), id: str | None = None) -> JobStatus:
+        """Sync the shipped distillation scripts and start ``script`` (``prune``, ``train``, ``evaluate`` or
+        ``benchmark``) with ``args`` as a detached job; see :func:`schu_colab.distill.start`."""
+        from schu_colab import distill
+        return distill.start(self, script, list(args), id)
+
+    def benchmark(self, args: Sequence[str], id: str | None = None) -> JobStatus:
+        """Sync the shipped benchmark script and start it with ``args`` (``--model``, ``--tasks``, ``--out`` ...) as
+        a detached job; see :func:`schu_colab.benchmark.start`."""
+        from schu_colab import benchmark
+        return benchmark.start(self, list(args), id)
+
     # -- services and port forwards (see :mod:`schu_colab.services`, :mod:`schu_colab.forwards`) --
 
     def serve(self, command: str | Sequence[str], port: int, name: str | None = None, cwd: str | None = None,
-              wait: float | None = None) -> Service:
+              wait: float | None = None, forward: bool = False, bind: str = LOCALHOST) -> Service:
         """Start ``command`` as the service ``name`` (default ``svc-<port>``) and wait until ``port`` answers
-        on the VM; see :func:`schu_colab.services.serve`."""
+        on the VM; with ``forward``, then forward it here on ``bind``. See :func:`schu_colab.services.serve`."""
         from schu_colab import services
-        return services.serve(self, command, port, name, cwd, wait)
+        return services.serve(self, command, port, name, cwd, wait, forward=forward, bind=bind)
 
     def services(self) -> list[Service]:
         """Every service started with :meth:`serve`, with its job state and whether its port answers now."""
         from schu_colab import services
         return services.services(self)
 
-    def forward(self, port: int, local: int | None = None) -> int:
-        """Forward ``127.0.0.1:local`` here to ``127.0.0.1:port`` on the VM over the master; return the local
-        port (default ``port``, or the next free one). It lives as long as the master."""
+    def forward(self, port: int, local: int | None = None, bind: str = LOCALHOST) -> int:
+        """Forward ``bind:local`` here to ``127.0.0.1:port`` on the VM over the master; return the local
+        port (default ``port``, or the next free one). ``bind`` is an IPv4 address of this computer or
+        ``0.0.0.0``; anything but loopback opens the port to other computers. It lives as long as the master."""
         from schu_colab import forwards
-        return forwards.forward(self, port, local)
+        return forwards.forward(self, port, local, bind)
 
     def unforward(self, port: int) -> int:
         """Remove the forward of VM port ``port``; return the local port it used."""
@@ -371,13 +395,42 @@ def end_master(name: str) -> bool:
     return True
 
 
+#: What ``colab ssh`` says when Colab refuses a second SSH connection to a runtime.
+ALREADY_CONNECTED = ("HTTP 429", "Already-active SSH session")
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def open_error(name: str, code: int, ssh_output: str, proxy_output: str) -> SchuColabError:
+    """The error for a master that did not open: the reason from ssh, else from the ``colab ssh`` ProxyCommand,
+    never empty; Colab's refusal of a second connection is explained."""
+    reason = last_line(proxy_output) or last_line(ssh_output)
+    if any(mark in proxy_output + ssh_output for mark in ALREADY_CONNECTED):
+        return SchuColabError(
+            f"cannot open an SSH connection to {name}: Colab refuses it because it counts another SSH connection to "
+            f"this runtime ({reason}). That connection may be open from another computer or another process here, "
+            "or it ended without Colab noticing; schu-colab cannot close it. Close the other connection if you find it, "
+            "or try again later",
+            f'ps -eo pid,etime,args | grep "[c]olab ssh --proxy-mode -s {name}"')
+    if not reason:
+        reason = f"ssh exited with code {code} and printed no reason"
+    return SchuColabError(f"cannot open an SSH connection to {name}: {reason}", f"schu-colab status {name}")
+
+
 def check_connection(name: str) -> doctor.Check:
     """The doctor check for session ``name``: connect and run :data:`PROBE`, timed. Leaves the master up."""
     start = time.monotonic()
     try:
         result = Session(name).run(PROBE, timeout=CONTROL_SECONDS)
     except SchuColabError as error:
-        return doctor.Check(f"ssh to {name}", False, error.message, error.next_command)
+        fix = error.next_command
+        return doctor.Check(f"ssh to {name}", False, error.message,
+                            f"schu-colab status {name}" if fix == f"schu-colab doctor {name}" else fix)
     if not result.ok:
         return doctor.Check(f"ssh to {name}", False, f"exit {result.exit}: {last_line(result.stderr)}",
                             f"schu-colab status {name}")
@@ -406,8 +459,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         "run", parents=[parent], help="run a command on a session over SSH", usage="schu-colab run NAME "
         "[--cwd DIR] [--timeout SECONDS] [--json] -- COMMAND...",
         description="Run COMMAND on the session NAME in /content (or --cwd), streaming its stdout and stderr; "
-                    "exit with its exit code. One word is a shell line ('ls | wc -l'); several words are "
-                    "quoted one by one.")
+                    "exit with its exit code: 3 when --cwd does not exist, 124 after --timeout (the remote command "
+                    "may go on running). One word is a shell line ('ls | wc -l'); several words are quoted one by one. "
+                    "When the connection drops, it reconnects once and runs COMMAND again.")
     run.add_argument("name", metavar="NAME")
     run.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     run.add_argument("--timeout", type=float, metavar="SECONDS",

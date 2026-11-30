@@ -5,12 +5,11 @@
 > package is `schu_colab`.
 
 schu-colab is an agent-first interface to Google Colab. It is a wrapper on top of Google's `colab`
-CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous steps did) and
-`tasklist.md` (the roadmap) before changing code.
+CLI (google-colab-cli) and never replaces it. Read `tasklist.md` (the roadmap) and the commit
+messages of the steps you build on (`git log`) before changing code.
 
 ## Fixed decisions
 - Linux only. Python >= 3.10.
-- SSH (through `colab ssh --proxy-mode`) is the only route to the VM; no `colab exec` route.
 - No auto-stop of any kind. schu-colab stops a session only when a `stop` command names it.
 - Every command that touches a session takes an explicit session name. Nothing creates or uses a
   session silently.
@@ -20,9 +19,12 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 ## Hard rules learned in schu-video-generator
 - **`colab ssh --proxy-mode -s NAME` creates a missing session** (and it is billed). Before any
   `colab ssh`, check that `colab sessions` lists NAME; if it does not, raise `SchuColabError`.
+- **SSH traffic does not count as kernel activity**: Colab can end a session used only over SSH.
+  The keepalive's `colab exec` ping (`keepalive.py`) keeps the kernel active.
 - **Tests never reach the real `colab`, `ssh`, `scp`, `rsync`, `ssh-keygen` or `~/.ssh`.**
-  `tests/conftest.py` refuses those programs and points `schu_colab.doctor.KEY` into `tmp_path`;
-  keep that guard covering every new module (add its key or socket paths there too).
+  `tests/conftest.py` refuses those programs and points `schu_colab.doctor.KEY`, the SSH sockets, the
+  ledger and the keepalive and colab-history folders into `tmp_path`; keep that guard covering every
+  new module (add its key, socket or state paths there too).
 - **ControlPath under 108 bytes**: a Unix socket path must fit in `sun_path` (108 bytes, the end
   byte included). Name the socket from a short hash of the session name.
 - **Never touch `~/.ssh/config` or `~/.ssh/known_hosts`.** Run ssh with `-F /dev/null`, options
@@ -48,12 +50,12 @@ CLI (google-colab-cli) and never replaces it. Read `HANDOFF.md` (what previous s
 - Names are precise and claim no more than the code checks (a check called "signed in" must
   really prove the sign-in works).
 - Comments only for what the code cannot say; no history in comments (that goes in commit
-  messages and `HANDOFF.md`).
+  messages).
 
 ## Tests
 - Add tests for everything you build. Keep them cheap and mocked: fake
   `run_command`/`find_program` in the module under test instead of running programs.
-- `.venv/bin/python -m pytest -q` runs everything, and stays under about 60 s (11-21 s at Step 9).
+- `.venv/bin/python -m pytest -q` runs everything, and stays under about 60 s.
   Tests that run a real local `bash`, `git` or `rsync` against `tmp_path` may take a few seconds
   each: they are the only proof of the VM-side scripts, so they stay in the default run. There is
   no `slow` marker; add one (and its deselection in `tests/conftest.py`) only when the whole run
@@ -84,13 +86,18 @@ python3 -m venv .venv
   shipped copy `src/schu_colab/data/AGENTS.md`). When you change a command it names, edit the
   shipped copy and copy it to `AGENTS.md`; `tests/test_guide.py` checks they are equal and that
   every `schu-colab ...` line in it parses.
-- Docs describe only what exists. Plans go to `tasklist.md`, history to `HANDOFF.md` and commit
-  messages. No "untested" sections, no "it used to be".
+- `README.md` is a front page with a size limit (`README_MAX_LINES`, `README_MAX_WORDS` in
+  `tests/test_guide.py`). Each kind of detail has one home: flags and defaults in the command's
+  `--help`; agent recipes in `AGENTS.md`; topic guides in `docs/`. A new command adds one row to the
+  README's command table; its detail goes to those homes.
+- The README has enforced size limits (`tests/test_guide.py`): do not raise them; move detail to `--help`,
+  `AGENTS.md` or `docs/` instead. `AGENTS.md` repeats only what an agent must act on.
+- Docs describe only what exists. Plans go to `tasklist.md`, history to commit messages. No
+  "untested" or "not run" notes, no "it used to be".
 - Write to the user in plain technical language: lead with the result, name the thing (module,
   function, command), quantify with units, say what you did not do, never "should work".
 
-## Handoff
-At the end of your step, append to `HANDOFF.md` a section `## Step N — <title>` with: what was
-built, files touched, public interfaces added or changed, decisions and deviations (and why),
-known gaps for later steps, how to test. Tick your step in `tasklist.md` (`[x]` done, `[~]`
-partial with a note) in the same commit.
+## End of a step
+The commit message is the record of the step: its body says what was built, the public interfaces
+added or changed, and the decisions and deviations (and why). Tick your step in `tasklist.md`
+(`[x]` done, `[~]` partial with a note) in the same commit.

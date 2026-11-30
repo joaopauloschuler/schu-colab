@@ -1,0 +1,6 @@
+# The SmolLM2-135M distillation test: `schu-colab setup NAME recipes/distill-smollm2-135m.yaml`, then
+# `schu-colab distill NAME prune -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k ...`.
+description: SmolLM2-135M-Instruct in /content/models/ and the FineTome-100k chat dataset in /content/data/, for schu-colab distill.
+hf:
+  - {repo: HuggingFaceTB/SmolLM2-135M-Instruct, dest: /content/models/}
+  - {repo: mlabonne/FineTome-100k, type: dataset, dest: /content/data/}

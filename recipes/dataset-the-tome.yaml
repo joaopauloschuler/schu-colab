@@ -1,0 +1,6 @@
+# A ShareGPT dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-the-tome.yaml`,
+# then `--data /content/data/The-Tome --max-rows N` in prune, train and evaluate. The one jsonl file is
+# large: with --max-rows only its first N rows are read.
+description: arcee-ai/The-Tome (one jsonl file, a conversations column of {from, value}) in /content/data/The-Tome/, for schu-colab distill.
+hf:
+  - {repo: arcee-ai/The-Tome, type: dataset, file: the_tome.jsonl, dest: /content/data/The-Tome/}

@@ -1,7 +1,8 @@
 # schu-colab for agents
 
-schu-colab drives Google Colab VMs from this computer: sessions, commands over SSH, files, detached
-jobs, services with port forwards, setup recipes, and a cost ledger. It wraps Google's `colab` CLI.
+schu-colab drives Google Colab VMs from the local computer (the one where schu-colab runs):
+sessions, commands over SSH, files, detached jobs, services with port forwards, setup recipes, and a
+cost ledger. It wraps Google's `colab` CLI.
 
 ## Install
 
@@ -10,7 +11,7 @@ pip install -e ~/app/schu-colab     # or the path of your schu-colab checkout
 schu-colab guide                    # prints this page
 ```
 
-## Check this computer
+## Check the local computer
 
 ```bash
 schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has a fix line
@@ -20,11 +21,15 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
 
 - **Name every session yourself** (`new NAME`); every command takes NAME. Nothing picks one for you.
 - **Nothing stops by itself. You stop what you start** (`schu-colab stop NAME`), also after an error.
-- **GPU sessions bill** (L4 about 1.9 units/h). A CPU High-RAM session is cheap (0.26 units/h);
-  use it for any work that needs no GPU.
-- **An L4 is not always free.** `new` retries an HTTP 503 four times, which can take 17 minutes,
-  then fails; retry later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
+- **GPU sessions bill** (`schu-colab list` shows each session's rate). Use a CPU High-RAM session
+  for any work that needs no GPU.
+- **An L4 is not always free.** On HTTP 503 `new` tries up to 4 times (pauses of 30, 60 and 120 s),
+  then fails; try later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
+- **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
+  GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
+  most `--hours`, default 8). **It keeps the session billing**:
+  end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - Every error prints `next:` with the command to run next.
 
@@ -39,9 +44,10 @@ schu-colab run cpu1 --timeout 3600 -- python3 script.py
 schu-colab stop cpu1
 ```
 
-(b) An L4 with ComfyUI served and forwarded to `127.0.0.1:8188` here:
+(b) An L4 with ComfyUI served and forwarded to `127.0.0.1:8188` on the local computer:
 
 ```bash
+schu-colab presets                                  # the shipped presets, their options, what they install
 schu-colab new gpu1 --gpu L4
 printf 'hf:\n  - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}\n' > models.yaml
 schu-colab setup gpu1 --preset comfyui --preset gpu-webgl models.yaml
@@ -50,8 +56,26 @@ schu-colab forward gpu1 8188
 curl -s http://127.0.0.1:8188/system_stats
 ```
 
-On a CPU session add `--cpu` to ComfyUI's command. A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
-(`{repo, file, dest}`) and `run`; done items are skipped the next time.
+`forward NAME PORT --bind 0.0.0.0` (or `serve ... --bind ADDRESS`) lets other computers on the network
+open the service through the local computer: the port is then unprotected (ComfyUI has no login), the
+command prints a warning and the URLs, and `forward NAME PORT --cancel` undoes it. Use it only when
+the user asks for it; docs/comfyui-from-another-computer.md walks through it, a VirtualBox NAT guest
+included. On a CPU session add `--cpu` to ComfyUI's command.
+
+A recipe file has the keys `apt`, `pip`, `git` (`{url, dest, ref, requirements}`), `hf`
+(`{repo, file, dest, type}`: an ungated model or `type: dataset`; without `file` the whole repo; an
+optional `dest` gets a link), `url` (`{url, dest, sha256, extract}`: an https archive checked with sha256 and
+unpacked into `dest`) and `run`, an optional one-line `description` and `apt_recommends: true` (install
+its apt packages with their recommended ones); done items are skipped the next time.
+docs/recipes.md is the full reference.
+`schu-colab setup cpu1 --preset lazarus` installs Free Pascal (`fpc`), Lazarus (`lazbuild`), git-lfs,
+subversion, zip and unzip from Ubuntu's apt packages, with their recommended packages (`gdb` among them).
+`schu-colab setup gpu1 --preset unsloth` (a GPU session) installs Unsloth for LLM fine-tuning as its
+official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsloth install-kernels`). It
+replaces the image's transformers, huggingface_hub and datasets with the versions Unsloth's notebooks
+pin (these win over a recipe's pip items) and downloads no model.
+`schu-colab setup gpu1 --preset lm-eval` installs the lm-evaluation-harness for `schu-colab benchmark NAME`
+under pip constraints that keep every package of the image (torch, transformers, datasets among them).
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 
@@ -65,18 +89,86 @@ schu-colab pull gpu1 /content/proj/out ./out
 
 A job survives a dropped connection; `job status`, `job list`, `job kill` work on it.
 
-(d) Stop and check the cost:
+(d) Keep an L4 between experiments, then end the keepalive:
 
 ```bash
-schu-colab stop gpu1                                # also ends its SSH master and forwards
+schu-colab keepalive gpu1 --hours 4                  # background; prints the rate and the most units it can cost
+schu-colab keepalive gpu1 --status                   # running or not, and its last log line (ok rtt=..., gone, ...)
+schu-colab keepalive gpu1 --stop                     # the session keeps running until `stop gpu1`
+```
+
+(e) Stop and check the cost:
+
+```bash
+schu-colab stop gpu1                                # also ends its keepalive, SSH master and forwards
 schu-colab cost gpu1                                # hours, units, account balance
 schu-colab list                                     # "no sessions" when nothing is left
 ```
 
+(f) Distil a small language model (below 1B parameters): prune some of its layers, train the shorter
+model to reproduce the original, and compare them on held-out rows:
+
+```bash
+schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml
+schu-colab distill gpu1 prune -- --help              # the script's arguments (also train, evaluate)
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/FineTome-100k --out /content/students/smol-pruned
+schu-colab distill gpu1 train --id train1 -- --teacher /content/models/SmolLM2-135M-Instruct --student /content/students/smol-pruned --data /content/data/FineTome-100k --out /content/students/smol-distilled --minutes 10
+schu-colab job wait gpu1 train1 --timeout 540        # repeat until it ends; job logs gpu1 train1 shows progress
+schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --data /content/data/FineTome-100k --out /content/students/eval.json
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data hf:HuggingFaceTB/smol-smoltalk --max-rows 20000 --out /content/students/smol-hub-pruned
+```
+
+- Give all three scripts the same `--data`, layout and `--max-rows N`, so they hold out the same rows. `train` and `evaluate` refuse a model whose report records another dataset or none; prune it again.
+- `--choose greedy` drops one layer per round and needs a stop rule: `--max-drops N`, `--max-loss X` or `--max-loss-ratio R`.
+- Qwen3, from `recipes/distill-qwen3-0.6b.yaml`, takes `--template-arg enable_thinking=false` in all three scripts.
+- `recipes/dataset-*.yaml` each download one dataset to `/content/data/`; docs/distill.md lists them and their layouts.
+- `--data hf:OWNER/REPO[/SUBFOLDER]` reads a public ungated dataset without downloading it and needs `--max-rows N`; a read too large is refused: give a lower N or a SUBFOLDER.
+- After a `job kill` or a crash, the same `distill ... train` line with `--resume` continues from `OUT/checkpoints/`.
+- `schu-colab sync gpu1 ckpt /content/students/smol-distilled/checkpoints --back` keeps the checkpoints if the VM is lost.
+- The reports are `OUT/prune.json`, `OUT/train.json` and `evaluate`'s `--out` on the VM: `pull` them.
+
+docs/distill.md in the schu-colab checkout is the full guide.
+
+(g) Benchmark language models on lm-evaluation-harness tasks:
+
+```bash
+schu-colab setup gpu1 --preset lm-eval
+schu-colab benchmark gpu1 --id bench1 -- --model HuggingFaceTB/SmolLM2-135M --tasks quick --out /content/bench/smollm2.json
+schu-colab job wait gpu1 bench1 --timeout 540        # repeat until it ends
+schu-colab pull gpu1 /content/bench/smollm2.json
+schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --tasks arc_easy,piqa --out /content/students/bench.json
+```
+
+- `--model` is a folder on the VM or a public ungated Hugging Face repo id; repeat it to compare every later model with the first.
+- Gated, private or unknown repos and task datasets, adapters and `@REV` suffixes are refused before any model loads.
+- A model that ships its own code needs `--trust-remote-code`; that code then runs on the VM.
+- `--limit N` is a quick check only; leave it out for real scores.
+
+docs/benchmarks.md in the schu-colab checkout is the full guide.
+
+(h) Save what ran on a session and run it again. schu-colab logs every command that changes a session:
+
+```bash
+schu-colab log gpu1                                  # the steps of its latest run (--run N for an older one)
+schu-colab log gpu1 --save exp.yaml                  # steps that succeeded; .sh writes a shell script instead
+schu-colab replay exp.yaml gpu2 --dry-run            # the steps and warnings; nothing runs
+schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay never creates a session
+```
+
+- Command lines may contain secrets: check a saved file before sharing it.
+- A replay file is code: replay only files you trust; `--dry-run` lists the commands and the local files they read.
+- `replay` refuses a job `--id` the session already has unless `--new-ids`.
+- The first failing step stops the replay, which names `--from N` to go on.
+- `log gpu1 --save exp.py` writes a Python script that runs the steps inside any Colab VM without schu-colab
+  (`python exp.py [--from N]` there, or a notebook cell); see docs/replay.md for what it cannot carry.
+- A replay runs the same commands; the Colab image, Hub content not pinned to a commit and GPU arithmetic can differ.
+
+docs/replay.md in the schu-colab checkout is the full guide.
+
 ## Python API
 
 ```python
-from schu_colab import Session, cost, load_recipe, new_session, preset, stop_session
+from schu_colab import Session, cost, load_recipe, new_session, preset, start_keepalive, stop_keepalive, stop_session
 
 new_session("gpu1", "L4")
 with Session("gpu1") as s:
@@ -85,7 +177,8 @@ with Session("gpu1") as s:
     s.job_start("python3 run.py", cwd="/content/proj", id="work")
     print(s.job_wait("work").exit_code, s.run("nvidia-smi -L").stdout)
     s.pull("/content/proj/out", "out")
-stop_session("gpu1")
+start_keepalive("gpu1", hours=2)        # between experiments; stop_keepalive("gpu1") ends it
+stop_session("gpu1")                    # also ends the keepalive
 print(cost("gpu1").total_units)
 ```
 

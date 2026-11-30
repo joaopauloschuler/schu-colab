@@ -240,8 +240,12 @@ def _run_cost(args: argparse.Namespace) -> dict[str, Any]:
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab cost``."""
     command = subparsers.add_parser("cost", parents=[parent], help="hours and compute units per session (only reads)",
-                                    description="Hours and compute units of the sessions schu-colab created, from its "
-                                                "ledger and `colab sessions`, plus the balance from `colab usage`.")
+                                    description="Hours and compute units per session, from schu-colab's ledger and "
+                                                "`colab sessions`, plus the balance from `colab usage`. A "
+                                                "listed session schu-colab did not create shows as 'unknown start', "
+                                                "without hours. One it created and never stopped, which Colab no longer "
+                                                "lists, shows as 'ended by Colab (time unknown)' and counts up to the "
+                                                "last time schu-colab saw it.")
     command.add_argument("name", metavar="NAME", nargs="?", help="only this session")
     command.add_argument("--since", metavar="DATE", help="count from this date or time (ISO; local time without a zone)")
     command.set_defaults(handler=_run_cost, render=format_report)

@@ -1,219 +1,131 @@
 # schu-colab
 
-An agent-first command line and Python interface to Google Colab, for AI agents. It is a wrapper
-on top of Google's `colab` CLI (google-colab-cli), which must be installed and signed in. Linux
-only, Python >= 3.10; PyYAML (for setup recipes) is the one runtime dependency.
+An agent-first command line and Python interface to Google Colab. It wraps Google's `colab` CLI
+(google-colab-cli), which must be installed and signed in. Linux only; Python >= 3.10.
+"The local computer" is the computer that runs schu-colab; "the VM" is the Colab machine it controls.
 
-**Agents: read [`AGENTS.md`](AGENTS.md) first** (also printed by `schu-colab guide`): the rules
-and short recipes for a CPU session, an L4 with ComfyUI, detached jobs, and stopping. This README is
-the full reference of every command.
+**Agents: read [`AGENTS.md`](AGENTS.md) first**, also printed by `schu-colab guide`: the rules and
+short recipes for each kind of work.
 
-## Install
+## Rules
+
+- A session bills from `new` until `schu-colab stop NAME`; schu-colab never stops it by itself.
+- Every command that touches a session takes an explicit NAME; only `new` creates a session.
+- `colab ssh` creates a missing session, which bills. schu-colab's own commands check that `colab sessions` lists
+  NAME first; the line `schu-colab ssh NAME` prints does not, so run it only while `schu-colab list` shows NAME.
+- Colab can end a session used only over SSH. `schu-colab keepalive NAME` keeps the kernel active for up to
+  `--hours`, and the session bills meanwhile; `keepalive NAME --stop` or `stop NAME` ends it.
+- No Hugging Face token is used; only ungated Hugging Face files are downloaded.
+- Commands that change a session are recorded in a local log in a private folder. Command lines may hold
+  secrets: check a saved file before sharing it.
+- A replay file is code: replay only files you trust.
+
+## Install and check
 
 ```bash
 pip install -e .
+schu-colab doctor          # colab CLI, sign-in, SSH key, ssh/rsync; a fix line under each failure
 ```
 
-## Check this computer
+## Quick start
 
 ```bash
-schu-colab doctor          # text report: ok/FAIL per check, a fix line under each failure
-schu-colab --json doctor   # the same report as one JSON document
+schu-colab new gpu1 --gpu L4
+schu-colab push gpu1 ./proj /content/proj
+schu-colab run gpu1 --cwd /content/proj -- nvidia-smi -L
+schu-colab job start gpu1 --cwd /content/proj --id work -- python3 run.py
+schu-colab job wait gpu1 work
+schu-colab pull gpu1 /content/proj/out ./out
+schu-colab stop gpu1
+schu-colab cost gpu1
 ```
 
-`doctor` checks that the `colab` CLI is on PATH (and its version), that `colab sessions` works
-(signed in), that the SSH key `~/.ssh/colab_ed25519` exists, and that `ssh`, `rsync` and
-`ssh-keygen` are on PATH. It only lists sessions; it never creates one.
+## Commands
 
-## Sessions
+| command | what it does |
+|---|---|
+| `doctor [NAME]` | checks the local computer, and the SSH connection to NAME |
+| `guide` | prints `AGENTS.md` |
+| `new NAME --gpu L4\|G4\|T4\|A100\|H100\|CPU [--high-mem]` | creates a session, retried while Colab has no capacity |
+| `list` | lists sessions with hardware, rate and units so far |
+| `status NAME` | shows one session |
+| `stop NAME` | stops exactly NAME, with its keepalive, SSH connection and forwards |
+| `keepalive NAME` | keeps the kernel active from the local computer; `--status`, `--stop` |
+| `cost [NAME]` | hours and compute units per session, the total and the balance |
+| `run NAME -- COMMAND` | runs a command over SSH and exits with its exit code |
+| `ssh NAME` | prints the ssh command line for NAME |
+| `push NAME LOCAL [REMOTE]` | copies a file or folder to the VM |
+| `pull NAME REMOTE [LOCAL]` | copies a file or folder from the VM |
+| `sync NAME LOCAL_DIR REMOTE_DIR` | sends what changed, or copies back with `--back` |
+| `job start\|status\|list\|logs\|wait\|kill NAME` | detached jobs that survive a dropped connection |
+| `serve NAME --port PORT -- COMMAND` | starts a server as a job and waits until its port answers |
+| `services NAME` | lists the servers started with `serve` |
+| `forward NAME PORT` | forwards a VM port to the local computer; `--cancel`; `forward NAME --list` |
+| `setup NAME [RECIPE.yaml ...] [--preset P]` | installs a machine from recipes and presets |
+| `presets [PRESET]` | describes the shipped presets |
+| `distill NAME SCRIPT -- ARGS` | prunes, trains and evaluates small language models |
+| `benchmark NAME -- ARGS` | scores language models on lm-evaluation-harness tasks |
+| `log [NAME]` | shows the command log; `--save` writes a run to a file (YAML, shell or Python) |
+| `replay FILE NAME` | runs a saved run on an existing session |
+
+Each command has `--help` with its flags and defaults.
+
+## Reaching a service from another computer
+
+A forward listens on 127.0.0.1, so only the local computer opens it. `--bind` lets other computers on the
+network open it through the local computer:
 
 ```bash
-schu-colab new NAME --gpu L4|G4|T4|A100|H100|CPU [--high-mem] [--reuse]
-schu-colab list            # name, hardware, shape, units/h (~ approximate), hours and units so far; ⚠ marks GPU sessions
-schu-colab status NAME
-schu-colab stop NAME       # stops exactly NAME, then checks `colab sessions` no longer lists it
+schu-colab forward gpu1 8188 --bind 0.0.0.0        # every IPv4 address of the local computer
+schu-colab forward gpu1 8188 --cancel              # closes the port again
 ```
 
-`new` is the only command that creates a session. It refuses a NAME that already exists unless
-`--reuse` is given, and retries `colab new` up to 4 times (30, 60, 120 s apart) when Colab has no
-capacity (HTTP 503). `--high-mem` is ignored for L4, which has one shape. The same functions are in
-Python: `schu_colab.new_session`, `list_sessions`, `session_status`, `stop_session` (sessions
-come back as `SessionInfo`).
+**The port is then unprotected.** ComfyUI has no login, so anyone who reaches it can run code on the VM and
+spend your compute units: use `--bind` only on a network you trust and only while needed. `serve ... --bind
+ADDRESS` does the same once the service answers.
+[docs/comfyui-from-another-computer.md](docs/comfyui-from-another-computer.md) walks through it.
 
-## Cost
+## Setup recipes
 
-```bash
-schu-colab cost [NAME] [--since DATE]   # hours and compute units per session, the total, and the balance
-```
-
-schu-colab keeps a ledger, `~/.local/share/schu-colab/ledger.jsonl` (`$XDG_DATA_HOME` if set), one
-JSON line per event: `new` (name, hardware, shape, endpoint, time), `stop`, `seen` (Colab listed the
-session or a command ran on it; at most once a minute per session) and `job` (a job seen ending: id,
-seconds). Lines are appended under a file lock, so parallel commands are safe.
-
-`cost` gives each session's hours (from `new` to `stop`, or to now while `colab sessions` lists it)
-times its units/h (the `list` table; `~` marks an approximate rate), the jobs seen ending on it, the
-total, and the account balance and current rate from `colab usage`. A listed session schu-colab did
-not create is shown as "unknown start", without hours. A session schu-colab created but never stopped,
-which Colab no longer lists, is "ended by Colab (time unknown)" and counts up to the last time
-schu-colab saw it alive. `--since` (ISO date or time, local time without a zone) counts only from
-then. `list` shows the hours and units so far of the sessions schu-colab created. The ledger only
-records; nothing stops a session but `stop NAME`. In Python: `schu_colab.cost(name=None, since=None)
--> CostReport`.
-
-## Commands over SSH
-
-```bash
-schu-colab run NAME [--cwd DIR] [--timeout SECONDS] -- COMMAND...
-schu-colab ssh NAME        # prints the ssh command line (ProxyCommand, ControlPath); opens no shell
-schu-colab doctor NAME     # the checks above, plus an SSH connection to NAME
-```
-
-`run` runs COMMAND on the VM in `/content` (or `--cwd`), streams its stdout and stderr, and exits
-with its exit code (3 when `--cwd` does not exist, 124 after `--timeout`, default 600 s; the remote
-command may keep running after a timeout). One word after `--` is a shell line (`'ls | wc -l'`);
-several words are quoted one by one. `--json` prints `{exit, stdout, stderr, seconds}`. Calls may
-run in parallel.
-
-The connection is `ssh -F /dev/null` through `colab ssh --proxy-mode`, with one held master per
-session (it ends after 20 minutes idle, or when `stop` names the session). It is opened only after
-`colab sessions` lists NAME, because `colab ssh` creates a missing session. The key is
-`~/.ssh/colab_ed25519` (created with `ssh-keygen` when missing); the socket and a per-session
-known_hosts file are in `~/.cache/schu-colab/ssh/`. `~/.ssh/config` and `~/.ssh/known_hosts` are
-never read or written. A call whose connection dropped reconnects once and runs again.
-
-In Python:
-
-```python
-from schu_colab import Session
-
-with Session("NAME") as session:          # close() ends the master if this object opened it
-    result = session.run("nproc", cwd="/content", timeout=60)
-    print(result.exit, result.stdout, result.stderr, result.seconds)
-```
-
-## Files
-
-```bash
-schu-colab push NAME LOCAL [REMOTE] [--sha256 | --no-sha256]   # REMOTE default /content/<basename>
-schu-colab pull NAME REMOTE [LOCAL] [--sha256 | --no-sha256]   # LOCAL default ./<basename>
-schu-colab sync NAME LOCAL_DIR REMOTE_DIR [--delete] [--protect PATTERN]... [--exclude PATTERN]... [--sha256]
-schu-colab sync NAME LOCAL_DIR REMOTE_DIR --back [--exclude PATTERN]... [--sha256]
-```
-
-All three are `rsync -rlptz -s` over the session's SSH master (opened as for `run`); an unchanged
-file is not sent again. A relative REMOTE is under `/content`. A folder's contents land in the
-target folder; a file lands at the target path, or inside it when the target is a folder.
-`--sha256` hashes every file of the copy on both sides afterwards; it is on by default for a file
-and off for a folder (`--no-sha256` / `--sha256` override). A mismatch exits 1.
-
-`sync` sends new and changed files and deletes nothing unless `--delete` (then what is gone here
-is deleted there). `--protect PATTERN` paths are never deleted or overwritten on the VM;
-`--exclude PATTERN` paths are neither sent nor deleted. Patterns are rsync patterns (`keep/**`,
-`*.ckpt`, `/top-only`). `--back` copies REMOTE_DIR here instead, with `--update` (a newer file here
-is kept); it never deletes here and takes neither `--delete` nor `--protect`.
-
-`--json` prints `{direction, source, target, kind, files, bytes, seconds, mb_per_s, moved,
-deleted, sha256: {ok, checked, mismatched, seconds} | null}`; `seconds` is the whole command.
-Measured: about 3.5 MB/s each way on a CPU session (2.2 up, 3.2 down on an L4 in
-schu-video-generator). In Python: `Session(NAME).push(local, remote=None, sha256=None)`,
-`.pull(remote, local=None, sha256=None)`, `.sync(local_dir, remote_dir, delete=False, protect=(),
-exclude=(), back=False, sha256=False)`, each returning a `Transfer` (`.ok`, `.files`, `.bytes`,
-`.deleted`, `.checksum`, `.as_dict()`).
-
-## Detached jobs
-
-```bash
-schu-colab job start NAME [--cwd DIR] [--id ID] -- COMMAND...   # prints the job id (default HHMMSS-xxxx)
-schu-colab job status NAME ID          # running | done (exit code) | starting | lost | gone, and the run time
-schu-colab job list NAME               # every job on the session, oldest first
-schu-colab job logs NAME ID [--from OFFSET] [--follow]
-schu-colab job wait NAME ID [--timeout SECONDS]   # exits with the job's exit code; 124 on timeout
-schu-colab job kill NAME ID            # TERM to the job's process group, KILL after 5 s
-```
-
-A job is a shell command started with `setsid nohup`, every fd redirected, so it keeps running when
-the SSH connection drops and `start` returns at once (0.7 s on a held master). Each job has a
-folder `/content/.schu-colab/jobs/<id>/` on the VM with `cmd`, `pid` (its process group), `log`
-(stdout and stderr), `started`/`ended` (epoch seconds) and `exit` (written when it ends). `status`
-exits 1 for a job that is gone; `lost` means it ended without an exit code (its watcher was killed).
-`logs --json` gives `{text, offset, next_offset, size, done, complete}`: pass `next_offset` as `--from`
-next time to read only what is new (at most 4 MB per call). `--follow` prints the log until the job
-ends. `wait` polls (0.5 s growing to 5 s) and, under `--json`, says `timed_out`. A killed job's exit
-code is 143 (TERM) or 137 (KILL), with `killed: true`.
-Starting the same command under an id whose job still runs returns that job (a start retried
-after a dropped connection is safe); another command under a taken id is refused.
-
-In Python: `Session(NAME).job_start(command, cwd=None, id=None)`, `.job_status(id)`, `.jobs()`,
-`.job_wait(id, timeout=None)`, `.job_kill(id)` return a `JobStatus` (`.id`, `.state`, `.exit_code`, `.pid`,
-`.seconds`, `.cmd`, `.running`); `.job_logs(id, offset=0)` returns a `LogChunk` (`.text`, `.next_offset`,
-`.complete`).
-
-## Services and port forwards
-
-```bash
-schu-colab serve NAME --port PORT [--name SVC] [--cwd DIR] [--wait SECONDS] -- COMMAND...
-schu-colab services NAME               # each service: port, job state, answers now, local forward
-schu-colab forward NAME PORT [--local L]   # 127.0.0.1:L here -> 127.0.0.1:PORT on the VM
-schu-colab forward NAME PORT --cancel
-schu-colab forward NAME --list
-```
-
-`serve` starts COMMAND as a detached job whose id is the service name (default `svc-PORT`), then
-polls (0.5 s growing to 2 s, one ssh call each) until `127.0.0.1:PORT` on the VM accepts a TCP
-connection, and prints the time that took. A job that ends first fails with its last 20 log lines;
-a port still silent after `--wait` (default 300 s) fails and leaves the job running (`job logs`,
-`job kill` work on it). Serving the same command again while it runs only waits for the port.
-
-`forward` adds `-L 127.0.0.1:L:127.0.0.1:PORT` to the session's held SSH master (`ssh -O forward`).
-L defaults to PORT, or the next free port here when PORT is taken; the local side binds only to
-127.0.0.1. The forward lives as long as the master: `stop` ends it, and the master ends by itself
-after 20 minutes with no ssh call and no open forwarded connection (a listening forward alone does
-not keep it up). `--list` reads a small record next to the master's known_hosts file.
-
-In Python: `Session(NAME).serve(command, port, name=None, cwd=None, wait=None)` and `.services()`
-return `Service` (`.name`, `.port`, `.answers`, `.job`, `.seconds`, `.local`); `.forward(port,
-local=None)` returns the local port, `.unforward(port)` the local port it removed, `.forwards()` a
-list of `Forward(local, remote)`.
-
-## Setting up a machine from a recipe
-
-```bash
-schu-colab setup NAME RECIPE.yaml [RECIPE.yaml ...] [--only SECTION]... [--force]
-schu-colab setup NAME --preset comfyui [--nodes OWNER/REPO[@REF],...] --preset gpu-webgl models.yaml
-```
-
-A recipe is a short YAML file (every key optional, any other key an error; see `recipes/example.yaml`):
+A recipe is a short YAML file; every key is optional:
 
 ```yaml
 apt: [ffmpeg]
 pip: ["huggingface_hub[hf_xet]"]
-git:
-  - {url: https://github.com/OWNER/REPO, dest: /content/REPO, ref: main, requirements: true}
-hf:   # ungated Hugging Face files, no token
+hf:
   - {repo: Comfy-Org/Qwen-Image, file: split_files/vae/qwen_image_vae.safetensors, dest: /content/ComfyUI/models/vae/}
 run:
   - ls -laL /content/ComfyUI/models/vae
 ```
 
-`setup` sends one bash script and runs it as the detached job `setup-<recipe names>` (presets
-first, then the files; an identical item appears once). The `hf` downloads run in the background
-while `apt`, `pip` and `git` run; then the `run` lines run in order (none after a failure). A
-`git` item with `requirements: true` installs `DEST/requirements.txt` without its torch lines
-(Colab's torch is kept); a folder that already holds files gets the clone around them. An `hf` file
-goes to `/content/hf/<repo>/<file>` and `dest` (a folder) gets a symlink to it; the item fails
-unless `https://huggingface.co/api/models/<repo>` says `"gated": false`, and downloads run with
-every token variable removed (`hf download`, xet transfer).
+Presets: `comfyui`, `gpu-webgl`, `lazarus`, `unsloth` and `lm-eval`; `schu-colab presets` describes them.
+[docs/recipes.md](docs/recipes.md) is the full reference.
 
-Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT`; `setup` prints those lines
-as they come (`job logs --from`) and ends with a table of each item's start offset and seconds. A
-finished item leaves a marker in `/content/.schu-colab/setup/` (a hash of the item), so the same
-command again skips what is done (a `git` or `hf` item also needs its clone or file still there);
-`--force` runs everything again; `--only hf` applies one section. A failed setup exits 1 and shows
-the last log lines. Presets: `comfyui` (ComfyUI in `/content/ComfyUI` and the `--nodes` in its
-`custom_nodes/`, each with its requirements) and `gpu-webgl` (the NVIDIA Vulkan and EGL vendor
-files, so Chromium renders WebGL on the GPU; nothing to do without `nvidia-smi`). In Python:
-`Session(NAME).setup([preset("comfyui"), load_recipe("models.yaml")])` returns a `SetupReport`.
+## Distilling, benchmarks, log and replay
 
-Every command accepts `--json` and prints one JSON document. Every error ends with the next
-command to run. `schu-colab --version` prints the version.
+[docs/distill.md](docs/distill.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/replay.md](docs/replay.md).
+
+## Files on the local computer
+
+| path | holds |
+|---|---|
+| `~/.ssh/colab_ed25519` | the SSH key, created with `ssh-keygen` when missing |
+| `~/.cache/schu-colab/ssh/` | the SSH sockets and schu-colab's own known_hosts files |
+| `~/.local/share/schu-colab/ledger.jsonl` | the ledger of sessions and jobs that `cost` reads |
+| `~/.local/share/schu-colab/log/` | the command log and `blobs/`, the copies of small files |
+| `~/.cache/schu-colab/keepalive/` | each keepalive's log and state |
+
+`$XDG_DATA_HOME` replaces `~/.local/share` when set. ssh runs with `-F /dev/null`; `~/.ssh/config` and `~/.ssh/known_hosts` are never read or written.
+
+## Python and JSON
+
+```python
+from schu_colab import Session
+
+with Session("gpu1") as session:
+    result = session.run("nproc", cwd="/content", timeout=60)
+    print(result.exit, result.stdout)
+```
+
+`help(schu_colab)` describes the Python API. Every command takes `--json` and prints one JSON document with an
+`ok` key; an error is `{"ok": false, "error": ..., "next": ...}`, where `next` is the command to run next.

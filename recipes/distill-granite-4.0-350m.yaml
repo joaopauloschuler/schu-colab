@@ -1,0 +1,6 @@
+# The Granite-4.0-350M distillation test: `schu-colab setup NAME recipes/distill-granite-4.0-350m.yaml`, then
+# `schu-colab distill NAME prune -- --model /content/models/granite-4.0-350m --data /content/data/FineTome-100k ...`.
+description: granite-4.0-350m in /content/models/ and the FineTome-100k chat dataset in /content/data/, for schu-colab distill.
+hf:
+  - {repo: ibm-granite/granite-4.0-350m, dest: /content/models/}
+  - {repo: mlabonne/FineTome-100k, type: dataset, dest: /content/data/}

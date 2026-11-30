@@ -339,9 +339,11 @@ def start(session: Session, command: str | Sequence[str], cwd: str | None = None
     an id whose job still runs returns that job (so a retried start is safe); another command under
     a taken id raises :class:`SchuColabError`.
     """
+    from schu_colab import steplog  # the command log notes the job as soon as it runs
     job_id = check_id(job_id) if job_id else new_id()
-    run_script(session, start_script(job_id, command_line(command), JOBS_DIR, files), f"starting job {job_id}",
-               cwd or DEFAULT_CWD)
+    line = command_line(command)
+    run_script(session, start_script(job_id, line, JOBS_DIR, files), f"starting job {job_id}", cwd or DEFAULT_CWD)
+    steplog.job_started(job_id, line)
     return status(session, job_id)
 
 
@@ -481,6 +483,8 @@ def _run_logs(args: argparse.Namespace) -> dict[str, Any]:
     chunk = logs(session, args.id, args.offset)
     if not args.json:
         _write(chunk.text)
+        if chunk.next_offset < chunk.size:
+            print(f"next: schu-colab job logs {args.name} {args.id} --from {chunk.next_offset}", file=sys.stderr)
     return {"command": "job logs", "ok": True, "session": args.name, **chunk.as_dict()}
 
 
@@ -525,12 +529,13 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
 
     start_parser = verb("start", "start a command detached; print its id",
                         "Start COMMAND detached on the session NAME in /content (or --cwd) and print the job id. "
-                        "One word is a shell line; several words are quoted one by one.")
+                        "One word is a shell line; several words are quoted one by one. The same command under the id of a running "
+                        "job returns that job; another command under a taken id is refused.")
     start_parser.usage = "schu-colab job start NAME [--cwd DIR] [--id ID] [--json] -- COMMAND..."
     start_parser.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     start_parser.add_argument("--id", metavar="ID", help="the job id (default: HHMMSS-xxxx)")
     start_parser.set_defaults(handler=_run_start, render=lambda result: result["id"], takes_command=True)
-    status_parser = verb("status", "running, done (exit code) or gone, with the run time",
+    status_parser = verb("status", "running, done (exit code), starting, lost or gone, with the run time",
                          "Print the state of job ID: running, done (with its exit code), starting, lost (ended "
                          "without an exit code) or gone (no folder; exit 1), and its run time.")
     status_parser.add_argument("id", metavar="ID")
@@ -538,8 +543,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     list_parser = verb("list", "every job on a session", "List every job on the session NAME, oldest first.")
     list_parser.set_defaults(handler=_run_list, render=_render_list)
     logs_parser = verb("logs", "print a job's log (from a byte offset; --follow)",
-                       "Print the log of job ID from byte --from (default 0). --json gives next_offset: pass it "
-                       "as --from next time to read only what is new. --follow streams until the job ends.")
+                       f"Print the log of job ID from byte --from (default 0), at most {LOG_CHUNK // (1024 * 1024)} MiB "
+                       "per call; when more remains, the next offset is printed on stderr (--json: next_offset), and "
+                       "--from NEXT_OFFSET reads on from there. --follow reads everything and streams until the job "
+                       "ends.")
     logs_parser.add_argument("id", metavar="ID")
     logs_parser.add_argument("--from", dest="offset", type=int, default=0, metavar="OFFSET",
                              help="the byte offset to start at")

@@ -1,0 +1,5 @@
+# A plain-text dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-tinystories4pascaltxt.yaml`,
+# then `--data /content/data/TinyStories4PascalTxt --max-rows N` in prune, train and evaluate.
+description: schuler/TinyStories4PascalTxt (one zipped text file, one story per line) in /content/data/TinyStories4PascalTxt/, for schu-colab distill.
+hf:
+  - {repo: schuler/TinyStories4PascalTxt, type: dataset, file: tinystories.txt.zip, dest: /content/data/TinyStories4PascalTxt/}

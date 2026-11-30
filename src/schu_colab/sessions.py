@@ -102,7 +102,8 @@ def parse_sessions(text: str) -> list[SessionInfo]:
     return sessions
 
 
-def _colab() -> str:
+def colab_program() -> str:
+    """The full path of the colab CLI; raises :class:`SchuColabError` when it is not on PATH."""
     path = find_program("colab")
     if path is None:
         raise SchuColabError("the colab CLI is not on PATH", COLAB_INSTALL_FIX)
@@ -118,7 +119,7 @@ def check_name(name: str) -> None:
 
 def list_sessions() -> list[SessionInfo]:
     """Every session ``colab sessions`` lists (this only reads Colab; the ledger gets a ``seen`` line per session)."""
-    result = run_command([_colab(), "sessions"], SESSIONS_SECONDS)
+    result = run_command([colab_program(), "sessions"], SESSIONS_SECONDS)
     if not result.ok:
         raise SchuColabError(f"`colab sessions` failed: {last_line(result.output)}", "schu-colab doctor")
     found = parse_sessions(result.output)
@@ -184,7 +185,7 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
             raise SchuColabError(f"session {name!r} exists with hardware {existing.hardware}, not {hardware}",
                                  f"schu-colab stop {name}   (or pick another name)")
         return _new_result(existing, created=False, wall=clock() - start, notes=notes)
-    colab = _colab()
+    colab = colab_program()
     args = new_args(colab, name, hardware, high_mem)
     reason = ""
     for attempt in range(1, NEW_ATTEMPTS + 1):
@@ -221,18 +222,25 @@ def _new_result(session: SessionInfo, created: bool, wall: float, notes: list[st
 def stop_session(name: str) -> dict[str, Any]:
     """Stop exactly the session ``name`` (``colab stop -s NAME``) and confirm ``colab sessions`` no longer lists it.
 
-    Its SSH master (if any) is ended first: it outlives the VM otherwise.
+    Its keepalive and SSH master (if any) are ended first: they outlive the VM otherwise.
     """
-    from schu_colab.ssh import end_master  # ssh imports this module
+    from schu_colab.keepalive import stop_keepalive  # keepalive and ssh import this module
+    from schu_colab.ssh import end_master
 
+    check_name(name)
+    try:
+        keepalive_stopped = stop_keepalive(name)
+    except OSError as error:  # e.g. the pid belongs to another user: never let it block `colab stop`
+        print(f"warning: could not end the keepalive of {name}: {error}", file=sys.stderr)
+        keepalive_stopped = False
     session = session_status(name)
     end_master(name)
-    result = run_command([_colab(), "stop", "-s", name], STOP_SECONDS)
+    result = run_command([colab_program(), "stop", "-s", name], STOP_SECONDS)
     if _find(name) is not None:
         raise SchuColabError(f"session {name!r} is still listed after `colab stop`: {last_line(result.output)}",
                              f"schu-colab stop {name}")
     ledger.record_stop(name)
-    return {"command": "stop", "ok": True, "stopped": session.as_dict()}
+    return {"command": "stop", "ok": True, "stopped": session.as_dict(), "keepalive_stopped": keepalive_stopped}
 
 
 def _cost(session: dict[str, Any]) -> str:
@@ -253,6 +261,8 @@ def format_session(session: dict[str, Any]) -> str:
         parts.append(f"{session['hours']:.2f} h so far" + (f", {approx}{units:.2f} units" if units is not None else ""))
     elif "hours" in session:
         parts.append("unknown start")
+    if session.get("keepalive"):
+        parts.append("keepalive on")
     return f"{'⚠ ' if session['gpu'] else '  '}{session['name']:<16} " + " | ".join(parts)
 
 
@@ -275,14 +285,17 @@ def _run_new(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def with_hours(listed: list[SessionInfo]) -> list[dict[str, Any]]:
-    """The sessions as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by schu-colab)."""
-    from schu_colab.costs import hours_so_far  # cost imports this module
+    """The sessions as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by schu-colab)
+    and ``keepalive`` (a keepalive process runs here for it)."""
+    from schu_colab.costs import hours_so_far  # cost and keepalive import this module
+    from schu_colab.keepalive import keepalive_running
 
     so_far = hours_so_far(listed)
     documents = []
     for session in listed:
         hours, units = so_far.get(session.name, (None, None))
-        documents.append({**session.as_dict(), "hours": hours, "units": units})
+        documents.append({**session.as_dict(), "hours": hours, "units": units,
+                          "keepalive": keepalive_running(session.name)})
     return documents
 
 
@@ -316,6 +329,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     status.add_argument("name", metavar="NAME")
     status.set_defaults(handler=_run_status, render=lambda result: format_session(result["session"]))
     stop = subparsers.add_parser("stop", parents=[parent], help="stop the session NAME",
-                                 description="Stop exactly the session NAME and confirm Colab no longer lists it.")
+                                 description="Stop exactly the session NAME, after ending its keepalive and SSH master "
+                                             "(with its forwards), and confirm Colab no longer lists it.")
     stop.add_argument("name", metavar="NAME")
     stop.set_defaults(handler=_run_stop, render=lambda result: f"stopped: {format_session(result['stopped'])}")

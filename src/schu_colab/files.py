@@ -147,9 +147,16 @@ def rsh(session: Session) -> str:
     return " ".join(rsh_word(word) for word in session.ssh_args("-o", "ControlMaster=no"))
 
 
-def remote_path(path: str) -> str:
-    """``path`` on the VM: a relative one is under :data:`schu_colab.ssh.DEFAULT_CWD`."""
-    return posixpath.normpath(posixpath.join(DEFAULT_CWD, path)) + ("/" if path.endswith("/") else "")
+def remote_path(path: str, one_spelling: bool = False) -> str:
+    """``path`` on the VM: ``posixpath.normpath`` of ``path`` joined to :data:`schu_colab.ssh.DEFAULT_CWD` (a
+    relative path is under it; ``.``, ``..`` and doubled slashes inside go, but a leading ``//`` stays, as
+    normpath keeps it), plus ``/`` when ``path`` ends in one, which rsync reads (``/`` gives ``//``). With
+    ``one_spelling`` it is one ``/`` and the normalised path without its leading slashes and with no ``/``
+    added (``//x`` gives ``/x``, ``/`` gives ``/``), so two spellings of one path compare equal."""
+    normal = posixpath.normpath(posixpath.join(DEFAULT_CWD, path))
+    if one_spelling:
+        return "/" + normal.lstrip("/")
+    return normal + ("/" if path.endswith("/") else "")
 
 
 def _rsync() -> str:
@@ -434,7 +441,7 @@ def _run_sync(args: argparse.Namespace) -> dict[str, Any]:
                 args.back, args.sha256).as_dict()
 
 
-_SHA_HELP = "compare every file by SHA-256 after the copy (default: on for a file, off for a folder)"
+_SHA_HELP = "compare every file by SHA-256 after the copy (default: on for a file, off for a folder); a mismatch exits 1"
 
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
@@ -475,7 +482,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                              help="neither send nor delete these paths (repeatable)")
     sync_parser.add_argument("--back", action="store_true",
                              help="copy REMOTE_DIR to LOCAL_DIR instead (--update: newer local files are kept)")
-    sync_parser.add_argument("--sha256", action="store_true", help="compare the files moved by SHA-256 afterwards")
+    sync_parser.add_argument("--sha256", action="store_true", help="compare the files moved by SHA-256 afterwards; a mismatch exits 1")
     sync_parser.set_defaults(handler=_run_sync, render=render)
 
 

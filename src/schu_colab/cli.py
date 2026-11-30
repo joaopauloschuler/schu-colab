@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import signal
 import sys
+import threading
+from collections.abc import Iterator
 from typing import Any, NoReturn
 
-from schu_colab import __version__, costs, doctor, files, forwards, guide, jobs, machine_setup, services, sessions, ssh
+from schu_colab import (__version__, benchmark, costs, distill, doctor, files, forwards, guide, jobs, keepalive, logcommand,
+                        machine_setup, presets_command, replay, services, sessions, ssh, steplog)
 from schu_colab.errors import SchuColabError
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
-COMMAND_MODULES = (doctor, guide, sessions, costs, ssh, files, jobs, services, forwards, machine_setup)
+COMMAND_MODULES = (doctor, guide, sessions, keepalive, costs, ssh, files, jobs, services, forwards, machine_setup,
+                   presets_command, distill, benchmark, logcommand, replay)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -51,8 +57,11 @@ def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
     return argv[:index], argv[index + 1:]
 
 
-def _run(argv: list[str]) -> int:
-    parser = build_parser()
+def parse(argv: list[str], parser: argparse.ArgumentParser | None = None
+          ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """The parser (``parser``, or a new one) and ``argv`` parsed (``passed``: the words after ``--``); a usage error
+    raises :class:`SchuColabError`."""
+    parser = parser or build_parser()
     own, passed = split_command(argv)
     args, extra = parser.parse_known_args(own)
     tail = getattr(args, "positional_tail", None)  # a list positional that may also follow the options
@@ -63,6 +72,53 @@ def _run(argv: list[str]) -> int:
     if passed and not getattr(args, "takes_command", False):
         raise SchuColabError(f"unexpected words after `--`: {' '.join(passed)}", "schu-colab --help")
     args.passed = passed
+    return parser, args
+
+
+def execute(args: argparse.Namespace, argv: list[str], parser: argparse.ArgumentParser | None = None
+            ) -> dict[str, Any]:
+    """Run the parsed command ``args`` (from ``argv``, by ``parser``) and return its result, logging it in the command
+    log (:mod:`schu_colab.steplog`) when it changed a session: a line when it begins, one when it ends (also on
+    Ctrl-C, SIGTERM and SIGHUP)."""
+    pending = steplog.begin(args, argv, parser)
+    try:
+        with _signals_raise(pending is not None):
+            result = args.handler(args)
+    except BaseException as error:
+        steplog.finish(pending, None, error)
+        raise
+    steplog.finish(pending, result, None)
+    return result
+
+
+class Terminated(BaseException):
+    """SIGTERM or SIGHUP arrived while a logged command ran (so its log line can be completed)."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"ended by {signal.Signals(signum).name}")
+        self.signum = signum
+
+
+def _raise_terminated(signum: int, frame: Any) -> None:
+    raise Terminated(signum)
+
+
+@contextlib.contextmanager
+def _signals_raise(active: bool) -> Iterator[None]:
+    """While ``active`` (and in the main thread), SIGTERM and SIGHUP raise :class:`Terminated`."""
+    if not active or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {signum: signal.signal(signum, _raise_terminated) for signum in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _run(argv: list[str]) -> int:
+    parser, args = parse(argv)
     if args.version:
         if args.json:
             _print_json({"ok": True, "version": __version__})
@@ -75,7 +131,7 @@ def _run(argv: list[str]) -> int:
         else:
             parser.print_help()
         return 0
-    result = args.handler(args)
+    result = execute(args, argv, parser)
     if args.json:
         _print_json(result)
     else:
@@ -100,3 +156,5 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except KeyboardInterrupt:
         return 130
+    except Terminated as ended:
+        return 128 + ended.signum

@@ -1,0 +1,7 @@
+# A plain-text dataset for schu-colab distill: `schu-colab setup NAME recipes/dataset-slimorca-pascal-txt.yaml`,
+# then `--data /content/data/slimorca-pascal-txt` in prune, train and evaluate.
+# The zip holds the train file, then the validation file; both are read as rows. A few
+# lines hold a bare carriage return, at which datasets' text reader also splits them.
+description: schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt (one zip of text files, one <human>...</human><gpt>...</gpt> exchange per line, read as text) in /content/data/slimorca-pascal-txt/, for schu-colab distill.
+hf:
+  - {repo: schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt, type: dataset, file: slimorca-deduped-cleaned-corrected-for-pascal.zip, dest: /content/data/slimorca-pascal-txt/}
