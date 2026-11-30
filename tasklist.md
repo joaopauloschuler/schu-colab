@@ -91,7 +91,9 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   a run out of GPU memory runs again at half the batch size; `Session(NAME).benchmark(...)`.
 - [x] **Step 26 — greedy layer dropping in `prune`.** `--choose greedy`: each round drops the layer whose
   removal raises the loss least; it stops at `--max-loss`, `--max-loss-ratio` (relative to the teacher's loss) or `--max-drops`.
-- [ ] **Step 27 — distill: dataset reading.** Held-out rows drawn as a seeded, evenly spaced sample over all rows
-  read instead of the tail; in a folder of several files, `--max-rows` takes rows from every file (interleaved or
-  in a seeded file order), deterministically; the dataset's signature or row count recorded in prune.json and
-  train.json and compared in `run_conflicts`, so a folder whose contents changed is refused.
+- [x] **Step 27 — distill: dataset reading.** Held-out rows drawn as a seeded sample, one row in each of equal
+  stretches of the rows read, instead of the tail; in a folder of several files, `--max-rows` takes a share from
+  the start of every file, by row counts (parquet) or sizes; the dataset (rows, files, bytes, a hash of names and
+  sizes, the held-out scheme) recorded in prune.json, train.json and evaluate's report and compared by
+  `check_run` and `--resume`, which refuse reports and checkpoints from the tail scheme; prune's loss scans
+  score rows in padded batches.

@@ -1,4 +1,4 @@
-"""Score causal language models on the held-out tail of a dataset (run on the VM).
+"""Score causal language models on the held-out rows of a dataset (run on the VM).
 
 Per model: the mean next-token cross-entropy and perplexity over every token of each rendered
 conversation or text (``all``) and over the tokens of its assistant turns (``assistant``: a token whose
@@ -23,7 +23,7 @@ from typing import Any
 import distill_lib as lib
 
 
-def encode_rows(tokenizer: Any, rows: Any, layout: lib.Layout, indices: range, max_seq: int,
+def encode_rows(tokenizer: Any, rows: Any, layout: lib.Layout, indices: list[int], max_seq: int,
                 kwargs: dict[str, Any], skips: lib.Skips) -> tuple[list[dict[str, Any]], int | None]:
     """``(encoded, missing)``: each row as ``{"ids", "assistant"}`` (token ids and the assistant-token mask, all
     False for text rows), and the count of assistant messages not found in the rendered text (None for text
@@ -107,19 +107,18 @@ def main(argv: list[str] | None = None) -> int:
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
-    rows, layout = lib.open_rows(args)
+    rows, layout, dataset = lib.open_rows(args)
     _, held_out = lib.split_rows(len(rows))
-    indices = held_out[:args.rows]
+    indices = lib.spread_rows(held_out, args.rows)
     if not indices:
         raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows to score "
-                         f"(the held-out tail is the last {lib.HELD_OUT_ROWS} rows, at most a tenth of the dataset"
-                         f"{', of the first --max-rows' if args.max_rows else ''})")
-    lib.say(f"{len(rows)} rows; scoring held-out rows {indices.start}-{indices.stop - 1} on {where}")
-    checked = {str(folder): lib.check_run(folder, args.data, layout, args.max_rows) for folder in args.model}
+                         f"({lib.HELD_OUT_ROWS} rows are held out, at most a tenth of the rows read)")
+    lib.say(f"{len(rows)} rows; scoring {len(indices)} of the {len(held_out)} held-out rows (rows {indices[0]} to "
+            f"{indices[-1]}) on {where}")
+    checked = {str(folder): lib.check_run(folder, args.data, layout, args.max_rows, dataset) for folder in args.model}
     models: list[dict[str, Any]] = []
     report = {"data": str(args.data), "layout": layout.as_dict(), "max_rows": args.max_rows, "dataset_rows": len(rows),
-              "held_out": {"start": held_out.start, "stop": held_out.stop},
-              "rows": [indices.start, indices.stop], "max_seq": args.max_seq, "precision": args.precision,
+              "dataset": dataset, "rows": indices, "max_seq": args.max_seq, "precision": args.precision,
               "template_args": kwargs, "max_new_tokens": args.max_new_tokens, "models": models}
 
     def write() -> None:
@@ -131,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         start = time.monotonic()
         model, tokenizer = lib.load_model(folder, where)
         loaded = time.monotonic()
-        skips = lib.Skips(f"{args.data}, held-out rows {indices.start}-{indices.stop - 1} with the tokenizer of {folder}")
+        skips = lib.Skips(f"{args.data}, {len(indices)} held-out rows with the tokenizer of {folder}")
         with lib.data_errors(args.data):
             encoded, missing = encode_rows(tokenizer, rows, layout, indices, args.max_seq, kwargs, skips)
         if skips.skipped:

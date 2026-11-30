@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import random
 import re
 import subprocess
 import sys
@@ -69,9 +70,11 @@ def test_prune_arguments_and_defaults() -> None:
 
 @pytest.mark.parametrize("extra, message", [
     (["--choose", "greedy"], "--choose greedy needs a stop rule"),
-    (["--choose", "greedy", "--max-drops", "8", "--remove", "8"], "--remove sets the size of one block"),
-    (["--choose", "greedy", "--max-loss", "3", "--fraction", "0.3"], "--fraction sets the size of one block"),
-    (["--choose", "greedy", "--max-drops", "2", "--layers", "3-4"], "--layers sets the size of one block"),
+    (["--choose", "greedy", "--max-drops", "8", "--remove", "6"], "use --max-drops 6 instead of --remove 6:"),
+    (["--choose", "greedy", "--max-loss", "3", "--fraction", "0.3"],
+     "use --max-drops N instead of --fraction 0.3 (N layers: 0.3 times the layer count)"),
+    (["--choose", "greedy", "--max-drops", "2", "--layers", "3-4"], "--layers names the block to remove; --choose "
+                                                                    "greedy chooses the layers itself"),
     (["--choose", "greedy", "--max-loss-ratio", "0.9"], "--max-loss-ratio 0.9 is below 1"),
     (["--max-drops", "8"], "--max-drops is a stop rule of --choose greedy; with --choose loss"),
     (["--choose", "distance", "--max-loss", "3"], "--max-loss is a stop rule of --choose greedy; with --choose distance"),
@@ -254,8 +257,12 @@ def test_prune_greedy_logs_a_line_per_round_and_records_the_rounds(prune: Any,
 def test_prune_greedy_saves_nothing_when_no_layer_can_be_dropped(prune: Any) -> None:
     model = types.SimpleNamespace(keep=None, layers=list(range(8)))
     with pytest.raises(SystemExit, match="no layer dropped: the best drop, layer 2, would give loss 1.55000, above "
-                                         "1.52000 .--max-loss.; no model saved"):
+                                         "1.52000 .--max-loss.; no model saved .scan .* s.; give --max-loss 1.55000 or "
+                                         "more to allow that drop$"):
         prune.choose_greedy_layers(greedy_args("--max-loss", "1.52"), model, "model.layers", model.layers, [[1]], "cpu")
+    with pytest.raises(SystemExit, match="give --max-loss-ratio 1.0334 or more to allow that drop"):
+        prune.choose_greedy_layers(greedy_args("--max-loss-ratio", "1.01"), model, "model.layers", model.layers, [[1]],
+                                   "cpu")
     with pytest.raises(SystemExit, match="teacher's own loss on the scoring rows, 1.50000, is above the threshold "
                                          "1.40000 .--max-loss.: give a threshold above it; nothing dropped"):
         prune.choose_greedy_layers(greedy_args("--max-loss", "1.4"), model, "model.layers", model.layers, [[1]], "cpu")
@@ -282,15 +289,47 @@ def test_evaluate_takes_several_models() -> None:
     assert parsed.model == [Path("a"), Path("b")] and parsed.rows == 200
 
 
-def test_held_out_rows_are_one_fixed_tail() -> None:
-    assert lib.split_rows(100_000) == (range(0, 99_000), range(99_000, 100_000))
-    assert lib.split_rows(500) == (range(0, 450), range(450, 500))
+def test_held_out_rows_are_a_fixed_sample_spread_over_every_stretch() -> None:
+    train, held = lib.split_rows(100_000)
+    assert len(held) == 1000 and held == sorted(set(held)) and held == lib.held_out_rows(100_000)
+    assert all(stretch * 100 <= row < (stretch + 1) * 100 for stretch, row in enumerate(held))
+    assert held[:5] != [0, 100, 200, 300, 400] and held[-1] < 100_000  # a seeded position in each stretch
+    assert len(lib.split_rows(500)[1]) == 50 and lib.split_rows(5)[1] == []  # too small: evaluate refuses it
+    assert len(lib.held_out_rows(9_999)) == 999
+    assert list(train) == [index for index in range(100_000) if index not in set(held)]
+    assert len(train) == 99_000 and train[0] == 0 and train[-1] == list(train)[-1]
+    assert [train[position] for position in (0, 150, 98_999)] == [list(train)[position] for position in (0, 150, 98_999)]
+    with pytest.raises(IndexError):
+        train[99_000]
+
+
+def test_the_held_out_sample_does_not_depend_on_the_seeds_and_training_samples_avoid_it() -> None:
     train, held = lib.split_rows(100_000)
     picked = lib.sample_rows(train, 256, 0)
     assert picked == lib.sample_rows(train, 256, 0) == sorted(picked) and len(set(picked)) == 256
-    assert max(picked) < held.start
+    assert not set(picked) & set(held) and picked != lib.sample_rows(train, 256, 1)
     assert lib.sample_rows(range(5), 10, 0) == [0, 1, 2, 3, 4]
-    assert lib.split_rows(5) == (range(0, 5), range(5, 5))  # too small for a held-out row: evaluate refuses it
+    random_state = random.getstate()
+    assert lib.held_out_rows(100_000) == held and random.getstate() == random_state
+
+
+def test_scored_held_out_rows_are_spread_over_them() -> None:
+    _, held = lib.split_rows(100_000)
+    picked = lib.spread_rows(held, 200)
+    assert len(picked) == 200 and picked[0] == held[0] and set(picked) <= set(held)
+    assert picked[99] < 50_000 <= picked[100] and picked[-1] >= 99_000
+    assert lib.spread_rows(held, 5000) == held and lib.spread_rows([], 3) == []
+
+
+def test_row_quotas_share_max_rows_out_by_weight_and_respect_row_counts() -> None:
+    assert lib.row_quotas([3, 1, 1], 10) == [6, 2, 2]
+    assert lib.row_quotas([1, 1, 1], 10) == [4, 3, 3]  # the earlier file takes the extra row on a tie
+    assert lib.row_quotas([100, 1, 1], 10, [2, None, None]) == [2, 4, 4]  # a full file's excess goes to the others
+    assert lib.row_quotas([5, 5], 100, [30, 20]) == [30, 20]  # fewer rows than asked for
+    assert lib.row_quotas([0, 2, 0], 7) == [0, 7, 0]
+    sizes = [899_491, 5_342_845] + [230_000_000] * 6 + [38_520_379, 117_437_641, 47_169_730]
+    quotas = lib.row_quotas(sizes, 20_000)
+    assert sum(quotas) == 20_000 and all(quotas) and quotas[0] < quotas[1] < quotas[8] < quotas[2]
 
 
 SHAREGPT = lib.Layout("sharegpt", "conversations")
@@ -511,24 +550,57 @@ def test_the_batch_tokenizer_names_the_row_of_a_shape_error_and_returns_skip_rea
         lib._tokenize_batch({"text": ["a b", 3]}, [4, 5], Tokenizer(), TEXT, 8, {}, 100)
 
 
+DATASET = {"rows": 100000, "files": 2, "bytes": 5000, "signature": "0123456789abcdef",
+           "held_out": {"scheme": lib.HELD_OUT_SCHEME, "count": 1000}}
+
+
+def test_the_dataset_record_names_the_files_and_the_held_out_scheme(tmp_path: Path) -> None:
+    (tmp_path / "a.parquet").write_bytes(b"x" * 10)
+    (tmp_path / ".cache").mkdir()
+    (tmp_path / ".cache" / "lock").write_text("", encoding="utf-8")
+    first = lib.dataset_record(tmp_path, 40)
+    assert first == {**first, "rows": 40, "files": 1, "bytes": 10,
+                     "held_out": {"scheme": lib.HELD_OUT_SCHEME, "count": 4}} and len(first["signature"]) == 16
+    assert lib.dataset_change(first, lib.dataset_record(tmp_path, 40)) is None
+    (tmp_path / "b.parquet").write_bytes(b"y" * 30)
+    change = lib.dataset_change(first, lib.dataset_record(tmp_path, 120))
+    assert change.startswith("the dataset is not the one that run read: 40 rows read from 1 file of 10 bytes ")
+    assert "4 held out then, 120 rows read from 2 files of 40 bytes" in change and "12 held out now" in change
+    assert change.endswith("on the dataset as it is") and lib.HELD_OUT_SCHEME not in change
+    other = {**first, "held_out": {"scheme": "the last rows", "count": 4}}
+    assert "4 held out (the last rows) then" in lib.dataset_change(other, first)
+
+
 def test_a_model_from_a_run_on_other_rows_is_refused(tmp_path: Path) -> None:
     prune = {"data": "/content/data/D", "layout": {"format": "text", "column": "text", "detected": True},
-             "max_rows": 100000}
+             "max_rows": 100000, "dataset": DATASET}
     assert lib.run_conflicts(prune, Path("/content/data/D/"), TEXT, 100000) == []
     assert lib.run_conflicts(prune, Path("/content/data/E"), MESSAGES, None) == [
         "--data /content/data/D (now /content/data/E)",
         "--format text --column text (now messages/messages)",
         "--max-rows 100000 (now left out)"]
-    train = {"args": {"data": "/content/data/D", "max_rows": None}, "layout": prune["layout"]}
+    train = {"args": {"data": "/content/data/D", "max_rows": None}, "layout": prune["layout"], "dataset": DATASET}
     assert lib.run_conflicts(train, Path("/content/data/D"), TEXT, 100000) == ["--max-rows left out (now 100000)"]
-    assert lib.run_conflicts({"keep": [0, 1]}, Path("/x"), TEXT, 5) == []  # a report from before these were recorded
-    assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, None) is None
+    assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, None, DATASET) is None
     (tmp_path / "prune.json").write_text(json.dumps(prune), encoding="utf-8")
-    assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000) == tmp_path / "prune.json"
+    assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000, DATASET) == tmp_path / "prune.json"
+    grown = {**DATASET, "rows": 460341, "files": 5, "signature": "fedcba9876543210"}
+    with pytest.raises(SystemExit, match=r"prune.json: the dataset is not the one that run read: 100,000 rows read "
+                                         r"from 2 files .* then, 460,341 rows read from 5 files"):
+        lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000, grown)
     (tmp_path / "train.json").write_text(json.dumps(train), encoding="utf-8")
     with pytest.raises(SystemExit, match=r"train.json comes from a run on other rows: pass --max-rows left out "
-                                         r"\(now 100000\)\. The held-out tail"):
-        lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000)
+                                         r"\(now 100000\)\. The held-out rows are drawn from the rows read"):
+        lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000, DATASET)
+
+
+def test_a_model_from_a_run_that_held_out_the_last_rows_is_refused(tmp_path: Path) -> None:
+    old = {"data": "/content/data/D", "layout": {"format": "text", "column": "text", "detected": True},
+           "max_rows": None, "keep": [0, 1]}
+    (tmp_path / "prune.json").write_text(json.dumps(old), encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"prune.json comes from a version of the distill scripts that held out the "
+                                         r"last rows read; .* rows held out now: prune the teacher again"):
+        lib.check_run(tmp_path, Path("/content/data/D"), TEXT, None, DATASET)
 
 
 def test_load_errors_suggest_the_row_limit_and_data_files_only() -> None:
@@ -767,21 +839,40 @@ def test_checkpoints_rotate_and_the_newest_complete_one_is_chosen() -> None:
 
 
 def test_resume_refuses_changed_data_arguments_and_allows_a_new_budget() -> None:
-    saved = vars(lib.train_parser().parse_args(TRAIN_ARGS))
-    longer = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--minutes", "90", "--resume"]))
-    assert lib.resume_conflicts(saved, longer) == []
-    other = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--seed", "3", "--batch-tokens", "2048"]))
-    assert lib.resume_conflicts(saved, other) == ["batch_tokens", "seed"]
-    fp16 = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--precision", "fp16"]))
-    assert lib.resume_conflicts(saved, fp16) == ["precision"]
-    layout = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--format", "text", "--column", "body",
-                                                 "--max-rows", "9000"]))
-    assert lib.resume_conflicts(saved, layout) == ["format", "column", "max_rows"]
+    def record(*extra: str) -> dict[str, Any]:
+        return vars(lib.train_parser().parse_args([*TRAIN_ARGS, *extra])) | {"dataset": DATASET}
+
+    saved = record()
+    assert lib.resume_conflicts(saved, record("--minutes", "90", "--resume")) == []
+    assert lib.resume_conflicts(saved, record("--seed", "3", "--batch-tokens", "2048")) == [
+        "--batch-tokens 4096 (now 2048)", "--seed 0 (now 3)"]
+    assert lib.resume_conflicts(saved, record("--precision", "fp16")) == ["--precision 'bf16' (now 'fp16')"]
+    layout = record("--format", "text", "--column", "body", "--max-rows", "9000")
+    assert lib.resume_conflicts(saved, layout) == ["--format None (now 'text')", "--column None (now 'body')",
+                                                   "--max-rows None (now 9000)"]
     older = {key: value for key, value in saved.items() if key not in ("format", "column", "max_rows")}
     assert lib.resume_conflicts(older, saved) == []  # a checkpoint written before these arguments existed
     detected = saved | {"format": "messages", "column": "messages"}  # train records the resolved layout
-    given = vars(lib.train_parser().parse_args([*TRAIN_ARGS, "--format", "messages"])) | {"column": "messages"}
+    given = record("--format", "messages") | {"column": "messages"}
     assert lib.resume_conflicts(detected, given) == []
+    changed = lib.resume_conflicts(saved, saved | {"dataset": {**DATASET, "rows": 5}})
+    assert len(changed) == 1 and changed[0].startswith("the dataset is not the one that run read")
+
+
+def test_resume_refuses_a_checkpoint_from_a_run_that_held_out_the_last_rows() -> None:
+    now = vars(lib.train_parser().parse_args(TRAIN_ARGS)) | {"dataset": DATASET}
+    old = {key: value for key, value in now.items() if key != "dataset"}
+    assert lib.resume_conflicts(old, now) == [f"the checkpoint {lib.BEFORE_SAMPLED_HELD_OUT}"]
+
+
+def test_no_drop_advice_says_what_to_change() -> None:
+    assert lib.no_drop_advice({"rule": "max_loss", "loss": 1.550001}, 1.5, "fp32") == (
+        "give --max-loss 1.55001 or more to allow that drop")
+    assert lib.no_drop_advice({"rule": "max_loss_ratio", "loss": 1.65}, 1.5, "fp32").startswith(
+        "give --max-loss-ratio 1.1000 or more")
+    assert "lower --keep-first or --keep-last" in lib.no_drop_advice({"rule": "no_candidates"}, 1.5, "fp32")
+    assert lib.no_drop_advice({"rule": "no_finite_loss"}, 1.5, "bf16") == "try --precision fp32 (now bf16)"
+    assert "not finite in fp32 either" in lib.no_drop_advice({"rule": "no_finite_loss"}, 1.5, "fp32")
 
 
 def test_hidden_states_follow_the_kept_layers() -> None:

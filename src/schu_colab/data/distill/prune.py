@@ -2,7 +2,7 @@
 dropped one at a time (``--choose greedy``).
 
 Every block of the chosen length is measured two ways: the mean token loss of the model with the block
-skipped, on rows before the held-out tail (``--choose loss``, the default, removes the allowed block with
+skipped, on rows outside the held-out rows (``--choose loss``, the default, removes the allowed block with
 the lowest), and the mean angular distance between the last token's hidden state entering its first
 layer and leaving its last (Gromov et al. 2024, "The Unreasonable Ineffectiveness of the Deeper
 Layers"; ``--choose distance``). ``--choose greedy`` drops one layer per round, the one whose removal gives
@@ -108,16 +108,20 @@ def skipping(model: Any, name: str, layers: Any, keep: list[int]) -> Iterator[No
 
 
 def mean_loss(model: Any, samples: list[list[int]], where: str, precision: str) -> float:
-    """The mean next-token cross-entropy of ``model`` over ``samples`` (the loss itself in float32)."""
+    """The mean next-token cross-entropy of ``model`` over ``samples`` (the loss itself in float32), scored in
+    right-padded batches of rows of similar length (:func:`distill_lib.pack_batches`) whose logits hold at most
+    :data:`distill_lib.SCORE_ELEMENTS` values; padding is masked out of the attention and the loss."""
     import torch
+    budget = max(max(map(len, samples)), lib.SCORE_ELEMENTS // model.get_output_embeddings().weight.shape[0])
     total, tokens = 0.0, 0
     with torch.no_grad():
-        for ids in samples:
-            batch = torch.tensor([ids], device=where)
+        for batch in lib.pack_batches([len(ids) for ids in samples], budget):
+            ids, mask, labels = lib.padded_batch([samples[position] for position in batch], 0, where)
             with lib.autocast(precision, where):
-                logits = model(input_ids=batch, use_cache=False).logits
-            total += float(torch.nn.functional.cross_entropy(logits[0, :-1].float(), batch[0, 1:], reduction="sum"))
-            tokens += len(ids) - 1
+                logits = model(input_ids=ids, attention_mask=mask, use_cache=False).logits
+            total += float(torch.nn.functional.cross_entropy(logits.flatten(0, 1).float(), labels.flatten(),
+                                                             reduction="sum"))
+            tokens += int((labels != -100).sum())
     return total / max(tokens, 1)
 
 
@@ -205,7 +209,8 @@ def choose_greedy_layers(args: Any, model: Any, name: str, layers: Any, choose_s
     if not result["rounds"] or result["rounds"][-1]["dropped"] is not None:
         lib.say(f"stopped ({result['stopped']['rule']}): {result['stopped']['why']}")
     if not result["dropped"]:
-        raise SystemExit(f"no layer dropped: {result['stopped']['why']}; no model saved (scan {scan_seconds} s)")
+        raise SystemExit(f"no layer dropped: {result['stopped']['why']}; no model saved (scan {scan_seconds} s); "
+                         f"{lib.no_drop_advice(result['stopped'], teacher_loss, args.precision)}")
     keep = result["keep"]
     runs = lib.removed_runs(keep, total_layers)
     report = {"removed": {"layers": sorted(result["dropped"]), "order": result["dropped"],
@@ -227,13 +232,13 @@ def main(argv: list[str] | None = None) -> int:
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
-    rows, layout = lib.open_rows(args)
+    rows, layout, dataset = lib.open_rows(args)
     lib.say(f"loading {args.model} on {where}")
     model, tokenizer = lib.load_model(args.model, where)
     name, layers = lib.decoder_layers(model)
     total_layers = len(layers)
     train, held_out = lib.split_rows(len(rows))
-    skips = lib.Skips(f"{args.data}, rows before the held-out tail")
+    skips = lib.Skips(f"{args.data}, rows outside the held-out rows")
     with lib.data_errors(args.data):
         samples = [] if greedy else [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
             tokenizer, rows, lib.sample_rows(train, args.samples, args.seed), layout, args.max_seq, kwargs, skips)]
@@ -246,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{skips.summary()}: no row left for the distances or the losses")
     distances = "" if greedy else f"distances on {len(samples)} rows ({sum(map(len, samples))} tokens), "
     lib.say(f"{name}: {total_layers} layers; {distances}losses on {len(choose_samples)} rows "
-            f"({sum(map(len, choose_samples))} tokens), of the {len(train)} before the held-out {len(held_out)}")
+            f"({sum(map(len, choose_samples))} tokens), of the {len(train)} rows outside the {len(held_out)} held out")
     if greedy:
         keep, scan_loss, chosen = choose_greedy_layers(args, model, name, layers, choose_samples, where)
     else:
@@ -265,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     check = lib.reload_check(model, args.out, choose_samples[:4], where)
     report = {
         "model": str(args.model), "out": str(args.out), "data": str(args.data), "layout": layout.as_dict(),
-        "max_rows": args.max_rows, "rows": len(rows), "layer_list": name,
+        "max_rows": args.max_rows, "rows": len(rows), "dataset": dataset, "layer_list": name,
         "layers_before": total_layers, "layers_after": len(keep), "keep": keep, "removed": removed,
         "keep_first": args.keep_first, "keep_last": args.keep_last,
         **{key: value for key, value in chosen.items() if key in ("distance_rows", "distance_tokens")},

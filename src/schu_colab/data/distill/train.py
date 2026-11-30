@@ -10,7 +10,7 @@ gradient in the forward pass, written over the teacher's logits, so one ``[token
 of each model exists at a time and the float32 temporaries never span the whole batch. When
 ``--precision`` is 16-bit the frozen teacher's weights are held in that type.
 
-Rows come only from the part of the dataset before the held-out tail, in seeded epochs of
+Rows come only from the dataset rows outside the held-out ones, in seeded epochs of
 length-packed batches (:func:`distill_lib.epoch_batches`). The budget is ``--minutes`` of the training
 loop (checkpoint writing not counted, :class:`distill_lib.BudgetClock`) and/or ``--steps``; the learning
 rate follows :func:`distill_lib.lr_factor` (a warmup, then a cosine over the rest of the budget share). Checkpoints (``OUT/checkpoints/step-N.pt``, written to ``.tmp``
@@ -156,26 +156,13 @@ class Distiller:
         self.student_layers = lib.decoder_layers(student)[1]
         self.chunk = lib.chunk_rows(student.get_output_embeddings().weight.shape[0])
 
-    def tensors(self, id_lists: list[list[int]]) -> tuple[Any, Any, Any]:
-        """``(ids, mask, labels)`` of a right-padded batch; ``labels`` is the next token, -100 where there is none."""
-        import torch
-        longest = max(map(len, id_lists))
-        ids = torch.full((len(id_lists), longest), self.pad, dtype=torch.long)
-        mask = torch.zeros((len(id_lists), longest), dtype=torch.long)
-        for row, found in enumerate(id_lists):
-            ids[row, :len(found)] = torch.tensor(found, dtype=torch.long)
-            mask[row, :len(found)] = 1
-        labels = torch.full_like(ids, -100)
-        labels[:, :-1] = torch.where(mask[:, 1:].bool(), ids[:, 1:], -100)
-        return ids.to(self.where), mask.to(self.where), labels.to(self.where)
-
     def losses(self, id_lists: list[list[int]], scales: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> dict[str, Any]:
         """Loss sums over the real tokens of one batch: ``kl``, ``hidden`` (cosine distance summed over tokens, the
         mean over the pairs), ``ce`` and ``teacher_ce`` as floats, with ``tokens`` and ``labels`` (positions with a
         next token), and ``objective``: ``scales`` (KL, hidden, CE) times those sums, carrying the student's
         graph when gradients are on."""
         import torch
-        ids, mask, labels = self.tensors(id_lists)
+        ids, mask, labels = lib.padded_batch(id_lists, self.pad, self.where)
         real = mask.bool()
         student_states = {pair[0] for pair in self.pairs}
         teacher_states = {pair[1] for pair in self.pairs}
@@ -336,13 +323,13 @@ def main(argv: list[str] | None = None) -> int:
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
-    rows, layout = lib.open_rows(args)
+    rows, layout, dataset = lib.open_rows(args)
     train, held_out = lib.split_rows(len(rows))
     if not held_out:
         raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows")
-    lib.check_run(args.student, args.data, layout, args.max_rows)
+    lib.check_run(args.student, args.data, layout, args.max_rows, dataset)
     record = json.loads(json.dumps(vars(args), default=str))
-    record.update(format=layout.format, column=layout.column)
+    record.update(format=layout.format, column=layout.column, dataset=dataset)
     folder = args.out / "checkpoints"
     existing = lib.checkpoints_by_step(path.name for path in folder.iterdir()) if folder.is_dir() else []
     if args.resume and not existing:
@@ -354,9 +341,9 @@ def main(argv: list[str] | None = None) -> int:
         state = load_newest(folder, existing)
         conflicts = lib.resume_conflicts(state["args"], record)
         if conflicts:
-            raise SystemExit("--resume needs the arguments of the run that wrote the checkpoint; these differ: "
-                             + ", ".join(f"--{key.replace('_', '-')} {state['args'].get(key)!r} (now {record.get(key)!r})"
-                                         for key in conflicts))
+            raise SystemExit(f"--resume cannot continue {state['path']}, whose run read other rows or batches: "
+                             f"{'; '.join(conflicts)}. Pass the arguments of that run, or start again without "
+                             "--resume and with another --out")
         lib.say(f"resuming {state['path']}: step {state['step']}, {state['seconds']:.0f} s trained")
     for name in lib.partial_checkpoints(path.name for path in folder.iterdir()) if folder.is_dir() else ():
         (folder / name).unlink()
@@ -378,30 +365,31 @@ def main(argv: list[str] | None = None) -> int:
     optimizer = optimizer_for(student, args, where)
     scaler = torch.amp.GradScaler(where, enabled=args.precision == "fp16")
 
-    lib.say(f"models ready after {time.monotonic() - began:.0f} s; tokenizing the training rows")
+    lib.say(f"models ready after {time.monotonic() - began:.0f} s; tokenizing the rows")
     with lib.data_errors(args.data):
-        tokenized = lib.tokenize_rows(rows, train, tokenizer, layout, args.max_seq, kwargs)
+        tokenized = lib.tokenize_rows(rows, range(len(rows)), tokenizer, layout, args.max_seq, kwargs)
     found = tokenized.select_columns(["length", "skip"])[:]
     skips = lib.Skips(f"{args.data}, training rows")
     usable = []
-    for index, reason in enumerate(found["skip"]):
+    for index in train:
+        reason = found["skip"][index]
         if reason:
-            skips.skip(reason, train.start + index)
+            skips.skip(reason, index)
         else:
             skips.kept()
             usable.append(index)
     lengths = [found["length"][index] for index in usable]
     lib.say(skips.summary())
     skips.check()
-    held_skips = lib.Skips(f"{args.data}, the first {args.eval_rows} held-out rows")
+    held_skips = lib.Skips(f"{args.data}, {args.eval_rows} of the held-out rows")
     with lib.data_errors(args.data):
         evaluation = [tokens["input_ids"] for _, tokens, _, _ in lib.encode(
-            tokenizer, rows, held_out[:args.eval_rows], layout, args.max_seq, kwargs, held_skips)]
+            tokenizer, rows, lib.spread_rows(held_out, args.eval_rows), layout, args.max_seq, kwargs, held_skips)]
     held_skips.check()
     parameters = lib.count_parameters(student)
     lib.say(f"student {parameters['total']:,} parameters, {student_layers} layers; teacher {teacher_layers} layers; "
             f"hidden pairs (student state, teacher state) {pairs}; {len(usable)} training rows of {len(train)} "
-            f"({sum(lengths):,} tokens), held-out rows {held_out.start}-{held_out.stop - 1}, {len(evaluation)} scored; "
+            f"({sum(lengths):,} tokens), {len(held_out)} held-out rows, {len(evaluation)} scored; "
             f"{args.precision}; logit chunk {distiller.chunk} positions; set up in {time.monotonic() - began:.0f} s")
 
     step, seconds, tokens, padded = 0, 0.0, 0, 0
@@ -539,11 +527,11 @@ def main(argv: list[str] | None = None) -> int:
     check = lib.reload_check(student, args.out, evaluation[:4], where)
     report = {
         "args": record, "teacher": str(args.teacher), "student": str(args.student), "out": str(args.out),
-        "layout": layout.as_dict(), "rows": len(rows),
+        "layout": layout.as_dict(), "rows": len(rows), "dataset": dataset,
         "parameters": parameters, "layers": {"teacher": teacher_layers, "student": student_layers}, "keep": keep,
         "hidden_pairs": pairs, "training_rows": len(usable), "skipped_rows": skips.skipped,
         "skips": {"training": skips.as_dict(), "held_out": held_skips.as_dict()},
-        "held_out": {"start": held_out.start, "stop": held_out.stop, "scored_rows": len(evaluation)},
+        "held_out": {"rows": len(held_out), "scored_rows": len(evaluation)},
         "steps": step, "tokens": tokens, "padded_tokens": padded, "epochs": round(epoch + position / len(plan), 3),
         "seconds": round(trained, 1), "tokens_per_second": round(tokens / max(trained, 1e-9)),
         "runs": runs, "final": history[-1] if history else None, "held_out_final": held_out_history[-1],

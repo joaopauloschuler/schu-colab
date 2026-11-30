@@ -323,8 +323,9 @@ checksum and unpack behaviour, the `hf` layout and links, markers and reruns, an
 `schu-colab distill` runs shipped scripts on a GPU session to make a smaller student from a causal
 language model below 1B parameters: `prune` removes a block of the teacher's transformer layers (or
 layers one at a time, `--choose greedy`), `train` trains every weight of the shorter model to reproduce
-the teacher, and `evaluate` compares them on held-out rows. They use the Colab image's PyTorch, transformers and datasets, read models and data from
-local folders made by `setup` (no Hub calls), and run as detached jobs. [Benchmarks](#benchmarks) scores
+the teacher, and `evaluate` compares them on held-out rows. They use the Colab image's PyTorch,
+transformers and datasets, read models and data from local folders made by `setup` (no Hub calls), and
+run as detached jobs. [Benchmarks](#benchmarks) scores
 the teacher and its students on standard lm-evaluation-harness tasks.
 
 ```bash
@@ -357,8 +358,9 @@ recipe's comment). For the large ones, give `--max-rows N`:
 | `dataset-slimorca-pascal-txt.yaml` | schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt, zipped text, one `<human>...</human><gpt>...</gpt>` exchange per line | `text` |
 | `dataset-tinystories4pascaltxt.yaml` | schuler/TinyStories4PascalTxt, a zipped text file, one story per line (`--max-rows`) | `text` |
 
-A folder of several files is read in file-name order, so `--max-rows N` takes its first N rows from the
-first files, and the held-out tail comes from the last file read.
+A folder of several files is read in file-name order. `--max-rows N` takes a share of N from the start
+of each file, in proportion to its rows (from the parquet metadata when every file is parquet) or else
+to its size; a single file gives its first N rows.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
 checks ARGS with the script's own parser on the local computer, and starts the job (id
@@ -372,10 +374,15 @@ document, cut at `--max-seq` tokens. `--format sharegpt|messages|text` and `--co
 detection; a layout it cannot tell, or a row of another shape among the first 512, is an error that lists
 the columns. A chat row with a speaker other than system, user and assistant (such as `tool`) or a turn
 without text is skipped; each script logs the skipped count and the first reason, and stops when more
-than half the rows are skipped. `--max-rows N` reads only the first N rows; `train` and `evaluate`
-refuse a model whose `prune.json` or `train.json` records other `--data`, layout or `--max-rows`. The last 1000 rows
-(at most a tenth of them) are held out: `prune` never reads them, `train` trains only on the rows before
-them (and scores a few held-out rows to log progress), `evaluate` reads only them.
+than half the rows are skipped. 1000 rows (at most a tenth of the rows read) are held out: the rows
+read are cut into that many equal stretches and one row is drawn from each with a fixed seed, so the
+three scripts hold out the same rows whatever their `--seed`. `prune` never reads them, `train` trains
+only on the other rows (and scores a few held-out rows to log progress), `evaluate` reads only them.
+`prune.json`, `train.json` and `evaluate`'s report record the dataset (rows read, the count, bytes and a
+hash of the names and sizes of its files, and how the held-out rows were drawn); `train` and `evaluate`
+refuse a model whose report records other `--data`, layout, `--max-rows` or dataset, and one pruned or
+trained by scripts that held out the last rows read (prune it again). `train --resume` refuses such a
+checkpoint the same way.
 
 - `prune` removes `--fraction` (default 0.25, rounded to the nearest count, a half up: 30 layers lose 8)
   or `--remove N` layers as one contiguous block, never one of the first `--keep-first` (default 1) or
@@ -405,7 +412,8 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   the cosine distance between student and teacher hidden states, plus optional cross-entropy on the
   data, each with its weight flag. The hidden states are paired through `keep` in the student's
   `prune.json` (by default the state entering the first student layer after each removed block, and the
-  last layer's output); `--hidden-weight 0` trains without `prune.json`. Teacher and student must share
+  last layer's output); the hidden-state loss is the mean over these pairs, so each pair's share shrinks
+  as the number of separate gaps grows. `--hidden-weight 0` trains without `prune.json`. Teacher and student must share
   the vocabulary. The budget is `--minutes` of the training loop (checkpoint writing not counted)
   and/or `--steps`, whichever ends first; the learning rate warms up, then follows a cosine over the
   rest of the budget. The best `--lr` (default 2e-4) differs between models: compare short runs at a
@@ -416,13 +424,13 @@ them (and scores a few held-out rows to log progress), `evaluate` reads only the
   (`save_pretrained`, float32, with the tokenizer and `prune.json`) and `OUT/train.json` holds the
   arguments, the loss and held-out histories and the checkpoint paths.
   `schu-colab distill NAME train -- --help` lists every argument and its default.
-- `evaluate` scores each `--model` on the first `--rows` (default 200) held-out rows: mean next-token
-  cross-entropy and perplexity over all tokens and over the tokens of assistant turns (each assistant
-  message and the end-of-turn token after it), token counts, assistant messages not found in the
-  rendered text, parameter counts and seconds, plus greedy answers to five fixed chat prompts. For `text`
-  rows the assistant score is null, with the reason in the report. A tokenizer without a chat template
-  continues the prompts as raw text. It writes
-  `--out` (JSON) and prints a table; a dataset too small for held-out rows is an error.
+- `evaluate` scores each `--model` on `--rows` (default 200) of the held-out rows, evenly spaced among
+  them: mean next-token cross-entropy and perplexity over all tokens and over the tokens of assistant
+  turns (each assistant message and the end-of-turn token after it), token counts, assistant messages
+  not found in the rendered text, parameter counts and seconds, plus greedy answers to five fixed chat
+  prompts. For `text` rows the assistant score is null, with the reason in the report. A tokenizer
+  without a chat template continues the prompts as raw text. It writes `--out` (JSON) and prints a
+  table; a dataset too small for held-out rows is an error.
 
 `prune`, `train` and `evaluate` take `--max-seq` (default 512), `--precision fp32|bf16|fp16` (default fp32 for `prune`
 and `evaluate`; weights stay float32) and `--template-arg KEY=VALUE` for the chat template (such as

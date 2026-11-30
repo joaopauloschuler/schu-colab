@@ -7,10 +7,12 @@ training schedule, batches, checkpoint names and the student-to-teacher hidden-s
 so ``schu-colab`` can check script arguments and print ``--help`` on a computer without torch. The functions
 that need torch, transformers or datasets import them when called.
 
-- **Held-out rows**: the last :func:`held_out_count` rows of the dataset (in the order
-  ``datasets.load_dataset`` gives them). ``prune`` measures on rows before them and ``evaluate`` reads
-  only them; ``train`` trains only on the rows before them (and scores a few held-out rows, without
-  gradients, to log progress).
+- **Held-out rows**: :func:`held_out_count` rows drawn by :func:`held_out_rows`, one at a seeded random
+  position in each of that many equal stretches of the rows read, so they spread over every file of the
+  dataset; the seed is fixed (:data:`HELD_OUT_SEED`), so the three scripts draw the same rows whatever their
+  ``--seed``. ``prune`` measures only on the other rows and ``evaluate`` reads only them; ``train`` trains
+  only on the other rows (and scores a few held-out rows, without gradients, to log progress). The reports
+  record the dataset (:func:`dataset_record`) and :func:`check_run` refuses a model from a run on other rows.
 - **Layouts** (:data:`FORMATS`, decided once by :func:`detect_layout` from the column names and the
   first rows, or given with ``--format`` and ``--column``): ``sharegpt``, a list of ``{from, value}``
   (``human``/``user``, ``gpt``/``assistant``, ``system``); ``messages``, a list of ``{role, content}``;
@@ -19,14 +21,18 @@ that need torch, transformers or datasets import them when called.
   text, a chat row with a speaker outside :data:`ROLES` or a turn without text, and one the template
   refuses are skipped and counted (:class:`SkipRow`, :class:`Skips`; more than half stops the script); a
   row of another shape stops the script, naming it.
-- **Row limit**: ``--max-rows N`` reads only the first N rows of the split; the held-out tail is taken
+- **Row limit**: ``--max-rows N`` reads N rows of the split: from a split of several files, a quota from the
+  start of each file, in proportion to the files' rows (from the parquet metadata when every file is parquet)
+  or else to their sizes (:func:`row_quotas`); from one file, its first N rows. The held-out rows are drawn
   from those.
 """
 
 from __future__ import annotations
 
 import argparse
+import bisect
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -36,10 +42,16 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
-#: Rows at the end of the dataset that measurement and training never read.
+#: Rows of the dataset that measurement and training never read.
 HELD_OUT_ROWS = 1000
-#: The share of the dataset the held-out tail may take at most (a small dataset keeps most rows).
+#: The share of the dataset the held-out rows may take at most (a small dataset keeps most rows).
 HELD_OUT_SHARE = 0.1
+#: The seed of the held-out sample, the same for every script and every ``--seed``.
+HELD_OUT_SEED = "held-out"
+#: How the held-out rows are drawn, as the reports record it (:func:`held_out_rows`).
+HELD_OUT_SCHEME = "stratified: one row at a seeded position in each of count equal stretches of the rows read"
+#: Elements of one float32 ``[tokens, vocabulary]`` logit tensor a scoring batch of ``prune`` may make (1 GiB).
+SCORE_ELEMENTS = 1 << 28
 #: The dataset layouts the scripts read, and what each column holds.
 FORMATS = {"sharegpt": "a list of {from, value}", "messages": "a list of {role, content}", "text": "a string"}
 #: The column a layout is read from when several columns hold it and --column is not given.
@@ -179,8 +191,10 @@ def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
                       help="the column the rows are read from (default: the one that holds the layout; "
                            "conversations, messages or text when several do)")
     data.add_argument("--max-rows", type=_positive, metavar="N",
-                      help="read only the first N rows of the dataset; the held-out tail is taken from them, so give "
-                           "prune, train and evaluate the same N (default: every row)")
+                      help="read only N rows: from a dataset of several files, a share from the start of each file, in "
+                           "proportion to its rows (parquet) or else its size; from one file, its first N rows. The "
+                           "held-out rows are drawn from them, so give prune, train and evaluate the same N "
+                           "(default: every row)")
     parser.add_argument("--max-seq", type=_positive, default=512, metavar="TOKENS",
                         help="cut each rendered conversation or text to this many tokens (default 512)")
     parser.add_argument("--precision", choices=PRECISIONS, default=precision,
@@ -202,10 +216,16 @@ class _PruneParser(argparse.ArgumentParser):
                  "--max-drops": parsed.max_drops}
         sizes = {"--fraction": parsed.fraction, "--remove": parsed.remove, "--layers": parsed.layers}
         if parsed.choose == "greedy":
-            given = [flag for flag, value in sizes.items() if value is not None]
-            if given:
-                self.error(f"{given[0]} sets the size of one block; --choose greedy drops layers one at a time and "
-                           "stops at --max-drops N, --max-loss X or --max-loss-ratio R")
+            if parsed.remove is not None:
+                self.error(f"use --max-drops {parsed.remove} instead of --remove {parsed.remove}: --choose greedy drops "
+                           "layers one at a time and stops at --max-drops N, --max-loss X or --max-loss-ratio R")
+            if parsed.fraction is not None:
+                self.error(f"use --max-drops N instead of --fraction {parsed.fraction} (N layers: {parsed.fraction} times "
+                           "the layer count): --choose greedy drops layers one at a time and stops at --max-drops N, "
+                           "--max-loss X or --max-loss-ratio R")
+            if parsed.layers is not None:
+                self.error("--layers names the block to remove; --choose greedy chooses the layers itself: leave out "
+                           "one of the two")
             if all(value is None for value in rules.values()):
                 self.error("--choose greedy needs a stop rule: --max-drops N, --max-loss X, --max-loss-ratio R "
                            "(one or more; the first reached ends it)")
@@ -230,7 +250,7 @@ def prune_parser() -> argparse.ArgumentParser:
                     "tokenizer (save_pretrained, float32) with prune.json. --choose loss, distance or an explicit "
                     "--layers remove one contiguous block, chosen among those that spare the first --keep-first and "
                     "the last --keep-last layers: with --choose loss (default) the one whose removal gives the "
-                    "lowest mean token loss on --choose-rows rows before the held-out tail; with --choose distance "
+                    "lowest mean token loss on --choose-rows rows outside the held-out rows; with --choose distance "
                     "the one whose input and output hidden states (last token, over --samples rows) have the "
                     "smallest mean angular distance, arccos(cos)/pi. --choose greedy drops one layer per round "
                     "instead: each round scores the loss with each remaining unprotected layer skipped and drops "
@@ -274,7 +294,7 @@ def evaluate_parser() -> argparse.ArgumentParser:
     """The arguments of ``evaluate.py``."""
     parser = argparse.ArgumentParser(
         prog="evaluate.py",
-        description="Score one or more causal language models on the held-out tail of a dataset: mean token "
+        description="Score one or more causal language models on the held-out rows of a dataset: mean token "
                     "cross-entropy and perplexity over every token of each rendered conversation or text and over "
                     "the tokens of its assistant messages (none for text rows), the token counts, seconds and "
                     "parameter counts, and the greedy answers to a fixed set of chat prompts. Writes --out (JSON) "
@@ -283,7 +303,7 @@ def evaluate_parser() -> argparse.ArgumentParser:
                         help="a model folder (repeat for several; the first is the reference in the table)")
     parser.add_argument("--out", required=True, type=Path, metavar="FILE.json", help="the report file")
     parser.add_argument("--rows", type=_positive, default=200,
-                        help="score the first ROWS held-out rows (default 200)")
+                        help="score ROWS of the held-out rows, evenly spaced among them (default 200)")
     parser.add_argument("--max-new-tokens", type=_positive, default=96, metavar="TOKENS",
                         help="the answer length cap of each prompt (default 96)")
     _common(parser)
@@ -312,7 +332,7 @@ def train_parser() -> argparse.ArgumentParser:
     parser = _TrainParser(
         prog="train.py",
         description="Train every weight of a student (float32 weights and optimizer state, --precision autocast) to "
-                    "reproduce a frozen teacher on the dataset rows before the held-out tail: KL(teacher || student) "
+                    "reproduce a frozen teacher on the dataset rows outside the held-out rows: KL(teacher || student) "
                     "of the next-token distributions over real tokens, the cosine distance between student and "
                     "teacher hidden states at the layers prune.json's 'keep' maps, and optionally cross-entropy on "
                     "the data. AdamW with warmup and a cosine decay over the budget (--minutes and/or --steps, "
@@ -369,7 +389,7 @@ def train_parser() -> argparse.ArgumentParser:
                           help="score the student on --eval-rows held-out rows every M minutes and at the end "
                                "(default 5)")
     progress.add_argument("--eval-rows", type=_positive, default=64, metavar="ROWS",
-                          help="the first ROWS held-out rows (default 64)")
+                          help="ROWS of the held-out rows, evenly spaced among them (default 64)")
     progress.add_argument("--save-minutes", type=_positive_float, metavar="M",
                           help="write a checkpoint every M minutes and at the end (default: a third of --minutes, "
                                "at most 10; 10 with --steps alone); after a slow write the next one waits longer, "
@@ -391,21 +411,95 @@ PARSERS = {"prune": prune_parser, "evaluate": evaluate_parser, "train": train_pa
 # -- pure logic -------------------------------------------------------------------------------------
 
 def held_out_count(total: int) -> int:
-    """How many rows at the end of a ``total``-row dataset are held out."""
+    """How many rows of a ``total``-row dataset are held out: :data:`HELD_OUT_ROWS`, at most
+    :data:`HELD_OUT_SHARE` of them."""
     return min(HELD_OUT_ROWS, int(total * HELD_OUT_SHARE))
 
 
-def split_rows(total: int) -> tuple[range, range]:
-    """``(train, held_out)`` row index ranges of a ``total``-row dataset; held-out is the tail."""
-    cut = total - held_out_count(total)
-    return range(0, cut), range(cut, total)
+def held_out_rows(total: int) -> list[int]:
+    """The held-out row indices of a ``total``-row dataset, sorted: the rows split into :func:`held_out_count`
+    stretches of equal length (to one row), and one row drawn from each with :data:`HELD_OUT_SEED`."""
+    count = held_out_count(total)
+    generator = random.Random(HELD_OUT_SEED)
+    found = []
+    for stretch in range(count):
+        start, stop = stretch * total // count, (stretch + 1) * total // count
+        found.append(start + generator.randrange(stop - start))
+    return found
 
 
-def sample_rows(rows: range, count: int, seed: int) -> list[int]:
+class OtherRows(Sequence[int]):
+    """The indices ``0..total-1`` except the sorted ``excluded`` ones, in order, without listing them."""
+
+    def __init__(self, total: int, excluded: Sequence[int]) -> None:
+        self.total, self.excluded = total, list(excluded)
+        self._keys = [index - position for position, index in enumerate(self.excluded)]
+
+    def __len__(self) -> int:
+        return self.total - len(self.excluded)
+
+    def __getitem__(self, position: Any) -> Any:
+        if isinstance(position, slice):
+            return [self[index] for index in range(*position.indices(len(self)))]
+        if position < 0:
+            position += len(self)
+        if not 0 <= position < len(self):
+            raise IndexError(position)
+        return position + bisect.bisect_right(self._keys, position)
+
+    def __iter__(self) -> Iterator[int]:
+        next_index = 0
+        for skipped in [*self.excluded, self.total]:
+            yield from range(next_index, skipped)
+            next_index = skipped + 1
+
+
+def split_rows(total: int) -> tuple[OtherRows, list[int]]:
+    """``(train, held_out)`` row indices of a ``total``-row dataset: :func:`held_out_rows` and the others."""
+    held_out = held_out_rows(total)
+    return OtherRows(total, held_out), held_out
+
+
+def sample_rows(rows: Sequence[int], count: int, seed: int) -> list[int]:
     """``count`` row indices drawn from ``rows`` with ``seed`` (all of them when there are fewer), sorted."""
     if count >= len(rows):
         return list(rows)
     return sorted(random.Random(seed).sample(rows, count))
+
+
+def spread_rows(rows: Sequence[int], count: int) -> list[int]:
+    """``count`` of ``rows``, evenly spaced among them from the first (all of them when there are fewer)."""
+    if count >= len(rows):
+        return list(rows)
+    return [rows[position * len(rows) // count] for position in range(count)]
+
+
+def row_quotas(weights: Sequence[float], total: int, caps: Sequence[int | None] | None = None) -> list[int]:
+    """How many of ``total`` rows to take from each file: shares in proportion to ``weights``, rounded so they
+    add up to ``total`` (the largest remainders round up, the earlier file on a tie), a file with a known row
+    count in ``caps`` never above it, its excess shared among the others. Less than ``total`` in all only when
+    the caps leave no more."""
+    caps = list(caps) if caps is not None else [None] * len(weights)
+    quotas = [0] * len(weights)
+    open_files = [index for index, weight in enumerate(weights) if weight > 0 and caps[index] != 0]
+    left = total
+    while open_files and left > 0:
+        weight = sum(weights[index] for index in open_files)
+        shares = {index: left * weights[index] / weight for index in open_files}
+        full = [index for index in open_files if caps[index] is not None and shares[index] >= caps[index]]
+        if full:
+            for index in full:
+                quotas[index] = caps[index]
+                left -= caps[index]
+            open_files = [index for index in open_files if index not in full]
+            continue
+        for index in open_files:
+            quotas[index] = int(shares[index])
+        rest = left - sum(quotas[index] for index in open_files)
+        for index in sorted(open_files, key=lambda index: (quotas[index] - shares[index], index))[:rest]:
+            quotas[index] += 1
+        break
+    return quotas
 
 
 def data_files(folder: Path) -> list[Path]:
@@ -430,6 +524,42 @@ def folder_signature(folder: Path) -> str:
     file does."""
     return ";".join(f"{path.relative_to(folder)}:{path.stat().st_size}:{path.stat().st_mtime_ns}"
                     for path in data_files(folder))
+
+
+def dataset_record(folder: Path, rows: int) -> dict[str, Any]:
+    """What the reports record of the dataset read: the ``rows`` read, the count and bytes of the files under
+    ``folder`` (:func:`data_files`), a hash of their names and sizes (``signature``), and how the held-out rows
+    were drawn (``held_out``: :data:`HELD_OUT_SCHEME` and the count). :func:`dataset_change` compares two."""
+    found = [(str(path.relative_to(folder)), path.stat().st_size) for path in data_files(folder)]
+    listing = "\n".join(f"{name}:{size}" for name, size in found)
+    return {"rows": rows, "files": len(found), "bytes": sum(size for _, size in found),
+            "signature": hashlib.sha256(listing.encode("utf-8")).hexdigest()[:16],
+            "held_out": {"scheme": HELD_OUT_SCHEME, "count": held_out_count(rows)}}
+
+
+def _dataset_text(record: dict[str, Any], scheme: bool) -> str:
+    held = record.get("held_out") or {}
+    files = record.get("files", 0)
+    return (f"{record.get('rows', 0):,} rows read from {files} file{'' if files == 1 else 's'} of "
+            f"{record.get('bytes', 0):,} bytes (signature {record.get('signature')}), {held.get('count', 0):,} held out"
+            + (f" ({held.get('scheme')})" if scheme else ""))
+
+
+def dataset_change(recorded: dict[str, Any], now: dict[str, Any]) -> str | None:
+    """What differs between the :func:`dataset_record` of an earlier run (``recorded``) and this one's, in words;
+    None when they match."""
+    if all(recorded.get(key) == now.get(key) for key in ("rows", "files", "bytes", "signature", "held_out")):
+        return None
+    scheme = (recorded.get("held_out") or {}).get("scheme") != (now.get("held_out") or {}).get("scheme")
+    return (f"the dataset is not the one that run read: {_dataset_text(recorded, scheme)} then, "
+            f"{_dataset_text(now, scheme)} now; the held-out rows follow the rows read, so give the files that run "
+            "read, or run prune (and train) again on the dataset as it is")
+
+
+#: Why a report or checkpoint without a :func:`dataset_record` is refused.
+BEFORE_SAMPLED_HELD_OUT = ("comes from a version of the distill scripts that held out the last rows read; the "
+                           "held-out rows are now drawn across the whole dataset, so that model may have been "
+                           "measured or trained on rows held out now")
 
 
 class LayoutError(ValueError):
@@ -661,7 +791,8 @@ def run_record(report: dict[str, Any]) -> dict[str, Any]:
 
 def run_conflicts(report: dict[str, Any], data: Path, layout: Layout, max_rows: int | None) -> list[str]:
     """The flags to pass so that this run reads the rows the run of ``report`` read: one entry per difference in
-    ``--data``, the resolved layout or ``--max-rows``, with this run's value."""
+    ``--data``, the resolved layout or ``--max-rows``, with this run's value (:func:`check_run` also compares the
+    dataset itself)."""
     found = run_record(report)
     conflicts = []
     if "data" in found and found["data"] != str(Path(data)):
@@ -675,18 +806,28 @@ def run_conflicts(report: dict[str, Any], data: Path, layout: Layout, max_rows: 
     return conflicts
 
 
-def check_run(folder: Path, data: Path, layout: Layout, max_rows: int | None) -> Path | None:
-    """Stop the script when the ``train.json`` (else ``prune.json``) in the model ``folder`` records other data
-    arguments than these (:func:`run_conflicts`): the held-out tail depends on them. Returns the report checked,
-    or None when the folder holds neither."""
+def check_run(folder: Path, data: Path, layout: Layout, max_rows: int | None,
+              dataset: dict[str, Any]) -> Path | None:
+    """Stop the script when the ``train.json`` (else ``prune.json``) in the model ``folder`` comes from a run on
+    other rows: it records no :func:`dataset_record` (a run of the scripts that held out the last rows), other
+    data arguments than these (:func:`run_conflicts`), or another dataset than ``dataset``
+    (:func:`dataset_change`). The held-out rows depend on all of them. Returns the report checked, or None when
+    the folder holds neither."""
     for name in ("train.json", "prune.json"):
         path = folder / name
         if path.is_file():
-            conflicts = run_conflicts(json.loads(path.read_text(encoding="utf-8")), data, layout, max_rows)
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(report.get("dataset"), dict):
+                raise SystemExit(f"{path} {BEFORE_SAMPLED_HELD_OUT}: prune the teacher again with these scripts (and "
+                                 "train the new student) instead")
+            conflicts = run_conflicts(report, data, layout, max_rows)
             if conflicts:
                 raise SystemExit(f"{path} comes from a run on other rows: pass {'; '.join(conflicts)}. The held-out "
-                                 "tail is the end of the rows read, so other values would score or train on rows "
+                                 "rows are drawn from the rows read, so other values would score or train on rows "
                                  "that run trained on or measured")
+            change = dataset_change(report["dataset"], dataset)
+            if change:
+                raise SystemExit(f"{path}: {change}")
             return path
     return None
 
@@ -858,8 +999,9 @@ def greedy_rounds(score: Any, layers: int, keep_first: int, keep_last: int, max_
             stopped = {"rule": "no_finite_loss", "why": f"no candidate of round {record['round']} has a finite loss"}
         elif threshold is not None and losses[best] > threshold:
             flag = "--max-loss" if rule == "max_loss" else "--max-loss-ratio"
-            stopped = {"rule": rule, "why": f"the best drop, layer {best}, would give loss {losses[best]:.5f}, above "
-                                            f"{threshold:.5f} ({flag})"}
+            stopped = {"rule": rule, "loss": losses[best],
+                       "why": f"the best drop, layer {best}, would give loss {losses[best]:.5f}, above {threshold:.5f} "
+                              f"({flag})"}
         else:
             stopped = {}
             record["dropped"], record["loss"] = best, _finite(losses[best])
@@ -872,6 +1014,22 @@ def greedy_rounds(score: Any, layers: int, keep_first: int, keep_last: int, max_
         if stopped:
             break
     return {"keep": keep, "dropped": dropped, "loss": loss, "rounds": rounds, "stopped": stopped}
+
+
+def no_drop_advice(stopped: dict[str, Any], teacher_loss: float, precision: str) -> str:
+    """What to change when a greedy run dropped no layer, from its ``stopped`` record (:func:`greedy_rounds`): the
+    loss rule's smallest value that allows the best drop, lower protection, or float32."""
+    rule = stopped["rule"]
+    if rule == "max_loss":
+        return f"give --max-loss {math.ceil(stopped['loss'] * 1e5) / 1e5:.5f} or more to allow that drop"
+    if rule == "max_loss_ratio":
+        ratio = math.ceil(stopped["loss"] / teacher_loss * 1e4) / 1e4
+        return f"give --max-loss-ratio {ratio:.4f} or more to allow that drop (its loss over the teacher's)"
+    if rule == "no_candidates":
+        return "lower --keep-first or --keep-last to leave layers that can be dropped"
+    if precision != "fp32":
+        return f"try --precision fp32 (now {precision})"
+    return "the losses are not finite in fp32 either: check the scoring rows (--choose-rows, --seed, --max-seq)"
 
 
 def removed_runs(keep: Sequence[int], layers: int) -> list[tuple[int, int]]:
@@ -1067,10 +1225,20 @@ def unreadable_name(name: str) -> str:
 
 
 def resume_conflicts(saved: dict[str, Any], now: dict[str, Any]) -> list[str]:
-    """The :data:`RESUME_FIXED` arguments whose values differ between the checkpoint's run and this one (an
-    argument the checkpoint does not record, from a run before it existed, is not compared). ``train`` records
-    the resolved layout under ``format`` and ``column``, so a detected layout and the same one given match."""
-    return [key for key in RESUME_FIXED if key in saved and saved[key] != now.get(key)]
+    """Why the checkpoint whose run recorded ``saved`` cannot be continued by a run of ``now``, one entry each:
+    a :data:`RESUME_FIXED` argument that differs (``--name old (now new)``; an argument the checkpoint does not
+    record, from a run before it existed, is not compared), and a ``dataset`` (:func:`dataset_record`) that is
+    missing (a run that held out the last rows) or differs (:func:`dataset_change`). ``train`` records the
+    resolved layout under ``format`` and ``column``, so a detected layout and the same one given match."""
+    found = [f"--{key.replace('_', '-')} {saved[key]!r} (now {now.get(key)!r})"
+             for key in RESUME_FIXED if key in saved and saved[key] != now.get(key)]
+    if not isinstance(saved.get("dataset"), dict):
+        found.append(f"the checkpoint {BEFORE_SAMPLED_HELD_OUT}")
+    else:
+        change = dataset_change(saved["dataset"], now["dataset"])
+        if change:
+            found.append(change)
+    return found
 
 
 
@@ -1109,33 +1277,71 @@ def load_model(folder: Path, where: str) -> tuple[Any, Any]:
     return model, tokenizer
 
 
-def _first_rows(folder: str, count: int, signature: str) -> Iterator[dict[str, Any]]:
-    """The first ``count`` rows of the dataset in ``folder``, streamed (``signature`` only keys the cache)."""
+def _split(found: Any) -> Any:
+    return found["train"] if "train" in found else found[next(iter(found))]
+
+
+def _quota_rows(folder: str, shards: list[int], quotas: list[int], signature: str) -> Iterator[dict[str, Any]]:
+    """The first ``quotas[i]`` rows of shard (file) ``shards[i]`` of the dataset in ``folder``, streamed, shard
+    after shard (``signature`` only keys the cache). ``Dataset.from_generator`` treats list arguments as shards
+    and calls this once per item (both lists cut alike), in order."""
     import datasets
-    found = datasets.load_dataset(folder, streaming=True)
-    yield from (found["train"] if "train" in found else found[next(iter(found))]).take(count)
+    streamed = _split(datasets.load_dataset(folder, streaming=True))
+    for index, count in zip(shards, quotas):
+        yield from streamed.shard(num_shards=streamed.num_shards, index=index).take(count)
+
+
+def file_rows(path: str) -> int | None:
+    """The row count a parquet file's metadata records; None for another kind of file."""
+    if not path.endswith(".parquet"):
+        return None
+    import pyarrow.parquet
+    return pyarrow.parquet.ParquetFile(path).metadata.num_rows
+
+
+def shard_quotas(folder: Path, streamed: Any, max_rows: int) -> tuple[list[int], str]:
+    """``(quotas, how)``: how many rows :func:`_quota_rows` takes from each shard of the streamed split, and
+    how they were shared out. One shard gives its first ``max_rows``; several, whose files are the split's
+    data files, a share each by :func:`row_quotas`, weighted by the files' row counts when every file is
+    parquet, else by their sizes."""
+    import datasets
+    if streamed.num_shards == 1:
+        return [max_rows], "the first rows of its one file"
+    files = [str(path) for path in _split(datasets.load_dataset_builder(str(folder)).config.data_files)]
+    if len(files) != streamed.num_shards:
+        raise SystemExit(f"--data {folder}: the split streams as {streamed.num_shards} shards but has {len(files)} "
+                         "data files; --max-rows takes rows from each file, so read it without --max-rows or give "
+                         "--data a folder of the files wanted")
+    counts = [file_rows(path) for path in files]
+    if all(count is not None for count in counts):
+        return row_quotas(counts, max_rows, counts), f"from the start of each of {len(files)} files, by their row counts"
+    sizes = [Path(path).stat().st_size for path in files]
+    return row_quotas(sizes, max_rows), f"from the start of each of {len(files)} files, by their sizes"
 
 
 def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
     """The ``train`` split (or the first) of the dataset in ``folder``, read by ``datasets.load_dataset`` (a
-    Hugging Face dataset repo, or parquet, json/jsonl, csv, txt or zipped txt files). With ``max_rows``, only its
-    first ``max_rows`` rows, streamed into a cached dataset (``Dataset.from_generator``, keyed by the folder's
-    files), so a large dataset is not converted in full. A folder it cannot read stops the script naming what
-    the folder holds."""
+    Hugging Face dataset repo, or parquet, json/jsonl, csv, txt or zipped txt files), its files in name order.
+    With ``max_rows``, ``max_rows`` rows (:func:`shard_quotas`: a share from the start of each file, or the
+    first rows of one file), streamed into a cached dataset (``Dataset.from_generator``, keyed by the folder's
+    files and the shares), so a large dataset is not converted in full. A folder it cannot read stops the
+    script naming what the folder holds."""
     import datasets
     if not folder.is_dir():
         raise SystemExit(f"--data {folder} is not a folder; give the dataset folder (a recipe's hf dest)")
     size = sum(path.stat().st_size for path in data_files(folder))
     if max_rows is None and size > LARGE_FOLDER_BYTES:
-        say(f"{folder} holds {size / 2 ** 30:.1f} GiB; reading every row (--max-rows N reads only the first N)")
+        say(f"{folder} holds {size / 2 ** 30:.1f} GiB; reading every row (--max-rows N reads only N)")
     try:
         if max_rows is None:
-            found = datasets.load_dataset(str(folder))
-            return found["train"] if "train" in found else found[next(iter(found))]
-        streamed = datasets.load_dataset(str(folder), streaming=True)
-        features = (streamed["train"] if "train" in streamed else streamed[next(iter(streamed))]).features
-        return datasets.Dataset.from_generator(_first_rows, features=features, gen_kwargs={
-            "folder": str(folder), "count": max_rows, "signature": folder_signature(folder)})
+            return _split(datasets.load_dataset(str(folder)))
+        streamed = _split(datasets.load_dataset(str(folder), streaming=True))
+        quotas, how = shard_quotas(folder, streamed, max_rows)
+        say(f"--max-rows {max_rows}: {sum(quotas):,} rows {how}"
+            + (f" ({min(quotas):,} to {max(quotas):,} each)" if len(quotas) > 1 else ""))
+        return datasets.Dataset.from_generator(_quota_rows, features=streamed.features, gen_kwargs={
+            "folder": str(folder), "shards": list(range(len(quotas))), "quotas": quotas,
+            "signature": folder_signature(folder)})
     except Exception as error:  # whatever datasets raises for a folder it cannot read
         text = f"{type(error).__name__}: {error}"
         raise SystemExit(f"--data {folder}: datasets.load_dataset cannot read it ({text}); the folder holds "
@@ -1152,10 +1358,11 @@ def data_errors(data: Path) -> Iterator[None]:
         raise SystemExit(f"--data {data}: {error}") from None
 
 
-def open_rows(args: argparse.Namespace) -> tuple[Any, Layout]:
-    """``(rows, layout)`` of ``--data``: :func:`open_dataset` (``--max-rows``), :func:`detect_layout` on its first
-    rows with ``--format`` and ``--column``, and :func:`row_content` over the first :data:`CHECK_ROWS` rows, so a
-    layout it cannot tell or a row of another shape stops the script before any model loads."""
+def open_rows(args: argparse.Namespace) -> tuple[Any, Layout, dict[str, Any]]:
+    """``(rows, layout, dataset)`` of ``--data``: :func:`open_dataset` (``--max-rows``), :func:`detect_layout` on
+    its first rows with ``--format`` and ``--column``, :func:`row_content` over the first :data:`CHECK_ROWS` rows
+    (so a layout it cannot tell or a row of another shape stops the script before any model loads), and the
+    :func:`dataset_record` the reports keep."""
     rows = open_dataset(args.data, args.max_rows)
     first = rows.select(range(min(CHECK_ROWS, len(rows)))).to_list()
     with data_errors(args.data):
@@ -1163,9 +1370,11 @@ def open_rows(args: argparse.Namespace) -> tuple[Any, Layout]:
         for index, row in enumerate(first):
             with contextlib.suppress(SkipRow):
                 row_content(row, layout, index)
-    limit = f" (the first --max-rows {args.max_rows})" if args.max_rows else ""
-    say(f"{args.data}: {len(rows):,} rows{limit}; {describe_layout(layout)}")
-    return rows, layout
+    dataset = dataset_record(args.data, len(rows))
+    limit = f" (--max-rows {args.max_rows})" if args.max_rows else ""
+    say(f"{args.data}: {len(rows):,} rows{limit}, {dataset['held_out']['count']:,} held out across them; "
+        f"{describe_layout(layout)}")
+    return rows, layout, dataset
 
 
 def tokenize_row(tokenizer: Any, row: dict[str, Any], layout: Layout, max_seq: int, kwargs: dict[str, Any],
@@ -1230,6 +1439,21 @@ def tokenize_rows(rows: Any, indices: range, tokenizer: Any, layout: Layout, max
                       fn_kwargs={"tokenizer": tokenizer, "layout": layout, "max_seq": max_seq, "kwargs": kwargs,
                                  "first": indices.start},
                       desc="tokenizing")
+
+
+def padded_batch(id_lists: list[list[int]], pad: int, where: str) -> tuple[Any, Any, Any]:
+    """``(ids, mask, labels)`` of a right-padded batch on ``where``; ``labels`` is the next token, -100 where
+    there is none (padding and each row's last token)."""
+    import torch
+    longest = max(map(len, id_lists))
+    ids = torch.full((len(id_lists), longest), pad, dtype=torch.long)
+    mask = torch.zeros((len(id_lists), longest), dtype=torch.long)
+    for row, found in enumerate(id_lists):
+        ids[row, :len(found)] = torch.tensor(found, dtype=torch.long)
+        mask[row, :len(found)] = 1
+    labels = torch.full_like(ids, -100)
+    labels[:, :-1] = torch.where(mask[:, 1:].bool(), ids[:, 1:], -100)
+    return ids.to(where), mask.to(where), labels.to(where)
 
 
 def decoder_layers(model: Any) -> tuple[str, Any]:
