@@ -360,7 +360,9 @@ recipe's comment). For the large ones, give `--max-rows N`:
 
 A folder of several files is read in file-name order. `--max-rows N` takes a share of N from the start
 of each file, in proportion to its rows (from the parquet metadata when every file is parquet) or else
-to its size; a single file gives its first N rows.
+to its size; a file with fewer rows than its share passes the rest on to the others, so N rows are read
+whenever the dataset holds them. A single file gives its first N rows. Each distinct `--max-rows` keeps
+its own copy of the rows in the Hugging Face datasets cache on the VM.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
 checks ARGS with the script's own parser on the local computer, and starts the job (id
@@ -379,9 +381,9 @@ read are cut into that many equal stretches and one row is drawn from each with 
 three scripts hold out the same rows whatever their `--seed`. `prune` never reads them, `train` trains
 only on the other rows (and scores a few held-out rows to log progress), `evaluate` reads only them.
 `prune.json`, `train.json` and `evaluate`'s report record the dataset (rows read, the count, bytes and a
-hash of the names and sizes of its files, and how the held-out rows were drawn); `train` and `evaluate`
-refuse a model whose report records other `--data`, layout, `--max-rows` or dataset, and one pruned or
-trained by scripts that held out the last rows read (prune it again). `train --resume` refuses such a
+hash of the names and sizes of the data files read, and how the held-out rows were drawn); `train` and
+`evaluate` refuse a model whose report records other `--data`, layout, `--max-rows` or dataset, and a
+model whose report records no dataset is refused (prune it again). `train --resume` checks its
 checkpoint the same way.
 
 - `prune` removes `--fraction` (default 0.25, rounded to the nearest count, a half up: 30 layers lose 8)

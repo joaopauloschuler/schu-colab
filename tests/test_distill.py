@@ -564,11 +564,73 @@ def test_the_dataset_record_names_the_files_and_the_held_out_scheme(tmp_path: Pa
     assert lib.dataset_change(first, lib.dataset_record(tmp_path, 40)) is None
     (tmp_path / "b.parquet").write_bytes(b"y" * 30)
     change = lib.dataset_change(first, lib.dataset_record(tmp_path, 120))
-    assert change.startswith("the dataset is not the one that run read: 40 rows read from 1 file of 10 bytes ")
-    assert "4 held out then, 120 rows read from 2 files of 40 bytes" in change and "12 held out now" in change
+    assert change.startswith("the dataset is not the one that run read: 40 rows from 1 files in the folder of 10 "
+                             "bytes ")
+    assert "4 held out then, 120 rows from 2 files in the folder of 40 bytes" in change and "12 held out now" in change
     assert change.endswith("on the dataset as it is") and lib.HELD_OUT_SCHEME not in change
     other = {**first, "held_out": {"scheme": "the last rows", "count": 4}}
     assert "4 held out (the last rows) then" in lib.dataset_change(other, first)
+
+
+def test_the_dataset_record_of_the_data_files_read_leaves_other_files_out(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir()
+    train, test = tmp_path / "data" / "train-0.parquet", tmp_path / "data" / "test-0.parquet"
+    train.write_bytes(b"x" * 10)
+    test.write_bytes(b"y" * 7)
+    (tmp_path / "README.md").write_text("one", encoding="utf-8")
+    read = lib.dataset_record(tmp_path, 40, [train])
+    assert (read["files"], read["bytes"], read["scope"]) == (1, 10, "data files read")
+    (tmp_path / "README.md").write_text("a new card", encoding="utf-8")
+    test.write_bytes(b"z" * 9)
+    assert lib.dataset_change(read, lib.dataset_record(tmp_path, 40, [train])) is None
+    assert lib.dataset_record(tmp_path, 40)["scope"] == "files in the folder"
+    assert lib.dataset_record(tmp_path, 40)["files"] == 3
+
+
+def test_plan_quotas_by_row_counts_by_sizes_or_one_file() -> None:
+    assert lib.plan_quotas(1, [None], [5], 300) == ([300], "from the start of its one file")
+    assert lib.plan_quotas(2, [30, 10], [1, 1], 20) == ([15, 5], "from the start of each of 2 files, by their row counts")
+    assert lib.plan_quotas(2, [30, None], [300, 100], 20) == ([15, 5], "from the start of each of 2 files, by their sizes")
+    with pytest.raises(ValueError, match="the split streams as 3 shards but has 2 data files"):
+        lib.plan_quotas(3, [None, None], [1, 1], 20)
+
+
+def fake_read(shards: list[list[str]]) -> Any:
+    calls: list[tuple[int, int, int]] = []
+
+    def read(shard: int, skip: int, count: int) -> list[str]:
+        calls.append((shard, skip, count))
+        return shards[shard][skip:skip + count]
+
+    read.calls = calls  # type: ignore[attr-defined]
+    return read
+
+
+def test_read_quotas_passes_a_short_file_on_and_continues_the_first_files() -> None:
+    short = [f"a{index}" for index in range(15)]  # few long rows in a file as large as the other
+    many = [f"b{index}" for index in range(2000)]
+    quotas = lib.row_quotas([1, 1], 1500)
+    assert quotas == [750, 750]
+    read = fake_read([short, many])
+    rows = list(lib.read_quotas(quotas, read))
+    assert len(rows) == 1500 and rows[:15] == short and rows[15:] == many[:1485]
+    assert read.calls == [(0, 0, 750), (1, 0, 1485)]
+    read = fake_read([many, short])
+    rows = list(lib.read_quotas(quotas, read))
+    assert len(rows) == 1500 and rows == many[:750] + short + many[750:1485]
+    assert read.calls == [(0, 0, 750), (1, 0, 750), (0, 750, 735)]
+    assert list(lib.read_quotas(quotas, fake_read([short, many[:20]]))) == short + many[:20]
+    assert list(lib.read_quotas(quotas, fake_read([short, many]))) == list(lib.read_quotas(quotas, fake_read([short, many])))
+    assert list(lib.read_quotas([0, 3], fake_read([short, many]))) == many[:3]
+
+
+def test_the_max_rows_line_says_what_was_read() -> None:
+    assert lib.max_rows_line(1500, 1500, [750, 750], "from the start of each of 2 files, by their sizes") == (
+        "--max-rows 1500: 1,500 rows read from the start of each of 2 files, by their sizes (shares of 750 to 750)")
+    assert lib.max_rows_line(5000, 2015, [2500, 2500], "by sizes").endswith(
+        "; the dataset holds only 2,015 rows, all read")
+    assert lib.max_rows_line(10, 10, [10], "from the start of its one file") == (
+        "--max-rows 10: 10 rows read from the start of its one file")
 
 
 def test_a_model_from_a_run_on_other_rows_is_refused(tmp_path: Path) -> None:
@@ -585,8 +647,8 @@ def test_a_model_from_a_run_on_other_rows_is_refused(tmp_path: Path) -> None:
     (tmp_path / "prune.json").write_text(json.dumps(prune), encoding="utf-8")
     assert lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000, DATASET) == tmp_path / "prune.json"
     grown = {**DATASET, "rows": 460341, "files": 5, "signature": "fedcba9876543210"}
-    with pytest.raises(SystemExit, match=r"prune.json: the dataset is not the one that run read: 100,000 rows read "
-                                         r"from 2 files .* then, 460,341 rows read from 5 files"):
+    with pytest.raises(SystemExit, match=r"prune.json: the dataset is not the one that run read: 100,000 rows from "
+                                         r"2 data files read .* then, 460,341 rows from 5 data files read"):
         lib.check_run(tmp_path, Path("/content/data/D"), TEXT, 100000, grown)
     (tmp_path / "train.json").write_text(json.dumps(train), encoding="utf-8")
     with pytest.raises(SystemExit, match=r"train.json comes from a run on other rows: pass --max-rows left out "
@@ -598,8 +660,10 @@ def test_a_model_from_a_run_that_held_out_the_last_rows_is_refused(tmp_path: Pat
     old = {"data": "/content/data/D", "layout": {"format": "text", "column": "text", "detected": True},
            "max_rows": None, "keep": [0, 1]}
     (tmp_path / "prune.json").write_text(json.dumps(old), encoding="utf-8")
-    with pytest.raises(SystemExit, match=r"prune.json comes from a version of the distill scripts that held out the "
-                                         r"last rows read; .* rows held out now: prune the teacher again"):
+    with pytest.raises(SystemExit, match=r"prune.json records no dataset \(rows read, files, held-out rows\), so the "
+                                         r"rows it was trained or measured on cannot be told apart from the held-out "
+                                         r"rows: prune the teacher again with these scripts \(and train the new "
+                                         r"student\)$"):
         lib.check_run(tmp_path, Path("/content/data/D"), TEXT, None, DATASET)
 
 
@@ -862,7 +926,9 @@ def test_resume_refuses_changed_data_arguments_and_allows_a_new_budget() -> None
 def test_resume_refuses_a_checkpoint_from_a_run_that_held_out_the_last_rows() -> None:
     now = vars(lib.train_parser().parse_args(TRAIN_ARGS)) | {"dataset": DATASET}
     old = {key: value for key, value in now.items() if key != "dataset"}
-    assert lib.resume_conflicts(old, now) == [f"the checkpoint {lib.BEFORE_SAMPLED_HELD_OUT}"]
+    assert lib.resume_conflicts(old, now) == [
+        "the checkpoint records no dataset (rows read, files, held-out rows), so the rows it was trained on cannot be "
+        "told apart from the held-out rows: start again without --resume, with another --out"]
 
 
 def test_no_drop_advice_says_what_to_change() -> None:

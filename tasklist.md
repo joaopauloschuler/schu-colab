@@ -92,8 +92,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 26 — greedy layer dropping in `prune`.** `--choose greedy`: each round drops the layer whose
   removal raises the loss least; it stops at `--max-loss`, `--max-loss-ratio` (relative to the teacher's loss) or `--max-drops`.
 - [x] **Step 27 — distill: dataset reading.** Held-out rows drawn as a seeded sample, one row in each of equal
-  stretches of the rows read, instead of the tail; in a folder of several files, `--max-rows` takes a share from
-  the start of every file, by row counts (parquet) or sizes; the dataset (rows, files, bytes, a hash of names and
-  sizes, the held-out scheme) recorded in prune.json, train.json and evaluate's report and compared by
-  `check_run` and `--resume`, which refuse reports and checkpoints from the tail scheme; prune's loss scans
-  score rows in padded batches.
+  stretches of the rows read; in a folder of several files, `--max-rows` takes a share from the start of every
+  file, by row counts (parquet) or sizes, a file's shortfall passed on; the dataset (rows, data files, bytes, a
+  hash of names and sizes, the held-out scheme) recorded in prune.json, train.json and evaluate's report and
+  compared by `check_run` and `--resume`, which refuse reports and checkpoints that record no dataset; prune's
+  loss scans score rows in padded batches.

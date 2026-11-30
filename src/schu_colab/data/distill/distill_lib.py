@@ -192,7 +192,8 @@ def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
                            "conversations, messages or text when several do)")
     data.add_argument("--max-rows", type=_positive, metavar="N",
                       help="read only N rows: from a dataset of several files, a share from the start of each file, in "
-                           "proportion to its rows (parquet) or else its size; from one file, its first N rows. The "
+                           "proportion to its rows (parquet) or else its size, a file with fewer rows passing the rest "
+                           "on; from one file, its first N rows. The "
                            "held-out rows are drawn from them, so give prune, train and evaluate the same N "
                            "(default: every row)")
     parser.add_argument("--max-seq", type=_positive, default=512, metavar="TOKENS",
@@ -526,13 +527,83 @@ def folder_signature(folder: Path) -> str:
                     for path in data_files(folder))
 
 
-def dataset_record(folder: Path, rows: int) -> dict[str, Any]:
-    """What the reports record of the dataset read: the ``rows`` read, the count and bytes of the files under
-    ``folder`` (:func:`data_files`), a hash of their names and sizes (``signature``), and how the held-out rows
-    were drawn (``held_out``: :data:`HELD_OUT_SCHEME` and the count). :func:`dataset_change` compares two."""
-    found = [(str(path.relative_to(folder)), path.stat().st_size) for path in data_files(folder)]
+#: ``scope`` of a :func:`dataset_record` made from the split's data files, and of one made from the whole folder.
+SCOPES = ("data files read", "files in the folder")
+
+
+def _file_name(path: Path, folder: Path) -> str:
+    with contextlib.suppress(ValueError):
+        return str(path.relative_to(folder))
+    return str(path)
+
+
+#: How ``--max-rows`` takes rows from several files; part of the cache key of the rows read, since
+#: ``Dataset.from_generator`` keys an importable generator by its name, not its body.
+QUOTA_SCHEME = ("a share from the start of each file; a file's shortfall goes to the next files, then the rest "
+                "comes from the first files' continuation")
+
+
+def plan_quotas(shards: int, counts: Sequence[int | None], sizes: Sequence[int],
+                max_rows: int) -> tuple[list[int], str]:
+    """``(quotas, how)``: the rows to take from each of ``shards`` shards and how they were shared out. One shard
+    gives its first ``max_rows``; several, which must be the split's data files (``counts``, their row counts
+    where known, and ``sizes``, one per file; a ValueError otherwise), get :func:`row_quotas` shares weighted by
+    the row counts when every file has one, else by the sizes."""
+    if shards == 1:
+        return [max_rows], "from the start of its one file"
+    if len(sizes) != shards:
+        raise ValueError(f"the split streams as {shards} shards but has {len(sizes)} data files; --max-rows takes "
+                         "rows from each file, so read it without --max-rows or give --data a folder of the files "
+                         "wanted")
+    if all(count is not None for count in counts):
+        return row_quotas(counts, max_rows, counts), f"from the start of each of {shards} files, by their row counts"
+    return row_quotas(sizes, max_rows), f"from the start of each of {shards} files, by their sizes"
+
+
+def read_quotas(quotas: Sequence[int], read: Any) -> Iterator[Any]:
+    """The rows :data:`QUOTA_SCHEME` takes, in order: ``quotas[i]`` rows from the start of shard ``i``, plus what
+    the shards before it fell short by; then, while rows are still missing, the continuation of each shard
+    that was not used up, first shard first. ``read(shard, skip, count)`` gives up to ``count`` rows of
+    ``shard`` after its first ``skip``. Fewer rows than ``sum(quotas)`` only when the shards hold no more."""
+    taken = [0] * len(quotas)
+    used_up = [False] * len(quotas)
+    missing = 0
+    for shard, quota in enumerate(quotas):
+        wanted = quota + missing
+        if wanted:
+            for row in read(shard, 0, wanted):
+                taken[shard] += 1
+                yield row
+        used_up[shard] = taken[shard] < wanted
+        missing = wanted - taken[shard]
+    for shard in range(len(quotas)):
+        if missing <= 0:
+            break
+        if used_up[shard]:
+            continue
+        for row in read(shard, taken[shard], missing):
+            missing -= 1
+            yield row
+
+
+def max_rows_line(max_rows: int, read: int, quotas: Sequence[int], how: str) -> str:
+    """The log line of a ``--max-rows`` read: the rows read, ``how`` the shares were made and their range, and
+    whether the dataset held fewer rows than asked for."""
+    shares = f" (shares of {min(quotas):,} to {max(quotas):,})" if len(quotas) > 1 else ""
+    short = f"; the dataset holds only {read:,} rows, all read" if read < max_rows else ""
+    return f"--max-rows {max_rows}: {read:,} rows read {how}{shares}{short}"
+
+
+def dataset_record(folder: Path, rows: int, read: Sequence[Path] | None = None) -> dict[str, Any]:
+    """What the reports record of the dataset read: the ``rows`` read, the count and bytes of the data files
+    ``read`` (the split's; without them, every file under ``folder``, :func:`data_files`, as ``scope`` says), a
+    hash of their names (relative to ``folder``) and sizes (``signature``), and how the held-out rows were drawn
+    (``held_out``: :data:`HELD_OUT_SCHEME` and the count). :func:`dataset_change` compares two."""
+    files = sorted(read) if read is not None else data_files(folder)
+    found = [(_file_name(path, folder), path.stat().st_size) for path in files]
     listing = "\n".join(f"{name}:{size}" for name, size in found)
     return {"rows": rows, "files": len(found), "bytes": sum(size for _, size in found),
+            "scope": SCOPES[0] if read is not None else SCOPES[1],
             "signature": hashlib.sha256(listing.encode("utf-8")).hexdigest()[:16],
             "held_out": {"scheme": HELD_OUT_SCHEME, "count": held_out_count(rows)}}
 
@@ -540,7 +611,7 @@ def dataset_record(folder: Path, rows: int) -> dict[str, Any]:
 def _dataset_text(record: dict[str, Any], scheme: bool) -> str:
     held = record.get("held_out") or {}
     files = record.get("files", 0)
-    return (f"{record.get('rows', 0):,} rows read from {files} file{'' if files == 1 else 's'} of "
+    return (f"{record.get('rows', 0):,} rows from {files} {record.get('scope', SCOPES[0])} of "
             f"{record.get('bytes', 0):,} bytes (signature {record.get('signature')}), {held.get('count', 0):,} held out"
             + (f" ({held.get('scheme')})" if scheme else ""))
 
@@ -556,10 +627,9 @@ def dataset_change(recorded: dict[str, Any], now: dict[str, Any]) -> str | None:
             "read, or run prune (and train) again on the dataset as it is")
 
 
-#: Why a report or checkpoint without a :func:`dataset_record` is refused.
-BEFORE_SAMPLED_HELD_OUT = ("comes from a version of the distill scripts that held out the last rows read; the "
-                           "held-out rows are now drawn across the whole dataset, so that model may have been "
-                           "measured or trained on rows held out now")
+#: Why a report or checkpoint without a :func:`dataset_record` is refused (``{what}``: what its run did to rows).
+NO_DATASET_RECORD = ("records no dataset (rows read, files, held-out rows), so the rows it was {what} on cannot be "
+                     "told apart from the held-out rows")
 
 
 class LayoutError(ValueError):
@@ -809,8 +879,7 @@ def run_conflicts(report: dict[str, Any], data: Path, layout: Layout, max_rows: 
 def check_run(folder: Path, data: Path, layout: Layout, max_rows: int | None,
               dataset: dict[str, Any]) -> Path | None:
     """Stop the script when the ``train.json`` (else ``prune.json``) in the model ``folder`` comes from a run on
-    other rows: it records no :func:`dataset_record` (a run of the scripts that held out the last rows), other
-    data arguments than these (:func:`run_conflicts`), or another dataset than ``dataset``
+    other rows: it records no :func:`dataset_record`, other data arguments than these (:func:`run_conflicts`), or another dataset than ``dataset``
     (:func:`dataset_change`). The held-out rows depend on all of them. Returns the report checked, or None when
     the folder holds neither."""
     for name in ("train.json", "prune.json"):
@@ -818,8 +887,8 @@ def check_run(folder: Path, data: Path, layout: Layout, max_rows: int | None,
         if path.is_file():
             report = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(report.get("dataset"), dict):
-                raise SystemExit(f"{path} {BEFORE_SAMPLED_HELD_OUT}: prune the teacher again with these scripts (and "
-                                 "train the new student) instead")
+                raise SystemExit(f"{path} {NO_DATASET_RECORD.format(what='trained or measured')}: prune the teacher "
+                                 "again with these scripts (and train the new student)")
             conflicts = run_conflicts(report, data, layout, max_rows)
             if conflicts:
                 raise SystemExit(f"{path} comes from a run on other rows: pass {'; '.join(conflicts)}. The held-out "
@@ -1228,19 +1297,18 @@ def resume_conflicts(saved: dict[str, Any], now: dict[str, Any]) -> list[str]:
     """Why the checkpoint whose run recorded ``saved`` cannot be continued by a run of ``now``, one entry each:
     a :data:`RESUME_FIXED` argument that differs (``--name old (now new)``; an argument the checkpoint does not
     record, from a run before it existed, is not compared), and a ``dataset`` (:func:`dataset_record`) that is
-    missing (a run that held out the last rows) or differs (:func:`dataset_change`). ``train`` records the
+    missing or differs (:func:`dataset_change`). ``train`` records the
     resolved layout under ``format`` and ``column``, so a detected layout and the same one given match."""
     found = [f"--{key.replace('_', '-')} {saved[key]!r} (now {now.get(key)!r})"
              for key in RESUME_FIXED if key in saved and saved[key] != now.get(key)]
     if not isinstance(saved.get("dataset"), dict):
-        found.append(f"the checkpoint {BEFORE_SAMPLED_HELD_OUT}")
+        found.append(f"the checkpoint {NO_DATASET_RECORD.format(what='trained')}: start again without --resume, "
+                     "with another --out")
     else:
         change = dataset_change(saved["dataset"], now["dataset"])
         if change:
             found.append(change)
     return found
-
-
 
 
 def chunk_rows(vocabulary: int, elements: int = 1 << 25) -> int:
@@ -1281,50 +1349,53 @@ def _split(found: Any) -> Any:
     return found["train"] if "train" in found else found[next(iter(found))]
 
 
-def _quota_rows(folder: str, shards: list[int], quotas: list[int], signature: str) -> Iterator[dict[str, Any]]:
-    """The first ``quotas[i]`` rows of shard (file) ``shards[i]`` of the dataset in ``folder``, streamed, shard
-    after shard (``signature`` only keys the cache). ``Dataset.from_generator`` treats list arguments as shards
-    and calls this once per item (both lists cut alike), in order."""
+def _quota_rows(folder: str, quotas: tuple[int, ...], scheme: str, signature: str) -> Iterator[dict[str, Any]]:
+    """The rows :func:`read_quotas` takes with ``quotas`` from the shards (files) of the dataset in ``folder``,
+    streamed. ``quotas`` is a tuple because ``Dataset.from_generator`` would split a list into separate calls;
+    ``scheme`` (:data:`QUOTA_SCHEME`) and ``signature`` only key the cache."""
     import datasets
     streamed = _split(datasets.load_dataset(folder, streaming=True))
-    for index, count in zip(shards, quotas):
-        yield from streamed.shard(num_shards=streamed.num_shards, index=index).take(count)
+
+    def read(shard: int, skip: int, count: int) -> Iterable[dict[str, Any]]:
+        return streamed.shard(num_shards=streamed.num_shards, index=shard).skip(skip).take(count)
+
+    yield from read_quotas(list(quotas), read)
 
 
-def file_rows(path: str) -> int | None:
+def split_files(folder: Path) -> list[Path] | None:
+    """The data files of the split :func:`open_dataset` reads, in the order it reads them; None when the builder
+    names none."""
+    import datasets
+    found = datasets.load_dataset_builder(str(folder)).config.data_files
+    return [Path(str(path)) for path in _split(found)] if found else None
+
+
+def file_rows(path: Path) -> int | None:
     """The row count a parquet file's metadata records; None for another kind of file."""
-    if not path.endswith(".parquet"):
+    if path.suffix != ".parquet":
         return None
     import pyarrow.parquet
     return pyarrow.parquet.ParquetFile(path).metadata.num_rows
 
 
 def shard_quotas(folder: Path, streamed: Any, max_rows: int) -> tuple[list[int], str]:
-    """``(quotas, how)``: how many rows :func:`_quota_rows` takes from each shard of the streamed split, and
-    how they were shared out. One shard gives its first ``max_rows``; several, whose files are the split's
-    data files, a share each by :func:`row_quotas`, weighted by the files' row counts when every file is
-    parquet, else by their sizes."""
-    import datasets
-    if streamed.num_shards == 1:
-        return [max_rows], "the first rows of its one file"
-    files = [str(path) for path in _split(datasets.load_dataset_builder(str(folder)).config.data_files)]
-    if len(files) != streamed.num_shards:
-        raise SystemExit(f"--data {folder}: the split streams as {streamed.num_shards} shards but has {len(files)} "
-                         "data files; --max-rows takes rows from each file, so read it without --max-rows or give "
-                         "--data a folder of the files wanted")
-    counts = [file_rows(path) for path in files]
-    if all(count is not None for count in counts):
-        return row_quotas(counts, max_rows, counts), f"from the start of each of {len(files)} files, by their row counts"
-    sizes = [Path(path).stat().st_size for path in files]
-    return row_quotas(sizes, max_rows), f"from the start of each of {len(files)} files, by their sizes"
+    """:func:`plan_quotas` for the streamed split of ``folder``: its shard count, data files, their parquet row
+    counts (:func:`file_rows`) and sizes."""
+    files = split_files(folder) or []
+    try:
+        return plan_quotas(streamed.num_shards, [file_rows(path) for path in files],
+                           [path.stat().st_size for path in files], max_rows)
+    except ValueError as error:
+        raise SystemExit(f"--data {folder}: {error}") from None
 
 
 def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
     """The ``train`` split (or the first) of the dataset in ``folder``, read by ``datasets.load_dataset`` (a
     Hugging Face dataset repo, or parquet, json/jsonl, csv, txt or zipped txt files), its files in name order.
-    With ``max_rows``, ``max_rows`` rows (:func:`shard_quotas`: a share from the start of each file, or the
-    first rows of one file), streamed into a cached dataset (``Dataset.from_generator``, keyed by the folder's
-    files and the shares), so a large dataset is not converted in full. A folder it cannot read stops the
+    With ``max_rows``, ``max_rows`` rows, or every row when there are fewer (:func:`shard_quotas` and
+    :func:`read_quotas`: a share from the start of each file, or the first rows of one file), streamed into a
+    cached dataset (``Dataset.from_generator``, keyed by the folder's files, the shares and
+    :data:`QUOTA_SCHEME`), so a large dataset is not converted in full. A folder it cannot read stops the
     script naming what the folder holds."""
     import datasets
     if not folder.is_dir():
@@ -1337,11 +1408,11 @@ def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
             return _split(datasets.load_dataset(str(folder)))
         streamed = _split(datasets.load_dataset(str(folder), streaming=True))
         quotas, how = shard_quotas(folder, streamed, max_rows)
-        say(f"--max-rows {max_rows}: {sum(quotas):,} rows {how}"
-            + (f" ({min(quotas):,} to {max(quotas):,} each)" if len(quotas) > 1 else ""))
-        return datasets.Dataset.from_generator(_quota_rows, features=streamed.features, gen_kwargs={
-            "folder": str(folder), "shards": list(range(len(quotas))), "quotas": quotas,
+        rows = datasets.Dataset.from_generator(_quota_rows, features=streamed.features, gen_kwargs={
+            "folder": str(folder), "quotas": tuple(quotas), "scheme": QUOTA_SCHEME,
             "signature": folder_signature(folder)})
+        say(max_rows_line(max_rows, len(rows), quotas, how))
+        return rows
     except Exception as error:  # whatever datasets raises for a folder it cannot read
         text = f"{type(error).__name__}: {error}"
         raise SystemExit(f"--data {folder}: datasets.load_dataset cannot read it ({text}); the folder holds "
@@ -1370,7 +1441,7 @@ def open_rows(args: argparse.Namespace) -> tuple[Any, Layout, dict[str, Any]]:
         for index, row in enumerate(first):
             with contextlib.suppress(SkipRow):
                 row_content(row, layout, index)
-    dataset = dataset_record(args.data, len(rows))
+    dataset = dataset_record(args.data, len(rows), split_files(args.data))
     limit = f" (--max-rows {args.max_rows})" if args.max_rows else ""
     say(f"{args.data}: {len(rows):,} rows{limit}, {dataset['held_out']['count']:,} held out across them; "
         f"{describe_layout(layout)}")

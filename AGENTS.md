@@ -134,7 +134,8 @@ The scripts read three dataset layouts, detected from the columns: `sharegpt` (`
 `messages` (`{role, content}` lists) and plain `text` (no chat template; `evaluate`'s assistant score is
 null). `--format sharegpt|messages|text` and `--column NAME` override the detection; `--max-rows N` reads
 only N rows (give all three scripts the same N; `train` and `evaluate` refuse a model from a run on other
-rows or another dataset, and one made by scripts that held out the last rows read: prune it again). Chat rows with other speakers (such as `tool`) are skipped and counted. The
+rows or another dataset, and a model whose report records no dataset: prune it again). Chat rows with
+other speakers (such as `tool`) are skipped and counted. The
 `recipes/dataset-*.yaml` recipes each download one dataset to `/content/data/` (smol-smoltalk, smoltalk,
 smoltalk2, The-Tome, three cosmopedia-v2 sizes, slimorca and TinyStories); the README lists their layouts.
 smoltalk has one folder per config: `--data /content/data/smoltalk/data/all` (or `data/<config>`). A
