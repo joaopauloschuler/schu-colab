@@ -8,6 +8,9 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
+import urllib.error
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -123,17 +126,32 @@ def hub(answers: dict[str, Any]) -> tuple[Any, list[str]]:
     return fetch, asked
 
 
-def test_gated_private_unreachable_and_unknown_datasets_are_refused_and_each_repo_is_asked_once() -> None:
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://huggingface.co/api/x", code, "Unauthorized", {}, None)  # type: ignore[arg-type]
+
+
+def test_gated_private_missing_and_unknown_datasets_are_refused_and_each_repo_is_asked_once() -> None:
     fetch, asked = hub({"cais/mmlu": {"gated": False, "private": False}, "Idavidrein/gpqa": {"gated": "auto"},
-                        "me/private": {"gated": False, "private": True}, "gone/repo": OSError("HTTP Error 401")})
+                        "me/private": {"gated": False, "private": True}, "gone/repo": http_error(401)})
     problems = lib.gated_problems({"a": "cais/mmlu", "b": "cais/mmlu", "gpqa_main_zeroshot": "Idavidrein/gpqa",
                                    "p": "me/private", "g": "gone/repo", "n": None}, fetch)
     assert problems == {
         "gpqa_main_zeroshot": "the dataset Idavidrein/gpqa is gated (auto)",
         "p": "the dataset me/private is private",
-        "g": "the dataset gone/repo cannot be read without a token or is unreachable (OSError: HTTP Error 401)",
+        "g": "the dataset gone/repo cannot be read without a token or is missing (HTTP 401)",
         "n": "its lm-eval config names no Hub dataset repo, so it cannot be checked for gating"}
     assert asked.count(lib.HF_DATASET_API + "cais/mmlu") == 1 and len(asked) == 4
+
+
+@pytest.mark.parametrize("error", [OSError("Network is unreachable"), TimeoutError("timed out"),
+                                   urllib.error.URLError("Name or service not known"), ValueError("not JSON")])
+def test_an_unreachable_hub_api_stops_and_is_never_read_as_public(error: Exception) -> None:
+    fetch, _ = hub({"cais/mmlu": error, SMOL: error})
+    with pytest.raises(lib.HubUnreachable, match="the Hub API could not be reached .*; check the VM's network and "
+                                                 "run the same command again"):
+        lib.gated_problems({"a": "cais/mmlu"}, fetch)
+    with pytest.raises(lib.HubUnreachable):
+        lib.check_model_repos([lib.ModelSource(SMOL, "hub")], fetch)
 
 
 def test_python_class_and_file_builder_tasks_cannot_be_checked() -> None:
@@ -432,14 +450,17 @@ class Manager:
 
 
 @pytest.fixture
-def benchmark(monkeypatch: pytest.MonkeyPatch) -> Any:
+def benchmark(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """The VM script imported from the shipped folder (removed from ``sys.modules`` again afterwards)."""
     monkeypatch.syspath_prepend(str(FOLDER))
     import benchmark as module
     repos = {config["dataset_path"] for entry in INDEX2.values() if entry.config and "dataset_path" in entry.config
              for config in [entry.config]}
     fetch, _ = hub({**{repo: {"gated": False} for repo in repos}, "Idavidrein/gpqa": {"gated": "auto"}})
     monkeypatch.setattr(module, "fetch_json", fetch)
-    return module
+    yield module
+    for name in ("benchmark", "benchmark_lib"):
+        sys.modules.pop(name, None)
 
 
 def test_the_tasks_are_checked_and_a_gated_one_is_refused_naming_the_tasks_left(benchmark: Any) -> None:
@@ -496,6 +517,8 @@ def test_a_path_that_exists_is_a_folder_and_other_text_a_repo_id_or_an_error() -
     for missing in ("/content/models/Nope", "./m", "~/m", "a/b/c", "a/../b"):
         with pytest.raises(ValueError, match="no such folder on the VM"):
             lib.model_source(missing, False)
+    with pytest.raises(ValueError, match="a revision suffix \\(@REV\\) is not supported"):
+        lib.model_source(f"{SMOL}@main", False)
     for bad in ("a b", "owner/", "-x/y", "x/y."):
         with pytest.raises(ValueError, match="neither a folder on the VM nor a Hugging Face repo id"):
             lib.model_source(bad, False)
@@ -505,21 +528,25 @@ def test_repo_ids_are_checked_once_and_gated_private_and_unknown_repos_are_refus
     fetch, asked = hub({SMOL: {"id": SMOL, "sha": SHA, "gated": False, "private": False},
                         "meta-llama/Llama-3.2-1B": {"sha": "4e20", "gated": "manual", "private": False},
                         "me/secret": {"sha": "1", "gated": False, "private": True},
-                        "nobody/nothing": OSError("HTTP Error 401: Unauthorized")})
+                        "nobody/nothing": http_error(401), "me/lora": {"sha": "2", "gated": False,
+                                                                   "siblings": [{"rfilename": "adapter_config.json"}]}})
     folder = lib.ModelSource("/content/models/M", "folder")
     sources, problems = lib.check_model_repos([folder, lib.ModelSource(SMOL, "hub"), lib.ModelSource(SMOL, "hub")],
                                               fetch)
     assert sources == [folder, lib.ModelSource(SMOL, "hub", SHA), lib.ModelSource(SMOL, "hub", SHA)] and not problems
     assert asked == [lib.HF_MODEL_API + SMOL]
     _, problems = lib.check_model_repos([lib.ModelSource(name, "hub") for name in (
-        "meta-llama/Llama-3.2-1B", "me/secret", "nobody/nothing")], fetch)
+        "meta-llama/Llama-3.2-1B", "me/secret", "nobody/nothing", "me/lora")], fetch)
     assert problems == [
         "--model meta-llama/Llama-3.2-1B: the model repo is gated (manual); schu-colab never uses a Hugging Face "
         "token, so only public ungated model repos are loaded: give another model, or a model folder on the VM",
         "--model me/secret: the model repo is private; schu-colab never uses a Hugging Face token, so only public "
         "ungated model repos are loaded: give another model, or a model folder on the VM",
         "--model nobody/nothing: no folder of that name on the VM, and the Hub API lists no public model repo "
-        "nobody/nothing (OSError: HTTP Error 401: Unauthorized); check the spelling, or give a model folder on the VM"]
+        "nobody/nothing (HTTP 401); check the spelling, or give a model folder on the VM",
+        "--model me/lora: an adapter (adapter_config.json), not a full model: transformers would load the base model "
+        "it names, which is not checked; merge the adapter into its base model and give that folder, or give the "
+        "base model"]
 
 
 def test_folders_load_offline_and_repos_at_their_commit() -> None:
@@ -543,17 +570,36 @@ def test_a_remote_code_refusal_names_the_flag_and_a_failure_in_that_code_names_i
         "transformers 5.1.0 on this VM; that code comes from the model's repository, so it may need another "
         "transformers version or a fix there")
     assert lib.remote_code_failure("x/y", KeyError("type"), frames[:1], "5.1.0") is None
+    assert lib.out_of_memory_message("x/y", ["boolq"], 1) == (
+        "--model x/y: out of GPU memory even at batch size 1 on boolq; try --precision bf16, --limit N, or a session "
+        "with a larger GPU")
+
+
+def test_auto_map_entries_and_code_from_another_repo() -> None:
+    config = {"auto_map": {"AutoConfig": "configuration_k.KConfig", "AutoModelForCausalLM": "x/y--modeling_k.K"}}
+    tokenizer = {"auto_map": {"AutoTokenizer": ["other/repo--tokenization_k.KTokenizer", None]}}
+    references = lib.code_references(config, tokenizer, {})
+    assert references == ["configuration_k.KConfig", "x/y--modeling_k.K", "other/repo--tokenization_k.KTokenizer"]
+    assert lib.code_references({}, {"auto_map": None}) == []
+    assert lib.foreign_code(lib.ModelSource("x/y", "hub"), references) == ["other/repo"]
+    assert lib.foreign_code(lib.ModelSource("/m", "folder"), references) == ["x/y", "other/repo"]
+    assert lib.foreign_code(lib.ModelSource("x/y", "hub"), references[:2]) == []
+    assert lib.foreign_code_refusal("x/y", ["other/repo"]).startswith(
+        "--model x/y: its auto_map takes code from another repository (other/repo)")
+    assert lib.remote_code_line("x/y", references[:1]) == (
+        "--trust-remote-code: x/y runs code from its repository or folder on this VM (configuration_k.KConfig)")
+    assert "ships no code" in lib.remote_code_line("x/y", [])
 
 
 def test_the_batch_size_halves_down_to_one_and_a_smaller_one_and_eager_attention_are_noted() -> None:
     assert [lib.halved(size) for size in (32, 16, 3, 1)] == [16, 8, 1, None]
-    models = [{"model": "a", "batch_sizes": [32]}, {"model": "b", "batch_sizes": [8, 8]}]
+    models = [{"model": "a", "batch_sizes": {"0": 32}}, {"model": "b", "batch_sizes": {"0": 8, "5": 8}}]
     assert lib.model_notes(models, 32, "fp32") == ["b: out of GPU memory at batch size 32, scored at batch size 8"]
     assert lib.model_notes(models, 32, "bf16") == [
         "b: out of GPU memory at batch size 32, scored at batch size 8; in bf16 a score depends on which documents "
         "share a batch, so its scores are not strictly comparable with those of a model scored at 32"]
-    assert lib.model_notes([{"model": "a", "batch_sizes": [[12]]}], "auto", "bf16") == []
-    assert lib.model_notes([{"model": "a", "batch_sizes": [32], "attn_implementation": "eager"}], 32, "fp32") == [
+    assert lib.model_notes([{"model": "a", "batch_sizes": {"0": [12]}}], "auto", "bf16") == []
+    assert lib.model_notes([{"model": "a", "batch_sizes": {"0": 32}, "attn_implementation": "eager"}], 32, "fp32") == [
         "a: loaded with eager attention (its architecture has no sdpa)"]
     assert lib.no_sdpa(ValueError("KPhi3ForCausalLM does not support an attention implementation through "
                                   "torch.nn.functional.scaled_dot_product_attention yet"))
@@ -586,11 +632,14 @@ class Dtype:
 @pytest.fixture
 def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
     """Fake lm_eval, torch and transformers for ``benchmark.main``; record the loads and the batch sizes tried.
-    ``state["oom_above"]`` makes a model whose name holds a key run out of memory above that batch size;
-    ``state["remote"]`` names models whose config needs ``trust_remote_code``, ``state["eager"]`` models without sdpa."""
-    import sys
+    ``state["oom_above"]``: a model whose name holds a key runs out of memory above that batch size;
+    ``state["remote"]``: per model, the loaders (``config``, ``tokenizer``, ``model``) that need
+    ``trust_remote_code``; ``state["eager"]``: models without sdpa; ``state["files"]``: per Hub repo, the
+    ``config.json``/``tokenizer_config.json`` contents; ``state["cuda"]``: a GPU whose peak memory is the batch
+    size in GiB."""
     import types
-    state: dict[str, Any] = {"loads": [], "batches": [], "oom_above": {}, "remote": set(), "eager": set()}
+    state: dict[str, Any] = {"loads": [], "batches": [], "oom_above": {}, "remote": {}, "eager": set(),
+                             "files": {}, "cuda": False, "peak": 0.0}
 
     class Loader:
         def __init__(self, kind: str) -> None:
@@ -598,7 +647,7 @@ def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
 
         def from_pretrained(self, name: str, **options: Any) -> Any:
             state["loads"].append((self.kind, name, options))
-            if name in state["remote"] and not options.get("trust_remote_code"):
+            if self.kind in state["remote"].get(name, ()) and not options.get("trust_remote_code"):
                 raise ValueError(f"The repository {name} contains custom code: pass `trust_remote_code=True`")
             if name in state["eager"] and options.get("attn_implementation") == "sdpa":
                 raise ValueError("X does not support an attention implementation through "
@@ -614,6 +663,7 @@ def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
 
     def simple_evaluate(model: HFLM, tasks: list[str], **options: Any) -> dict[str, Any]:
         state["batches"].append((model.name, model.batch_size))
+        state["peak"] = max(state["peak"], float(model.batch_size))
         limit = next((size for key, size in state["oom_above"].items() if key in model.name), None)
         if limit is not None and model.batch_size > limit:
             raise OutOfMemory("CUDA out of memory")
@@ -624,8 +674,19 @@ def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
                 "higher_is_better": {"boolq": {"acc": True}}, "samples": {"boolq": mc("boolq", [1, 1, 0, 1], correct)},
                 "config": {"model_num_parameters": 10}}
 
-    cuda = types.SimpleNamespace(is_available=lambda: False, is_bf16_supported=lambda: False,
-                                 OutOfMemoryError=OutOfMemory, empty_cache=lambda: None)
+    def download_file(repo: str, name: str, revision: str | None) -> Path | None:
+        found = state["files"].get(repo, {}).get(name)
+        if found is None:
+            return None
+        path = tmp_path / "hub" / repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(found), encoding="utf-8")
+        return path
+
+    cuda = types.SimpleNamespace(is_available=lambda: state["cuda"], is_bf16_supported=lambda: False,
+                                 OutOfMemoryError=OutOfMemory, empty_cache=lambda: None,
+                                 reset_peak_memory_stats=lambda: state.update(peak=0.0),
+                                 max_memory_allocated=lambda: state["peak"] * 2 ** 30)
     fakes = {"torch": types.SimpleNamespace(cuda=cuda, float32=Dtype("float32"), bfloat16=Dtype("bfloat16"),
                                             float16=Dtype("float16")),
              "transformers": types.SimpleNamespace(AutoConfig=Loader("config"), AutoModelForCausalLM=Loader("model"),
@@ -637,10 +698,12 @@ def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.setitem(sys.modules, "lm_eval.models", types.SimpleNamespace())
     monkeypatch.setattr(benchmark, "versions", lambda: {})
+    monkeypatch.setattr(benchmark, "download_file", download_file)
     repos = {config["dataset_path"] for entry in INDEX2.values() if entry.config and "dataset_path" in entry.config
              for config in [entry.config]}
     fetch, _ = hub({**{repo: {"gated": False} for repo in repos}, SMOL: {"sha": SHA, "gated": False},
-                    "schuler/remote": {"sha": "abc", "gated": False},
+                    "schuler/remote": {"sha": "abc", "gated": False}, "me/tok": {"sha": "def", "gated": False},
+                    "me/borrow": {"sha": "0a", "gated": False},
                     "meta-llama/Llama-3.2-1B": {"sha": "4e20", "gated": "manual"}})
     monkeypatch.setattr(benchmark, "fetch_json", fetch)
     for name in ("T", "S"):
@@ -665,26 +728,29 @@ def test_one_model_gives_scores_with_stderr_and_no_comparison(benchmark: Any, vm
     report = report_of(vm)
     (model,) = report["models"]
     assert model["scores"] == {"boolq": {"score": 0.75, "stderr": 0.1}} and model["differences"] == {}
-    assert (model["model"], model["source"], model["revision"], model["batch_sizes"]) == (
-        str(vm["folder"] / "T"), "folder", None, [32])
+    assert (model["model"], model["source"], model["revision"], model["batch_sizes"], model["remote_code"]) == (
+        str(vm["folder"] / "T"), "folder", None, {"None": 32}, False)
     assert report["notes"] == [] and report["settings"]["trust_remote_code"] is False
+    assert "attn_implementation" not in report["settings"] and model["attn_implementation"] == "sdpa"
     offline = {"local_files_only": True, "trust_remote_code": False}
     assert [(kind, {key: options[key] for key in offline}) for kind, _, options in vm["loads"]] == [
-        ("config", offline), ("model", offline), ("tokenizer", offline)]
-    assert vm["loads"][1][2]["attn_implementation"] == "sdpa" and str(vm["loads"][1][2]["dtype"]) == "torch.float32"
+        ("config", offline), ("tokenizer", offline), ("model", offline)]
+    assert vm["loads"][2][2]["attn_implementation"] == "sdpa" and str(vm["loads"][2][2]["dtype"]) == "torch.float32"
     assert "diff" not in capsys.readouterr().out.split("\n", 2)[1]
 
 
 def test_a_folder_and_a_repo_id_are_compared_and_out_of_memory_halves_the_batch(
         benchmark: Any, vm: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> None:
     vm["oom_above"] = {"Smol": 8}
+    vm["cuda"] = True
     assert benchmark.main(bench_args(vm, str(vm["folder"] / "T"), SMOL)) == 0
     report = report_of(vm)
     first, second = report["models"]
     assert (second["model"], second["source"], second["revision"], second["label"]) == (SMOL, "hub", SHA,
                                                                                         "SmolLM2-135M")
     assert second["differences"]["boolq"]["difference"] == pytest.approx(-0.25)
-    assert first["batch_sizes"] == [32] and second["batch_sizes"] == [8]
+    assert first["batch_sizes"] == {"None": 32} and second["batch_sizes"] == {"None": 8}
+    assert (first["peak_gpu_memory_gib"], second["peak_gpu_memory_gib"]) == (32, 8)  # the scoring run's peak
     assert [size for name, size in vm["batches"] if name == SMOL] == [32, 16, 8]
     assert report["notes"] == [f"{SMOL}: out of GPU memory at batch size 32, scored at batch size 8"]
     repo_loads = [(kind, options) for kind, name, options in vm["loads"] if name == SMOL]
@@ -695,33 +761,62 @@ def test_a_folder_and_a_repo_id_are_compared_and_out_of_memory_halves_the_batch(
     assert f"{SMOL}: Hub model repo at commit {SHA}" in out and f"note: {SMOL}: out of GPU memory" in out
 
 
-def test_out_of_memory_at_batch_size_one_stops(benchmark: Any, vm: dict[str, Any]) -> None:
+def test_out_of_memory_at_batch_size_one_stops_naming_what_to_try(benchmark: Any, vm: dict[str, Any]) -> None:
     vm["oom_above"] = {"T": 0}
-    with pytest.raises(OutOfMemory):
+    with pytest.raises(SystemExit, match="out of GPU memory even at batch size 1 on boolq; try --precision bf16"):
         benchmark.main(bench_args(vm, str(vm["folder"] / "T")))
     assert [size for _, size in vm["batches"]] == [32, 16, 8, 4, 2, 1]
 
 
 def test_remote_code_is_refused_without_the_flag_and_reaches_every_load_with_it(
         benchmark: Any, vm: dict[str, Any], capsys: pytest.CaptureFixture[str]) -> None:
-    vm["remote"] = vm["eager"] = {"schuler/remote"}
+    vm["remote"] = {"schuler/remote": {"config", "tokenizer", "model"}}
+    vm["eager"] = {"schuler/remote"}
+    vm["files"] = {"schuler/remote": {"config.json": {"auto_map": {"AutoModelForCausalLM": "modeling_k.K"}}}}
     with pytest.raises(SystemExit, match="--model schuler/remote: its architecture is code .* --trust-remote-code"):
         benchmark.main(bench_args(vm, str(vm["folder"] / "T"), "schuler/remote"))
-    assert {kind for kind, _, _ in vm["loads"]} == {"config"} and not vm["batches"]
+    assert [kind for kind, name, _ in vm["loads"] if name == "schuler/remote"] == ["config"] and not vm["batches"]
     vm["loads"].clear()
-    assert benchmark.main(bench_args(vm, "schuler/remote", more=("--trust-remote-code",))) == 0
-    assert {kind for kind, _, _ in vm["loads"]} == {"config", "model", "tokenizer"}
-    assert all(options["trust_remote_code"] is True and options["revision"] == "abc" for _, _, options in vm["loads"])
+    assert benchmark.main(bench_args(vm, "schuler/remote", str(vm["folder"] / "T"), more=("--trust-remote-code",))) == 0
+    remote_loads = [(kind, options) for kind, name, options in vm["loads"] if name == "schuler/remote"]
+    assert {kind for kind, _ in remote_loads} == {"config", "model", "tokenizer"}
+    assert all(options["trust_remote_code"] is True and options["revision"] == "abc" for _, options in remote_loads)
     report = report_of(vm)
     assert report["settings"]["trust_remote_code"] is True and report["models"][0]["attn_implementation"] == "eager"
+    assert [model["remote_code"] for model in report["models"]] == [True, False]
     assert report["notes"] == ["schuler/remote: loaded with eager attention (its architecture has no sdpa)"]
-    assert [options["attn_implementation"] for kind, _, options in vm["loads"] if kind == "model"] == ["sdpa", "eager"]
-    assert lib.REMOTE_CODE_NOTE in capsys.readouterr().out
+    assert [options["attn_implementation"] for kind, options in remote_loads if kind == "model"] == ["sdpa", "eager"]
+    out = capsys.readouterr().out
+    assert "--trust-remote-code: schuler/remote runs code from its repository or folder on this VM (modeling_k.K)" in out
+    assert f"--trust-remote-code: {vm['folder'] / 'T'} ships no code" in out
 
 
-def test_a_gated_model_repo_stops_the_script_before_any_load(benchmark: Any, vm: dict[str, Any]) -> None:
+def test_a_tokenizer_that_is_remote_code_is_refused_before_any_weights_load(benchmark: Any, vm: dict[str, Any]) -> None:
+    vm["remote"] = {"me/tok": {"tokenizer"}}
+    with pytest.raises(SystemExit, match="--model me/tok: its architecture is code .* --trust-remote-code"):
+        benchmark.main(bench_args(vm, str(vm["folder"] / "T"), "me/tok"))
+    assert "model" not in {kind for kind, _, _ in vm["loads"]}
+
+
+def test_code_from_another_repo_is_refused_before_any_load(benchmark: Any, vm: dict[str, Any]) -> None:
+    vm["files"] = {"me/borrow": {"config.json": {"auto_map": {"AutoConfig": "me/borrow--c.C"}},
+                                 "tokenizer_config.json": {"auto_map": {"AutoTokenizer": ["else/where--t.T", None]}}}}
+    with pytest.raises(SystemExit, match="--model me/borrow: its auto_map takes code from another repository "
+                                         "\\(else/where\\)"):
+        benchmark.main(bench_args(vm, "me/borrow", more=("--trust-remote-code",)))
+    assert not vm["loads"]
+
+
+def test_a_gated_model_repo_an_adapter_folder_and_an_unreachable_hub_stop_before_any_load(
+        benchmark: Any, vm: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit, match="--model meta-llama/Llama-3.2-1B: the model repo is gated \\(manual\\)"):
         benchmark.main(bench_args(vm, "meta-llama/Llama-3.2-1B"))
+    (vm["folder"] / "S" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit, match="S: an adapter \\(adapter_config.json\\), not a full model"):
+        benchmark.main(bench_args(vm, str(vm["folder"] / "S")))
+    monkeypatch.setattr(benchmark, "fetch_json", hub({SMOL: OSError("Network is unreachable")})[0])
+    with pytest.raises(SystemExit, match="^--model: the Hub API could not be reached"):
+        benchmark.main(bench_args(vm, SMOL))
     assert not vm["loads"]
 
 
@@ -761,3 +856,11 @@ def test_the_session_api_starts_the_benchmark(fake_vm: dict[str, Any]) -> None:
     assert job.id == "b2" and fake_vm["start"][0][2] == f"{command.REMOTE_DIR}/benchmark.py"
     with pytest.raises(SchuColabError, match="'a b' is not a task or group name"):
         Session("vm1").benchmark(["--model", "m", "--tasks", "a b", "--out", "x"])
+
+
+def test_an_unreachable_hub_during_the_task_check_stops_naming_the_network(benchmark: Any,
+                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(benchmark, "fetch_json", hub({"public/boolq": TimeoutError("timed out")})[0])
+    args = lib.benchmark_parser().parse_args([*ARGS[:-4], "--tasks", "boolq", "--out", "b.json"])
+    with pytest.raises(SystemExit, match="^--tasks boolq: the Hub API could not be reached .* check the VM's network"):
+        benchmark.check_tasks(args, Manager())

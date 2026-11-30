@@ -7,8 +7,12 @@ loaded); the ``--tasks`` (groups of :data:`benchmark_lib.TASK_GROUPS` and lm-eva
 names that can run together (:func:`benchmark_lib.plan_tasks`: a task two names stand for is scored once, with one
 few-shot count), and every task they stand for must read a Hub dataset repo (``dataset_path``) the Hub API lists as
 public and ungated; Python-class tasks and tasks on file builders cannot be checked and are refused too. A refusal
-names the model or the tasks and what to run instead. Then each model's config is read: a model whose architecture
-is code from its repository or folder is refused unless ``--trust-remote-code`` is given. The token variables are
+names the model or the tasks and what to run instead; a model that is an adapter (``adapter_config.json``) is
+refused too, and the Hub API out of reach stops the script. Then each model's ``auto_map`` entries are read from
+its ``config.json`` and ``tokenizer_config.json`` files (no code runs); under ``--trust-remote-code`` an entry that
+takes code from another repo is refused and the log says, per model, whether it runs code from its repository.
+Each model's config and tokenizer load next: a model whose config or tokenizer is code from its repository or
+folder is refused unless ``--trust-remote-code`` is given. The token variables are
 removed, ``HF_HUB_DISABLE_IMPLICIT_TOKEN=1`` is set and the stored-token files point nowhere; a folder loads
 with ``local_files_only``, a repo id downloads into the Hugging Face cache on the VM, lm-eval downloads the task
 datasets.
@@ -17,7 +21,8 @@ Each model is loaded once in one dtype (``--precision``, default fp32), with ``a
 (``eager`` for an architecture without sdpa, noted in the report), wrapped in lm-eval's ``HFLM`` with one batch size for every model (``--batch-size``, default 32; ``auto`` probes
 per model, at most ``--max-batch-size``), scored with ``simple_evaluate`` (no chat template; one call per few-shot
 count), and freed before the next. A call that runs out of GPU memory at a fixed batch size is run again at half
-the batch size (down to 1); the report records the batch sizes used. Writes --out (JSON) after each model,
+the batch size (at batch size 1 the script stops, naming what to try); the report records the batch size of each
+run and the peak memory of the runs that gave the scores. Writes --out (JSON) after each model,
 lm-eval's results of each model next to it (``OUT.N-LABEL.lm-eval.json``, the sample records reduced to the
 headline metric per document), and prints a table. ``python3 benchmark.py --help`` lists the arguments.
 """
@@ -69,8 +74,11 @@ def check_tasks(args: Any, manager: Any) -> lib.Plan:
         raise SystemExit(f"--tasks {','.join(args.tasks)}: {error}") from None
     configs = {leaf: config for found in plan.leaves.values() for leaf, config in found.items()}
     problems = {leaf: why for leaf, config in configs.items() if (why := lib.uncheckable(config))}
-    problems.update(lib.gated_problems({leaf: lib.dataset_repo(config) for leaf, config in configs.items()
-                                        if leaf not in problems}, fetch_json))
+    try:
+        problems.update(lib.gated_problems({leaf: lib.dataset_repo(config) for leaf, config in configs.items()
+                                            if leaf not in problems}, fetch_json))
+    except lib.HubUnreachable as error:
+        raise SystemExit(f"--tasks {','.join(args.tasks)}: {error}") from None
     if problems:
         rest, notes = lib.remaining_tasks(plan, problems)
         shown = "; ".join(f"{task}: {why}" for task, why in list(problems.items())[:5])
@@ -84,19 +92,48 @@ def check_tasks(args: Any, manager: Any) -> lib.Plan:
 
 def check_models(given: list[str]) -> list[lib.ModelSource]:
     """Each ``--model`` as a :class:`benchmark_lib.ModelSource`; stops the script for a folder without
-    ``config.json``, a path that does not exist, and a repo id the Hub does not list as public and ungated."""
+    ``config.json``, an adapter, a path that does not exist, and a repo id the Hub does not list as public and
+    ungated (or when the Hub API cannot be reached)."""
     try:
         sources = [lib.model_source(text, Path(text).exists()) for text in given]
     except ValueError as error:
         raise SystemExit(str(error)) from None
     for source in sources:
+        if source.kind == "folder" and (Path(source.given) / lib.ADAPTER_FILE).is_file():
+            raise SystemExit(lib.adapter_refusal(source.given))
         if source.kind == "folder" and not (Path(source.given) / "config.json").is_file():
             raise SystemExit(f"--model {source.given}: no config.json; give a model folder (a recipe's hf dest or a "
                              "prune/train --out) or a Hugging Face model repo id")
-    sources, problems = lib.check_model_repos(sources, fetch_json)
+    try:
+        sources, problems = lib.check_model_repos(sources, fetch_json)
+    except lib.HubUnreachable as error:
+        raise SystemExit(f"--model: {error}") from None
     if problems:
         raise SystemExit("; ".join(problems))
     return sources
+
+
+def download_file(repo: str, name: str, revision: str | None) -> Path | None:
+    """The file ``name`` of the Hub model ``repo`` at ``revision`` (downloaded into the Hugging Face cache), or None
+    when the repo has no such file."""
+    from huggingface_hub import errors, hf_hub_download
+    missing = (errors.EntryNotFoundError, getattr(errors, "RemoteEntryNotFoundError", errors.EntryNotFoundError))
+    try:
+        return Path(hf_hub_download(repo, name, revision=revision))
+    except missing:
+        return None
+
+
+def code_references(source: lib.ModelSource) -> list[str]:
+    """The ``auto_map`` entries of ``source``'s ``config.json`` and ``tokenizer_config.json``, read as files (no code
+    runs): from the folder, or downloaded from the Hub repo at its revision."""
+    configs = []
+    for name in ("config.json", "tokenizer_config.json"):
+        path = Path(source.given) / name if source.kind == "folder" else download_file(source.given, name,
+                                                                                      source.revision)
+        found = json.loads(path.read_text(encoding="utf-8")) if path is not None and path.is_file() else {}
+        configs.append(found if isinstance(found, dict) else {})
+    return lib.code_references(*configs)
 
 
 def from_pretrained(loader: Any, source: lib.ModelSource, trust_remote_code: bool, **options: Any) -> Any:
@@ -159,12 +196,20 @@ def main(argv: list[str] | None = None) -> int:
     manager = TaskManager()
     plan = check_tasks(args, manager)
     trust = args.trust_remote_code
-    if trust:
-        lib.say(lib.REMOTE_CODE_NOTE)
+    remote: dict[str, bool] = {}
+    tokenizers: dict[str, Any] = {}
     for source in sources:
-        from_pretrained(AutoConfig, source, trust)
         lib.say(f"{source.given}: " + ("a folder on the VM" if source.kind == "folder"
                                        else f"Hub model repo at commit {source.revision}"))
+        references = code_references(source)
+        if trust:
+            foreign = lib.foreign_code(source, references)
+            if foreign:
+                raise SystemExit(lib.foreign_code_refusal(source.given, foreign))
+            lib.say(lib.remote_code_line(source.given, references))
+        remote[source.given] = trust and bool(references)
+        from_pretrained(AutoConfig, source, trust)
+        tokenizers[source.given] = from_pretrained(AutoTokenizer, source, trust)
     where = "cuda" if torch.cuda.is_available() else "cpu"
     precision = args.precision
     if precision == "bf16" and not (where == "cuda" and torch.cuda.is_bf16_supported()):
@@ -181,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
                      "precision_asked": args.precision, "precision": precision,
                      "dtype": str(dtype).removeprefix("torch."), "batch_size": args.batch_size,
                      "max_batch_size": args.max_batch_size if args.batch_size == "auto" else None,
-                     "runs": {str(shots): names for shots, names in plan.runs.items()}, "attn_implementation": "sdpa",
+                     "runs": {str(shots): names for shots, names in plan.runs.items()},
                      "apply_chat_template": False, "trust_remote_code": trust, "device": where},
         "versions": versions()}
 
@@ -201,10 +246,10 @@ def main(argv: list[str] | None = None) -> int:
             torch.cuda.reset_peak_memory_stats()
         model, attention = load_model(AutoModelForCausalLM, source, trust, dtype)
         model = model.to(where).eval()
-        tokenizer = from_pretrained(AutoTokenizer, source, trust)
+        tokenizer = tokenizers[source.given]
         loaded = time.monotonic()
         runs: list[dict[str, Any]] = []
-        sizes: list[Any] = []
+        sizes: dict[str, Any] = {}
         size = args.batch_size
         for shots, names in plan.runs.items():
             while True:
@@ -216,16 +261,18 @@ def main(argv: list[str] | None = None) -> int:
                 except torch.cuda.OutOfMemoryError:
                     smaller = None if size == "auto" else lib.halved(size)
                     if smaller is None:
-                        raise
+                        raise SystemExit(lib.out_of_memory_message(source.given, names, size)) from None
                 # outside the except block, so the traceback no longer holds the failed batch's tensors
                 del lm
                 gc.collect()
                 torch.cuda.empty_cache()
+                if where == "cuda":  # the report's peak is that of the run that gives the scores
+                    torch.cuda.reset_peak_memory_stats()
                 lib.say(f"{source.given}: out of GPU memory at batch size {size}; {', '.join(names)} again at "
                         f"batch size {smaller}")
                 size = smaller
             runs.append(run)
-            sizes.append(size if size != "auto" else run["config"].get("batch_sizes"))
+            sizes[str(shots)] = size if size != "auto" else run["config"].get("batch_sizes")
         merged = lib.merge_runs(runs)
         if not summaries:
             summaries.extend(lib.task_summary(row, merged, [lib.dataset_repo(config)
@@ -242,14 +289,15 @@ def main(argv: list[str] | None = None) -> int:
         found = {"model": source.given, "source": source.kind, "revision": source.revision, "label": source.label,
                  "parameters": runs[0]["config"].get("model_num_parameters"), "scores": mine["scores"],
                  "differences": {} if position == 0 else lib.compare(base, mine, summaries),
-                 "batch_sizes": sizes, "attn_implementation": attention, "raw": str(raw),
+                 "batch_sizes": sizes, "attn_implementation": attention, "remote_code": remote[source.given],
+                 "raw": str(raw),
                  "seconds": {"load": round(loaded - start, 1), "score": round(time.monotonic() - loaded, 1)},
                  "peak_gpu_memory_gib": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2) if where == "cuda" else None}
         models.append(found)
         report["notes"] = lib.model_notes(models, args.batch_size, precision)
         write()
         lib.say(f"{source.given}: scored in {found['seconds']['score']} s at batch size "
-                f"{', '.join(map(str, dict.fromkeys(map(str, sizes))))}")
+                f"{', '.join(dict.fromkeys(map(str, sizes.values())))}")
         del lm, model, runs, merged
         gc.collect()
         if where == "cuda":

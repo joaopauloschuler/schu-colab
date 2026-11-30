@@ -14,6 +14,7 @@ import math
 import os
 import re
 import time
+import urllib.error
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -107,8 +108,9 @@ def benchmark_parser() -> argparse.ArgumentParser:
                     f"per model next to it, and prints a table. Task groups: {groups}.")
     parser.add_argument("--model", required=True, action="append", metavar="DIR|REPO",
                         help="a model folder on the VM or a Hugging Face model repo id such as "
-                             "HuggingFaceTB/SmolLM2-135M (a path that exists on the VM is a folder); repeat to score "
-                             "several, and every model after the first is compared with the first")
+                             "HuggingFaceTB/SmolLM2-135M (a path that exists on the VM is a folder; no @REV suffix: "
+                             "the commit the Hub lists is used; adapters are refused); repeat to score several, and "
+                             "every model after the first is compared with the first")
     parser.add_argument("--tasks", required=True, type=_task_list, metavar="NAMES",
                         help="comma-separated task group names (" + ", ".join(TASK_GROUPS) + ") and lm-eval task or "
                              "group names, e.g. quick,mmlu (`python3 -m lm_eval ls tasks` on the VM lists them)")
@@ -132,8 +134,9 @@ def benchmark_parser() -> argparse.ArgumentParser:
                         help=f"the largest batch --batch-size auto may choose (default {MAX_BATCH_SIZE})")
     parser.add_argument("--trust-remote-code", action="store_true",
                         help="run the Python code a model's repository or folder ships (its config's auto_map) to "
-                             "load a model architecture transformers does not have; that code runs on the VM. "
-                             "Default: off, and such a model is refused")
+                             "load a model architecture transformers does not have; that code runs on the VM. An "
+                             "auto_map entry that takes code from another repository is refused. Default: off, and "
+                             "such a model is refused")
     return parser
 
 
@@ -163,9 +166,12 @@ class ModelSource(NamedTuple):
 
 def model_source(given: str, exists: bool) -> ModelSource:
     """``given`` as a folder (``exists``: the path exists on the VM) or a Hub repo id (``owner/name`` or ``name``).
-    ValueError, naming what to give, for a path that does not exist and for text that is no repo id."""
+    ValueError, naming what to give, for a path that does not exist, a ``@REV`` suffix and text that is no repo id."""
     if exists:
         return ModelSource(given, "folder")
+    if "@" in given:
+        raise ValueError(f"--model {given}: a revision suffix (@REV) is not supported; give the repo id alone (the "
+                         "commit the Hub lists is loaded and recorded) or a model folder on the VM")
     if given.startswith(("/", ".", "~")) or ".." in given or given.count("/") > 1:
         raise ValueError(f"--model {given}: no such folder on the VM (and not a Hugging Face repo id such as "
                          "HuggingFaceTB/SmolLM2-135M)")
@@ -175,32 +181,64 @@ def model_source(given: str, exists: bool) -> ModelSource:
     return ModelSource(given, "hub")
 
 
+class HubUnreachable(Exception):
+    """The Hub API could not be asked (no answer, a network error); the message says what to do."""
+
+
+def ask_hub(fetch: Any, url: str) -> Any:
+    """``fetch(url)``: the Hub API's JSON. An HTTP error (the Hub's answer, such as 401 or 404 for a private or
+    missing repo) is raised as it is; any other failure raises :class:`HubUnreachable`."""
+    try:
+        return fetch(url)
+    except urllib.error.HTTPError:
+        raise
+    except Exception as error:
+        raise HubUnreachable(f"the Hub API could not be reached ({url}: {type(error).__name__}: {error}); check the "
+                             "VM's network and run the same command again") from error
+
+
+#: The file of a PEFT adapter repo: transformers then loads the base model it names instead.
+ADAPTER_FILE = "adapter_config.json"
+
+
 def check_model_repos(sources: Sequence[ModelSource], fetch: Any) -> tuple[list[ModelSource], list[str]]:
     """``(sources, problems)``: each Hub repo of ``sources`` asked once from the Hub API (``fetch(url)`` returns the
-    API's JSON, no token, and raises on an HTTP or network error), its ``revision`` set to the commit the API
-    lists; one line per repo that is gated, private, unknown or unreachable, naming the model and what to do."""
+    API's JSON, no token, and raises on an HTTP or network error; :func:`ask_hub`), its ``revision`` set to the
+    commit the API lists; one line per repo that is gated, private, unknown or an adapter, naming the model and
+    what to do. :class:`HubUnreachable` when the API cannot be asked (never read as public)."""
     answers: dict[str, tuple[str | None, str | None]] = {}
     for source in sources:
         if source.kind != "hub" or source.given in answers:
             continue
         repo = source.given
         try:
-            info = fetch(HF_MODEL_API + repo)
-        except Exception as error:  # an HTTP error (401/404: private or missing) or no network
+            info = ask_hub(fetch, HF_MODEL_API + repo)
+        except urllib.error.HTTPError as error:  # 401/404: private or missing
             answers[repo] = (None, f"--model {repo}: no folder of that name on the VM, and the Hub API lists no "
-                                   f"public model repo {repo} ({type(error).__name__}: {error}); check the spelling, "
-                                   "or give a model folder on the VM")
+                                   f"public model repo {repo} (HTTP {error.code}); check the spelling, or give a "
+                                   "model folder on the VM")
             continue
         gated = info.get("gated", False)
+        files = {item.get("rfilename") for item in info.get("siblings") or () if isinstance(item, dict)}
         why = (f"the model repo is gated ({gated})" if gated else "the model repo is private" if info.get("private")
                else "the Hub API lists no commit for it" if not info.get("sha") else None)
-        answers[repo] = (info.get("sha"), None if why is None else (
+        answer = None if why is None else (
             f"--model {repo}: {why}; schu-colab never uses a Hugging Face token, so only public ungated model "
-            "repos are loaded: give another model, or a model folder on the VM"))
+            "repos are loaded: give another model, or a model folder on the VM")
+        if answer is None and ADAPTER_FILE in files:
+            answer = adapter_refusal(repo)
+        answers[repo] = (info.get("sha"), answer)
     resolved = [source._replace(revision=answers[source.given][0]) if source.kind == "hub" else source
                 for source in sources]
     problems = list(dict.fromkeys(answer[1] for answer in answers.values() if answer[1]))
     return resolved, problems
+
+
+def adapter_refusal(given: str) -> str:
+    """The message for a model given as a PEFT adapter (its :data:`ADAPTER_FILE`)."""
+    return (f"--model {given}: an adapter ({ADAPTER_FILE}), not a full model: transformers would load the base model "
+            "it names, which is not checked; merge the adapter into its base model and give that folder, or give "
+            "the base model")
 
 
 def load_options(source: ModelSource, trust_remote_code: bool) -> dict[str, Any]:
@@ -234,8 +272,43 @@ def remote_code_failure(given: str, error: BaseException, frames: Sequence[tuple
             "there")
 
 
-REMOTE_CODE_NOTE = ("--trust-remote-code: Python code from each model's repository or folder (its config's auto_map) "
-                    "is run on this VM to load it")
+def code_references(*configs: dict[str, Any]) -> list[str]:
+    """The ``auto_map`` entries (``module.Class`` or ``repo--module.Class``) of a model's ``config.json`` and
+    ``tokenizer_config.json`` contents, in order, each once."""
+    found: list[str] = []
+    for config in configs:
+        for value in (config.get("auto_map") or {}).values() if isinstance(config.get("auto_map"), dict) else ():
+            found.extend(item for item in (value if isinstance(value, (list, tuple)) else [value])
+                         if isinstance(item, str) and item)
+    return list(dict.fromkeys(found))
+
+
+def foreign_code(source: ModelSource, references: Sequence[str]) -> list[str]:
+    """The other repos ``references`` (:func:`code_references`) take code from: the ``repo`` of each
+    ``repo--module.Class`` that is not ``source``'s own repo (a folder has none)."""
+    repos = [item.split("--", 1)[0] for item in references if "--" in item]
+    return list(dict.fromkeys(repo for repo in repos if source.kind == "folder" or repo != source.given))
+
+
+def foreign_code_refusal(given: str, repos: Sequence[str]) -> str:
+    """The message for a model whose ``auto_map`` takes code from other repos (unchecked and unpinned)."""
+    return (f"--model {given}: its auto_map takes code from another repository ({', '.join(repos)}), which would run "
+            "unchecked and at that repository's default branch; schu-colab runs only the code of the model's own "
+            "repository or folder")
+
+
+def remote_code_line(given: str, references: Sequence[str]) -> str:
+    """The log line, under ``--trust-remote-code``, saying whether ``given`` runs code from its repository."""
+    if references:
+        return f"--trust-remote-code: {given} runs code from its repository or folder on this VM ({', '.join(references)})"
+    return f"--trust-remote-code: {given} ships no code (no auto_map); transformers' own classes load it"
+
+
+def out_of_memory_message(given: str, names: Sequence[str], size: int | str) -> str:
+    """The message when ``given`` runs out of GPU memory at batch size 1 (or with ``--batch-size auto``)."""
+    where = "with --batch-size auto" if size == "auto" else "even at batch size 1"
+    return (f"--model {given}: out of GPU memory {where} on {', '.join(names)}; try --precision bf16, --limit N, "
+            "or a session with a larger GPU")
 
 
 def halved(batch_size: int) -> int | None:
@@ -256,7 +329,7 @@ def model_notes(models: Sequence[dict[str, Any]], asked: int | str, precision: s
     with eager attention because its architecture has no sdpa."""
     notes = []
     for model in models:
-        smaller = sorted({size for size in model["batch_sizes"] if isinstance(size, int) and size != asked})
+        smaller = sorted({size for size in model["batch_sizes"].values() if isinstance(size, int) and size != asked})
         if asked != "auto" and smaller:
             note = (f"{model['model']}: out of GPU memory at batch size {asked}, scored at batch size "
                     f"{', '.join(map(str, smaller))}")
@@ -374,8 +447,8 @@ HF_DATASET_API = "https://huggingface.co/api/datasets/"
 
 def gated_problems(repos: dict[str, str | None], fetch: Any) -> dict[str, str]:
     """Per task of ``repos`` (task -> Hub dataset repo) whose dataset is not openly readable (gated, private,
-    missing, unreachable, or not known), the reason. ``fetch(url)`` returns the Hub API's JSON for a URL (no
-    token) and raises on an HTTP or network error. Each repo is asked once."""
+    missing, or not known), the reason. ``fetch(url)`` returns the Hub API's JSON for a URL (no token) and raises
+    on an HTTP or network error; :class:`HubUnreachable` when the API cannot be asked. Each repo is asked once."""
     answers: dict[str, str | None] = {}
     problems = {}
     for task, repo in repos.items():
@@ -384,11 +457,11 @@ def gated_problems(repos: dict[str, str | None], fetch: Any) -> dict[str, str]:
             continue
         if repo not in answers:
             try:
-                info = fetch(HF_DATASET_API + repo)
+                info = ask_hub(fetch, HF_DATASET_API + repo)
                 gated = info.get("gated", False)
                 answers[repo] = (f"is gated ({gated})" if gated else "is private" if info.get("private") else None)
-            except Exception as error:  # an HTTP error (401/404: gated, private or missing) or no network
-                answers[repo] = f"cannot be read without a token or is unreachable ({type(error).__name__}: {error})"
+            except urllib.error.HTTPError as error:  # 401/404: private or missing
+                answers[repo] = f"cannot be read without a token or is missing (HTTP {error.code})"
         if answers[repo]:
             problems[task] = f"the dataset {repo} {answers[repo]}"
     return problems

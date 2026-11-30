@@ -452,13 +452,17 @@ schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-In
 ```
 
 - `--model` is a folder on the VM or a Hugging Face model repo id: a path that exists on the VM is a
-  folder, read from its files only. A repo id is checked with the Hub API, without a token, before
-  anything loads: a gated, private or unknown repo is refused, naming the model. A repo loads at the
-  commit the API lists (the report records it) and downloads into the Hugging Face cache on the VM.
-- `--trust-remote-code` (off by default) runs the code a model's repository or folder ships (its config's
-  `auto_map`) to load an architecture transformers does not have; the log says so in one line and the
-  report's settings record it. Without it, such a model is refused naming the flag; an error inside that
-  code names its file, its line and the transformers version.
+  folder, read from its files only, so a folder of that name under `/content` (the job's working folder)
+  wins over a repo id. A repo id is checked with the Hub API, without a token, before anything loads: a gated,
+  private or unknown repo, an adapter (`adapter_config.json`) and a `@REV` suffix are refused, naming the
+  model; when the API cannot be reached, the script stops and says so. A repo loads at the commit the API
+  lists (the report records it) and downloads into the Hugging Face cache on the VM.
+- `--trust-remote-code` (off by default) runs the code a model's repository or folder ships (the
+  `auto_map` of its `config.json` or `tokenizer_config.json`) to load an architecture transformers does
+  not have; the log says per model whether it runs such code, and the report records it. An `auto_map`
+  entry that takes code from another repository is refused. Without the flag, such a model is refused
+  naming the flag before any weights load; an error inside that code names its file, its line and the
+  transformers version.
 - `--tasks` takes group names and any lm-eval task, group or tag names, comma-separated
   (`--tasks quick,sciq`): `quick` is boolq, piqa, truthfulqa_mc2, arc_easy, winogrande, hellaswag,
   openbookqa, arc_challenge and lambada_openai, zero-shot; `long` is mmlu and gsm8k, five-shot. A task
@@ -471,8 +475,8 @@ schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-In
   that run all the others (a group that lost a task is given as its other tasks).
 - Every model is scored with the same prompts (no chat template), in one dtype (`--precision`, default
   fp32) and one batch size (`--batch-size`, default 32), on the full test sets. A run out of GPU memory is
-  run again at half the batch size, down to 1; the report records each model's batch sizes and notes a
-  smaller one. In bf16 or fp16, and with `--batch-size auto` (a probe per model, at most
+  run again at half the batch size; out of memory at batch size 1 stops the job, naming what to try.
+  The report records each model's batch size per run and notes a smaller one. In bf16 or fp16, and with `--batch-size auto` (a probe per model, at most
   `--max-batch-size`), a score depends on which documents share a batch (a note on a smaller batch
   size then says so). An
   architecture without sdpa attention is loaded with eager attention, noted in the report. `--limit N`

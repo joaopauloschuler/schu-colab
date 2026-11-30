@@ -163,10 +163,12 @@ schu-colab pull gpu1 /content/bench/smollm2.json
 schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --tasks arc_easy,piqa --out /content/students/bench.json
 ```
 
-A path that exists on the VM is a folder, read from its files only; anything else is a repo id, checked
-with the Hub API (no token) before anything loads: a gated, private or unknown repo is refused, naming the
-model. A repo loads at the commit the API lists (recorded in the report). A model whose architecture is code
-from its repository needs `--trust-remote-code` (that code then runs on the VM; the refusal names the flag).
+A path that exists on the VM is a folder, read from its files only (it wins over a repo id of that name);
+anything else is a repo id, checked with the Hub API (no token) before anything loads: a gated, private or
+unknown repo, an adapter and a `@REV` suffix are refused, naming the model. A repo loads at the commit the API
+lists (recorded in the report). A model whose architecture or tokenizer is code from its repository needs
+`--trust-remote-code` (that code then runs on the VM; the refusal names the flag; code from another
+repository is refused).
 `--tasks` mixes the groups `quick` (nine zero-shot multiple-choice tasks) and `long` (mmlu, gsm8k,
 five-shot) with any lm-eval task names (`--tasks quick,sciq`); `--num-fewshot N` sets the shots of all.
 Before any model loads, tasks on gated or private datasets and tasks with no Hub dataset repo to check

@@ -56,8 +56,8 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         "distill", parents=[parent], help="prune, train and evaluate small language models on a session (shipped scripts)",
         usage="schu-colab distill NAME {" + ",".join(SCRIPTS) + "} [--id ID] [--wait] [--json] -- SCRIPT-ARGS...",
         description=f"Sync the shipped distillation scripts to {REMOTE_DIR} on the session NAME and start one as a "
-                    "detached job (plain PyTorch and transformers from the Colab image, models read from local "
-                    "folders, with HF_HUB_OFFLINE=1). prune: remove the block of transformer layers whose removal "
+                    "detached job (plain PyTorch and transformers from the Colab image; prune, train and evaluate "
+                    "read models from local folders, with HF_HUB_OFFLINE=1). prune: remove the block of transformer layers whose removal "
                     "costs the least loss (or the least angular distance, or --layers A-B) and save the shorter model. train: "
                     "train every weight of the student to reproduce the teacher (KL, hidden states), with "
                     "checkpoints and --resume. evaluate: "
