@@ -125,7 +125,8 @@ def _guard_path_first(real: Any) -> Any:
 @pytest.fixture
 def fake_vm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Fake the sync and the job functions for the shipped-script commands (``distill``, ``benchmark``); record what
-    they were asked (``parses``: calls of :func:`schu_colab.scripts.check_args`)."""
+    they were asked (``sync``: the last sync, ``synced``: every one; ``parses``: calls of
+    :func:`schu_colab.scripts.check_args`)."""
     from schu_colab import files, jobs, scripts
     from schu_colab.jobs import JobStatus
 
@@ -133,6 +134,7 @@ def fake_vm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     def sync(session: Any, local: Any, remote: str, **kwargs: Any) -> files.Transfer:
         calls["sync"] = (str(local), remote, kwargs)
+        calls.setdefault("synced", []).append(calls["sync"])
         return files.Transfer("sync", "up", session.name, str(local), remote, "folder")
 
     def start(session: Any, command: Any, cwd: Any, job_id: str) -> JobStatus:

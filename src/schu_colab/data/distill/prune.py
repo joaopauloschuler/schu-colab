@@ -226,7 +226,7 @@ def choose_greedy_layers(args: Any, model: Any, name: str, layers: Any, choose_s
 def main(argv: list[str] | None = None) -> int:
     """Measure, choose, remove, save and check; see the module docstring."""
     args = lib.prune_parser().parse_args(argv)
-    lib.offline()
+    lib.hub_access(args.data)
     began = time.monotonic()
     greedy = args.choose == "greedy"
 
@@ -269,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     tokenizer.save_pretrained(args.out)
     check = lib.reload_check(model, args.out, choose_samples[:4], where)
     report = {
-        "model": str(args.model), "out": str(args.out), "data": str(args.data), "layout": layout.as_dict(),
+        "model": str(args.model), "out": str(args.out), "data": lib.data_text(args.data), "layout": layout.as_dict(),
         "max_rows": args.max_rows, "rows": len(rows), "dataset": dataset, "layer_list": name,
         "layers_before": total_layers, "layers_after": len(keep), "keep": keep, "removed": removed,
         "keep_first": args.keep_first, "keep_last": args.keep_last,

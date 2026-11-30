@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from schu_colab.ssh import Session
 
 #: The benchmark script's folder.
-FOLDER = scripts.ScriptFolder("benchmark", "benchmark_lib")
+FOLDER = scripts.ScriptFolder("benchmark", "benchmark_lib", shared=("hub",))
 #: Where it lives on the VM.
 REMOTE_DIR = FOLDER.remote
 #: The script's name (``benchmark.py``).

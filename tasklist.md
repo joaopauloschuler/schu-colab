@@ -97,3 +97,10 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   hash of names and sizes, the held-out scheme) recorded in prune.json, train.json and evaluate's report and
   compared by `check_run` and `--resume`, which refuse reports and checkpoints that record no dataset; prune's
   loss scans score rows in padded batches.
+- [~] **Step 28 — distill: datasets read from the Hub.** `--data hf:OWNER/REPO[/SUBFOLDER]` for prune, train and
+  evaluate, with `--max-rows` required: parquet by row groups (row counts from the footers) and JSON lines from
+  each file's start, no token, gated/private/unknown repos refused, zipped or text repos refused with their
+  recipe; every read pinned to one commit (train and evaluate read the commit their model's report records); the
+  commit and the rows taken per file in the dataset record; the rows read kept on the VM per address, commit
+  and `--max-rows`; the Hub access shared with benchmark through a synced `hub` folder. Partial: the live run on
+  an L4 (sc-distill, SmolLM2-135M-Instruct) is pending; it proves the Hub reads, the kept rows and the refusals.

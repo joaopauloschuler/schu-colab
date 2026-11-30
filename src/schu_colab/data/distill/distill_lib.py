@@ -25,6 +25,11 @@ that need torch, transformers or datasets import them when called.
   start of each file, in proportion to the files' rows (from the parquet metadata when every file is parquet)
   or else to their sizes (:func:`row_quotas`); from one file, its first N rows. The held-out rows are drawn
   from those.
+- **Hub datasets**: ``--data hf:OWNER/REPO[/SUBFOLDER]`` (:class:`HubAddress`, ``--max-rows`` required) reads the
+  rows straight from the Hub at the commit the Hub API lists (or the one the model's report records), without a
+  token: parquet files by row groups (row counts from their footers), JSON lines files line by line from their
+  start (:func:`open_hub`). The rows read are kept in the datasets cache on the VM, one copy per address, commit
+  and ``--max-rows`` (:func:`hub_cache_key`), and the record names the commit and the rows taken from each file.
 """
 
 from __future__ import annotations
@@ -32,15 +37,26 @@ from __future__ import annotations
 import argparse
 import bisect
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
 import os
 import random
+import re
+import shutil
+import sys
 import time
+import urllib.error
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
+
+#: The shared Hub module's folder (``hub_lib``), synced beside this one (``schu_colab.scripts.ScriptFolder.shared``).
+HUB_FOLDER = Path(__file__).resolve().parent.parent / "hub"
+if str(HUB_FOLDER) not in sys.path:
+    sys.path.append(str(HUB_FOLDER))
+import hub_lib  # noqa: E402
 
 #: Rows of the dataset that measurement and training never read.
 HELD_OUT_ROWS = 1000
@@ -104,6 +120,16 @@ def offline() -> None:
     """Make Hugging Face libraries read only local folders (no Hub calls, no token)."""
     for name in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
         os.environ.setdefault(name, "1")
+
+
+def hub_access(data: Path | HubAddress) -> None:
+    """Before anything Hugging Face is imported: a dataset folder is read :func:`offline`; a ``hf:`` address
+    needs the Hub, without any token (:func:`hub_lib.no_token`). Models load from local folders either way
+    (:func:`load_model` passes ``local_files_only``)."""
+    if isinstance(data, HubAddress):
+        hub_lib.no_token()
+    else:
+        offline()
 
 
 def say(text: str) -> None:
@@ -180,9 +206,11 @@ def _not_negative_float(text: str) -> float:
 
 def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
     data = parser.add_argument_group("dataset")
-    data.add_argument("--data", required=True, type=Path, metavar="DIR",
+    data.add_argument("--data", required=True, type=data_source, metavar="DIR|hf:OWNER/REPO[/SUBFOLDER]",
                       help="the dataset folder: one datasets.load_dataset reads (a Hugging Face dataset repo), or "
-                           "parquet, jsonl/json, csv, txt or zipped txt files (txt: one row per line)")
+                           "parquet, jsonl/json, csv, txt or zipped txt files (txt: one row per line); or hf:OWNER/REPO "
+                           "or hf:OWNER/REPO/SUBFOLDER, a public ungated Hugging Face dataset read without downloading "
+                           "it (its parquet or JSON lines files, at the commit the Hub lists; needs --max-rows)")
     data.add_argument("--format", choices=tuple(FORMATS),
                       help="the layout of the rows: sharegpt (a list of {from, value}), messages (a list of {role, "
                            "content}) or text (a string, tokenized as is: no chat template, no roles); default: "
@@ -195,7 +223,7 @@ def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
                            "proportion to its rows (parquet) or else its size, a file with fewer rows passing the rest "
                            "on; from one file, its first N rows. The "
                            "held-out rows are drawn from them, so give prune, train and evaluate the same N "
-                           "(default: every row)")
+                           "(default: every row; required with a hf: --data)")
     parser.add_argument("--max-seq", type=_positive, default=512, metavar="TOKENS",
                         help="cut each rendered conversation or text to this many tokens (default 512)")
     parser.add_argument("--precision", choices=PRECISIONS, default=precision,
@@ -206,7 +234,19 @@ def _common(parser: argparse.ArgumentParser, precision: str = "fp32") -> None:
                              "still do)")
 
 
-class _PruneParser(argparse.ArgumentParser):
+class _DataParser(argparse.ArgumentParser):
+    """A script parser that refuses a ``hf:`` ``--data`` without ``--max-rows``."""
+
+    def parse_known_args(self, args: Sequence[str] | None = None,  # type: ignore[override]
+                         namespace: argparse.Namespace | None = None) -> tuple[argparse.Namespace, list[str]]:
+        parsed, extra = super().parse_known_args(args, namespace)
+        if isinstance(getattr(parsed, "data", None), HubAddress) and parsed.max_rows is None:
+            self.error(f"--data {parsed.data} needs --max-rows N: a Hub dataset is read in part, a share of N rows "
+                       "from the start of its files (give prune, train and evaluate the same N)")
+        return parsed, extra
+
+
+class _PruneParser(_DataParser):
     """The checks between ``--choose`` and the other flags that argparse cannot express, and the block size
     default (``--fraction`` :data:`DEFAULT_FRACTION` when no block size is given)."""
 
@@ -293,7 +333,7 @@ def prune_parser() -> argparse.ArgumentParser:
 
 def evaluate_parser() -> argparse.ArgumentParser:
     """The arguments of ``evaluate.py``."""
-    parser = argparse.ArgumentParser(
+    parser = _DataParser(
         prog="evaluate.py",
         description="Score one or more causal language models on the held-out rows of a dataset: mean token "
                     "cross-entropy and perplexity over every token of each rendered conversation or text and over "
@@ -311,7 +351,7 @@ def evaluate_parser() -> argparse.ArgumentParser:
     return parser
 
 
-class _TrainParser(argparse.ArgumentParser):
+class _TrainParser(_DataParser):
     """Checks that argparse cannot express (a budget is given, a batch holds the longest row) and the
     ``--save-minutes`` default that depends on ``--minutes``."""
 
@@ -600,10 +640,13 @@ def dataset_record(folder: Path, rows: int, read: Sequence[Path] | None = None) 
     hash of their names (relative to ``folder``) and sizes (``signature``), and how the held-out rows were drawn
     (``held_out``: :data:`HELD_OUT_SCHEME` and the count). :func:`dataset_change` compares two."""
     files = sorted(read) if read is not None else data_files(folder)
-    found = [(_file_name(path, folder), path.stat().st_size) for path in files]
+    return _files_record([(_file_name(path, folder), path.stat().st_size) for path in files], rows,
+                         SCOPES[0] if read is not None else SCOPES[1])
+
+
+def _files_record(found: Sequence[tuple[str, int]], rows: int, scope: str) -> dict[str, Any]:
     listing = "\n".join(f"{name}:{size}" for name, size in found)
-    return {"rows": rows, "files": len(found), "bytes": sum(size for _, size in found),
-            "scope": SCOPES[0] if read is not None else SCOPES[1],
+    return {"rows": rows, "files": len(found), "bytes": sum(size for _, size in found), "scope": scope,
             "signature": hashlib.sha256(listing.encode("utf-8")).hexdigest()[:16],
             "held_out": {"scheme": HELD_OUT_SCHEME, "count": held_out_count(rows)}}
 
@@ -611,15 +654,21 @@ def dataset_record(folder: Path, rows: int, read: Sequence[Path] | None = None) 
 def _dataset_text(record: dict[str, Any], scheme: bool) -> str:
     held = record.get("held_out") or {}
     files = record.get("files", 0)
-    return (f"{record.get('rows', 0):,} rows from {files} {record.get('scope', SCOPES[0])} of "
+    commit = f" of {record.get('source')} at commit {record['revision']}" if record.get("revision") else ""
+    return (f"{record.get('rows', 0):,} rows from {files} {record.get('scope', SCOPES[0])}{commit} of "
             f"{record.get('bytes', 0):,} bytes (signature {record.get('signature')}), {held.get('count', 0):,} held out"
             + (f" ({held.get('scheme')})" if scheme else ""))
 
 
+#: What :func:`dataset_change` compares. A Hub record (:func:`hub_record`) adds ``revision`` and ``taken``, which a
+#: folder record lacks, so a folder and a Hub dataset never match.
+DATASET_KEYS = ("rows", "files", "bytes", "signature", "held_out", "revision", "taken")
+
+
 def dataset_change(recorded: dict[str, Any], now: dict[str, Any]) -> str | None:
-    """What differs between the :func:`dataset_record` of an earlier run (``recorded``) and this one's, in words;
-    None when they match."""
-    if all(recorded.get(key) == now.get(key) for key in ("rows", "files", "bytes", "signature", "held_out")):
+    """What differs between the :func:`dataset_record` (or :func:`hub_record`) of an earlier run (``recorded``) and
+    this one's, in words; None when they match."""
+    if all(recorded.get(key) == now.get(key) for key in DATASET_KEYS):
         return None
     scheme = (recorded.get("held_out") or {}).get("scheme") != (now.get("held_out") or {}).get("scheme")
     return (f"the dataset is not the one that run read: {_dataset_text(recorded, scheme)} then, "
@@ -630,6 +679,316 @@ def dataset_change(recorded: dict[str, Any], now: dict[str, Any]) -> str | None:
 #: Why a report or checkpoint without a :func:`dataset_record` is refused (``{what}``: what its run did to rows).
 NO_DATASET_RECORD = ("records no dataset (rows read, files, held-out rows), so the rows it was {what} on cannot be "
                      "told apart from the held-out rows")
+
+
+# -- datasets read from the Hugging Face Hub (hf:) ------------------------------------------------------
+
+#: The prefix of a ``--data`` read from the Hub.
+HUB_PREFIX = "hf:"
+#: The files a ``hf:`` read takes, by suffix, and how each is read (``.json`` as JSON lines, as the folder reader
+#: reads it).
+HUB_KINDS = {".parquet": "parquet", ".jsonl": "jsonl", ".json": "jsonl"}
+#: Suffixes of data files a ``hf:`` read does not take: a recipe downloads them and the folder reader reads them.
+DOWNLOAD_ONLY = (".zip", ".txt", ".csv", ".tsv", ".gz", ".bz2", ".xz", ".zst", ".tar", ".arrow", ".7z")
+#: The shipped recipe (``recipes/``) of each dataset repo one downloads, named when a ``hf:`` read is refused.
+DATASET_RECIPES = {
+    "HuggingFaceTB/smol-smoltalk": "dataset-smol-smoltalk.yaml",
+    "HuggingFaceTB/smoltalk": "dataset-smoltalk.yaml",
+    "HuggingFaceTB/smoltalk2": "dataset-smoltalk2.yaml",
+    "arcee-ai/The-Tome": "dataset-the-tome.yaml",
+    "schuler/cosmopedia-v2-textbook-and-howto-2.3m": "dataset-cosmopedia-v2-textbook-and-howto.yaml",
+    "schuler/cosmopedia-v2-textbook-and-howto-4.5m": "dataset-cosmopedia-v2-textbook-and-howto-4.5m.yaml",
+    "schuler/cosmopedia-v2-textbook-and-howto-8.3m": "dataset-cosmopedia-v2-textbook-and-howto-8.3m.yaml",
+    "schuler/open-orca-slimorca-deduped-cleaned-corrected-for-pascal-txt": "dataset-slimorca-pascal-txt.yaml",
+    "schuler/TinyStories4PascalTxt": "dataset-tinystories4pascaltxt.yaml",
+}
+#: The split names of the datasets library's file and folder name patterns and their keywords, in the order the
+#: folder reader takes a split (``train``, else the first).
+SPLIT_WORDS = {"train": ("train", "training"), "validation": ("validation", "valid", "dev", "val"),
+               "test": ("test", "testing", "eval", "evaluation")}
+#: How a ``hf:`` read takes its rows; part of :func:`hub_cache_key`.
+HUB_SCHEME = "parquet by row groups, JSON lines by lines, each file from its start, at one commit"
+#: Added to the ``--max-rows`` log line of JSON lines files, which record no row count.
+JSONL_SHARES = " (JSON lines files record no row count: each file is read from its start)"
+#: The folder under the datasets cache where the rows of ``hf:`` reads are kept.
+HUB_CACHE = "schu-colab-hub"
+#: Parquet footers read at once.
+FOOTER_THREADS = 8
+
+
+@dataclasses.dataclass(frozen=True)
+class HubAddress:
+    """A ``--data hf:OWNER/REPO[/SUBFOLDER]``: a dataset ``repo`` on the Hub and the folder in it to read (``""``: the
+    whole repo). ``str()`` gives the address back."""
+    repo: str
+    subfolder: str = ""
+
+    def __str__(self) -> str:
+        return f"{HUB_PREFIX}{self.repo}" + (f"/{self.subfolder}" if self.subfolder else "")
+
+
+def hub_address(text: str) -> HubAddress:
+    """``hf:OWNER/REPO`` or ``hf:OWNER/REPO/SUBFOLDER`` (a trailing ``/`` allowed) as a :class:`HubAddress`; a
+    ValueError naming the form for anything else, a revision (``@REV``) included."""
+    form = "give hf:OWNER/REPO or hf:OWNER/REPO/SUBFOLDER"
+    rest = text[len(HUB_PREFIX):]
+    if "@" in rest:
+        raise ValueError(f"{text}: a revision (@REV) is not supported; {form} (the commit the Hub lists is read and "
+                         "recorded)")
+    parts = rest.rstrip("/").split("/")
+    part = re.compile(hub_lib.REPO_PART)
+    if len(parts) < 2 or not all(part.fullmatch(name) for name in parts[:2]):
+        raise ValueError(f"{text} is not a Hugging Face dataset address; {form}, such as hf:HuggingFaceTB/smoltalk2/SFT")
+    if any(name in ("", ".", "..") for name in parts[2:]):
+        raise ValueError(f"{text}: the subfolder has an empty, . or .. part; {form}")
+    return HubAddress("/".join(parts[:2]), "/".join(parts[2:]))
+
+
+def data_source(text: str) -> Path | HubAddress:
+    """``--data``: a :class:`HubAddress` for text starting ``hf:``, else a folder path."""
+    if text.startswith(HUB_PREFIX):
+        try:
+            return hub_address(text)
+        except ValueError as error:
+            raise argparse.ArgumentTypeError(str(error)) from None
+    return Path(text)
+
+
+def data_text(data: Path | HubAddress) -> str:
+    """``--data`` as the reports record it."""
+    return str(data) if isinstance(data, HubAddress) else str(Path(data))
+
+
+class HubFile(NamedTuple):
+    """A data file of a Hub dataset: its ``name`` (path in the repo), ``size`` in bytes and ``kind`` (``parquet`` or
+    ``jsonl``, :data:`HUB_KINDS`)."""
+    name: str
+    size: int
+    kind: str
+
+
+def split_of(name: str) -> str | None:
+    """The split (:data:`SPLIT_WORDS`) a file belongs to by its path ``name``, as the datasets library's patterns
+    tell it: a keyword after the start, ``/`` or one of ``-._ 0-9`` and before ``/`` or one of them; None when the
+    path names none."""
+    lowered = name.lower()
+    for split, words in SPLIT_WORDS.items():
+        if any(re.search(rf"(?:^|[/\-._ 0-9]){word}[/\-._ 0-9]", lowered) for word in words):
+            return split
+    return None
+
+
+def hub_download_advice(address: HubAddress, other: Sequence[str]) -> str:
+    """Why ``address`` cannot be read from the Hub (no parquet or JSON lines file; ``other`` lists its zipped, text or
+    other data files) and how to download it instead: its shipped recipe (:data:`DATASET_RECIPES`), else a recipe
+    of one's own."""
+    shown = ", ".join(other[:3]) + (f" and {len(other) - 3} more" if len(other) > 3 else "")
+    held = f"it holds {shown}" if other else "it holds no data files"
+    recipe = DATASET_RECIPES.get(address.repo)
+    route = (f"download it with its dataset recipe, `schu-colab setup NAME recipes/{recipe}`, and give --data the "
+             "folder the recipe's comment names" if recipe else
+             f"download it with a recipe hf item {{repo: {address.repo}, type: dataset, dest: /content/data/}} "
+             "(`schu-colab setup NAME RECIPE.yaml`, docs/recipes.md) and give --data that folder")
+    return f"a hf: read takes parquet and JSON lines files (.parquet, .jsonl, .json) only, and {held}; {route}"
+
+
+def hub_files(address: HubAddress, siblings: Sequence[dict[str, Any]]) -> tuple[list[HubFile], str | None]:
+    """``(files, split)``: the data files of ``address`` among the repo's files (``siblings``, the Hub API's
+    ``{rfilename, size}`` list; hidden files left out), sorted by name, and the split they come from. As the folder
+    reader does, files whose paths name splits (:func:`split_of`) give the ``train`` split, else the first; files
+    that name none are all read (split None). A ValueError says why there is nothing to read: no files under the
+    subfolder, none of :data:`HUB_KINDS` (:func:`hub_download_advice`), parquet and JSON lines mixed, a file
+    without a size."""
+    prefix = f"{address.subfolder}/" if address.subfolder else ""
+    under: list[tuple[str, Any]] = []
+    for item in siblings:
+        name = item.get("rfilename") if isinstance(item, dict) else None
+        if isinstance(name, str) and name.startswith(prefix) and not any(part.startswith(".") for part in name.split("/")):
+            under.append((name, item.get("size", (item.get("lfs") or {}).get("size"))))
+    if not under:
+        raise ValueError(f"the repo {address.repo} has no files" + (f" under {address.subfolder}/" if prefix else ""))
+    data = [(name, size, HUB_KINDS[Path(name).suffix.lower()]) for name, size in under
+            if Path(name).suffix.lower() in HUB_KINDS]
+    if not data:
+        raise ValueError(hub_download_advice(address, [name for name, _ in under
+                                                       if Path(name).suffix.lower() in DOWNLOAD_ONLY]))
+    by_split: dict[str | None, list[tuple[str, Any, str]]] = {}
+    for item in data:
+        by_split.setdefault(split_of(item[0][len(prefix):]), []).append(item)
+    split = next((name for name in SPLIT_WORDS if name in by_split), None)
+    chosen = sorted(by_split[split] if split else data)
+    kinds = list(dict.fromkeys(kind for _, _, kind in chosen))
+    if len(kinds) > 1:
+        examples = ", ".join(next(name for name, _, kind in chosen if kind == found) for found in kinds)
+        raise ValueError(f"it holds both parquet and JSON lines files ({examples}); give hf:{address.repo}/SUBFOLDER, "
+                         "a folder of files of one kind")
+    missing = [name for name, size, _ in chosen if not isinstance(size, int)]
+    if missing:
+        raise ValueError(f"the Hub API lists no size for {missing[0]}; run the same command again")
+    return [HubFile(name, size, kind) for name, size, kind in chosen], split
+
+
+def hub_info_url(address: HubAddress, revision: str | None = None) -> str:
+    """The Hub API URL of ``address``'s repo at ``revision`` (default: its latest commit), with file sizes."""
+    return hub_lib.HF_DATASET_API + address.repo + (f"/revision/{revision}" if revision else "") + "?blobs=true"
+
+
+def hub_commit(address: HubAddress, revision: str | None, fetch: Any) -> tuple[str, list[dict[str, Any]]]:
+    """``(sha, siblings)`` of ``address``'s repo at ``revision`` (a commit a model's report records; None: the latest
+    commit), asked once from the Hub API without a token (``fetch``, :func:`hub_lib.ask_hub`). A ValueError says
+    why it is refused: unknown, private or gated (no token is ever used), no commit listed, a recorded commit the
+    Hub no longer lists; :class:`hub_lib.HubUnreachable` when the API cannot be asked (never read as public)."""
+    try:
+        info = hub_lib.ask_hub(fetch, hub_info_url(address, revision))
+    except urllib.error.HTTPError as error:  # 401/404: private, missing, or a commit that is gone
+        if revision:
+            raise ValueError(f"the Hub API does not list the commit {revision} of {address.repo} that the model's report "
+                             f"records (HTTP {error.code}), so the rows that run read cannot be read again: prune the "
+                             "teacher again on this address (and train the new student)") from None
+        raise ValueError(f"the Hub API lists no public dataset repo {address.repo} (HTTP {error.code}); check the "
+                         "spelling, or give a dataset folder on the VM") from None
+    problem = hub_lib.access_problem(info)
+    if problem:
+        raise ValueError(f"the dataset repo {address.repo} {problem}; schu-colab never uses a Hugging Face token, so "
+                         "only public ungated dataset repos are read: give another dataset, or a dataset folder on "
+                         "the VM")
+    sha = info.get("sha")
+    if not sha or (revision and sha != revision):
+        raise ValueError(f"the Hub API lists no commit{f' {revision}' if revision else ''} for the dataset repo "
+                         f"{address.repo}; run the same command again")
+    return sha, list(info.get("siblings") or ())
+
+
+def hub_cache_key(address: HubAddress, revision: str, max_rows: int) -> str:
+    """The folder name under :data:`HUB_CACHE` of the rows ``address`` gives at ``revision`` with ``max_rows``: the
+    repo and a hash of everything that decides the rows (the read and quota schemes included)."""
+    key = json.dumps([str(address), revision, max_rows, QUOTA_SCHEME, HUB_SCHEME])
+    return f"{address.repo.replace('/', '--')}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
+
+
+def recorded_revision(folders: Iterable[Path], data: Path | HubAddress) -> tuple[str, Path] | None:
+    """``(commit, report path)``: the commit the first of the model ``folders`` whose report (:func:`run_report`)
+    read the Hub dataset ``data`` records, so this run reads the same commit; None for a folder ``data`` or when no
+    report records one."""
+    if not isinstance(data, HubAddress):
+        return None
+    for folder in folders:
+        found = run_report(folder)
+        record = found[1].get("dataset") if found else None
+        if isinstance(record, dict) and record.get("source") == str(data) and record.get("revision"):
+            return record["revision"], found[0]
+    return None
+
+
+def column_problem(names: Sequence[str], columns: Sequence[Sequence[str]]) -> str | None:
+    """Why the files ``names`` cannot be read as one dataset: their ``columns`` (from the parquet footers) differ;
+    None when every file has the first file's columns."""
+    differ = [index for index, found in enumerate(columns) if set(found) != set(columns[0])]
+    if not differ:
+        return None
+    other = differ[0]
+    more = f" (and {len(differ) - 1} more files)" if len(differ) > 1 else ""
+    return (f"the files do not share their columns: {names[0]} has {', '.join(columns[0])}, {names[other]} has "
+            f"{', '.join(columns[other])}{more}; give hf:OWNER/REPO/SUBFOLDER, a folder of files with the same columns")
+
+
+def row_group_slices(sizes: Sequence[int], skip: int, count: int) -> list[tuple[int, int, int]]:
+    """``(group, start, stop)`` of the parquet row groups (``sizes``: their row counts) that hold the ``count`` rows
+    after the first ``skip``, with the rows to take from each; the groups after them are not read."""
+    found = []
+    first = 0
+    for group, size in enumerate(sizes):
+        start, stop = max(skip, first), min(skip + count, first + size)
+        if start < stop:
+            found.append((group, start - first, stop - first))
+        first += size
+        if first >= skip + count:
+            break
+    return found
+
+
+class HubReadError(Exception):
+    """A file of a Hub dataset could not be read (the network, or a line that is not a JSON object); the message
+    names the file."""
+
+
+def jsonl_rows(lines: Iterable[bytes | str], skip: int, count: int, name: str) -> Iterator[dict[str, Any]]:
+    """Up to ``count`` rows of the JSON lines file ``name`` (its ``lines``) after its first ``skip``, blank lines not
+    counted; nothing more is read once they are given. A line that is not a JSON object raises
+    :class:`HubReadError` naming the file and the line."""
+    if count <= 0:
+        return
+    seen = given = 0
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        seen += 1
+        if seen <= skip:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError as error:
+            raise HubReadError(f"{name} line {number} is not JSON ({error}): a hf: read takes JSON lines files, one "
+                               "object per line") from None
+        if not isinstance(row, dict):
+            raise HubReadError(f"{name} line {number} holds {type(row).__name__}, not a JSON object: a hf: read takes "
+                               "JSON lines files, one object per line")
+        given += 1
+        yield row
+        if given >= count:
+            return
+
+
+def read_hub_rows(repo: str, revision: str, files: Sequence[HubFile], quotas: Sequence[int],
+                  taken: list[int]) -> Iterator[dict[str, Any]]:
+    """The rows :func:`read_quotas` takes with ``quotas`` from the Hub ``files`` of ``repo`` at ``revision``
+    (:func:`read_hub_file`), counting in ``taken`` the rows given from each file. A failure while reading a file
+    raises :class:`HubReadError` naming it and the rows it gave."""
+
+    def read(shard: int, skip: int, count: int) -> Iterator[dict[str, Any]]:
+        file = files[shard]
+        try:
+            for row in read_hub_file(repo, revision, file, skip, count):
+                taken[shard] += 1
+                yield row
+        except HubReadError:
+            raise
+        except Exception as error:  # whatever the network, the file system or pyarrow raise mid-read
+            raise HubReadError(f"reading {file.name} at commit {revision} failed after {taken[shard]:,} rows "
+                               f"({type(error).__name__}: {error})") from error
+
+    yield from read_quotas(quotas, read)
+
+
+def read_failure(error: BaseException) -> str:
+    """The message of the :class:`HubReadError` behind ``error`` (the datasets library wraps what a generator
+    raises), else ``error`` itself."""
+    found: BaseException | None = error
+    while found is not None:
+        if isinstance(found, HubReadError):
+            return str(found)
+        found = found.__cause__ or found.__context__
+    return f"{type(error).__name__}: {error}"
+
+
+def hub_read(address: HubAddress, revision: str, max_rows: int, files: Sequence[HubFile],
+             counts: Sequence[int | None], quotas: Sequence[int], taken: Sequence[int], how: str) -> dict[str, Any]:
+    """What a ``hf:`` read keeps beside its rows (``read.json``): the address, commit, ``--max-rows``, how the shares
+    were made, and per file its name, size, row count (parquet footer; None for JSON lines), share and rows taken."""
+    return {"address": str(address), "revision": revision, "max_rows": max_rows, "how": how, "quotas": list(quotas),
+            "files": [{"name": file.name, "size": file.size, "rows": count, "quota": quota, "taken": took}
+                      for file, count, quota, took in zip(files, counts, quotas, taken)]}
+
+
+def hub_record(read: dict[str, Any], rows: int) -> dict[str, Any]:
+    """The dataset record of a ``hf:`` read (``read``, :func:`hub_read`): as :func:`dataset_record` gives it for the
+    files rows were taken from (names in the repo, sizes), plus ``source`` (the address), ``revision`` (the commit)
+    and ``taken`` (rows per file), which :func:`dataset_change` compares."""
+    used = [item for item in read["files"] if item["taken"]]
+    record = _files_record([(item["name"], item["size"]) for item in used], rows, SCOPES[0])
+    record.update(source=read["address"], revision=read["revision"],
+                  taken={item["name"]: item["taken"] for item in used})
+    return record
 
 
 class LayoutError(ValueError):
@@ -859,13 +1218,13 @@ def run_record(report: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
-def run_conflicts(report: dict[str, Any], data: Path, layout: Layout, max_rows: int | None) -> list[str]:
+def run_conflicts(report: dict[str, Any], data: Path | HubAddress, layout: Layout, max_rows: int | None) -> list[str]:
     """The flags to pass so that this run reads the rows the run of ``report`` read: one entry per difference in
     ``--data``, the resolved layout or ``--max-rows``, with this run's value (:func:`check_run` also compares the
     dataset itself)."""
     found = run_record(report)
     conflicts = []
-    if "data" in found and found["data"] != str(Path(data)):
+    if "data" in found and found["data"] != data_text(data):
         conflicts.append(f"--data {found['data']} (now {data})")
     if "layout" in found and found["layout"] != f"{layout.format}/{layout.column}":
         given_format, given_column = found["layout"].split("/", 1)
@@ -876,29 +1235,38 @@ def run_conflicts(report: dict[str, Any], data: Path, layout: Layout, max_rows: 
     return conflicts
 
 
-def check_run(folder: Path, data: Path, layout: Layout, max_rows: int | None,
+def run_report(folder: Path) -> tuple[Path, dict[str, Any]] | None:
+    """``(path, report)`` of the ``train.json`` (else ``prune.json``) in the model ``folder``; None when it holds
+    neither."""
+    for name in ("train.json", "prune.json"):
+        path = folder / name
+        if path.is_file():
+            return path, json.loads(path.read_text(encoding="utf-8"))
+    return None
+
+
+def check_run(folder: Path, data: Path | HubAddress, layout: Layout, max_rows: int | None,
               dataset: dict[str, Any]) -> Path | None:
     """Stop the script when the ``train.json`` (else ``prune.json``) in the model ``folder`` comes from a run on
     other rows: it records no :func:`dataset_record`, other data arguments than these (:func:`run_conflicts`), or another dataset than ``dataset``
     (:func:`dataset_change`). The held-out rows depend on all of them. Returns the report checked, or None when
     the folder holds neither."""
-    for name in ("train.json", "prune.json"):
-        path = folder / name
-        if path.is_file():
-            report = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(report.get("dataset"), dict):
-                raise SystemExit(f"{path} {NO_DATASET_RECORD.format(what='trained or measured')}: prune the teacher "
-                                 "again with these scripts (and train the new student)")
-            conflicts = run_conflicts(report, data, layout, max_rows)
-            if conflicts:
-                raise SystemExit(f"{path} comes from a run on other rows: pass {'; '.join(conflicts)}. The held-out "
-                                 "rows are drawn from the rows read, so other values would score or train on rows "
-                                 "that run trained on or measured")
-            change = dataset_change(report["dataset"], dataset)
-            if change:
-                raise SystemExit(f"{path}: {change}")
-            return path
-    return None
+    found = run_report(folder)
+    if found is None:
+        return None
+    path, report = found
+    if not isinstance(report.get("dataset"), dict):
+        raise SystemExit(f"{path} {NO_DATASET_RECORD.format(what='trained or measured')}: prune the teacher "
+                         "again with these scripts (and train the new student)")
+    conflicts = run_conflicts(report, data, layout, max_rows)
+    if conflicts:
+        raise SystemExit(f"{path} comes from a run on other rows: pass {'; '.join(conflicts)}. The held-out "
+                         "rows are drawn from the rows read, so other values would score or train on rows "
+                         "that run trained on or measured")
+    change = dataset_change(report["dataset"], dataset)
+    if change:
+        raise SystemExit(f"{path}: {change}")
+    return path
 
 
 def load_hint(error: str, max_rows: int | None, folder_bytes: int) -> str:
@@ -1336,11 +1704,12 @@ def autocast(precision: str, where: str) -> Any:
 
 
 def load_model(folder: Path, where: str) -> tuple[Any, Any]:
-    """``(model, tokenizer)`` from ``folder``, the model in float32 on ``where``, in eval mode."""
+    """``(model, tokenizer)`` from the local ``folder`` (never the Hub), the model in float32 on ``where``, in eval
+    mode."""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(folder)
-    model = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32).to(where)
+    tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32, local_files_only=True).to(where)
     model.eval()
     return model, tokenizer
 
@@ -1420,8 +1789,142 @@ def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
                          f"txt or zipped txt files{load_hint(text, max_rows, size)}") from None
 
 
+class Footer(NamedTuple):
+    """What a parquet file's footer says: its ``rows``, its ``columns`` and their datasets ``features``."""
+    rows: int
+    columns: tuple[str, ...]
+    features: Any
+
+
+def hub_file(repo: str, revision: str, name: str) -> Any:
+    """The file ``name`` of the dataset ``repo`` at the commit ``revision``, opened for reading over HTTP ranges
+    (``HfFileSystem``, no token)."""
+    from huggingface_hub import HfFileSystem
+    return HfFileSystem(token=False).open(f"datasets/{repo}@{revision}/{name}", "rb")
+
+
+def parquet_footer(repo: str, revision: str, name: str) -> Footer:
+    """The :class:`Footer` of the parquet file ``name`` of ``repo`` at ``revision`` (no row is read)."""
+    import datasets
+    import pyarrow.parquet
+    with hub_file(repo, revision, name) as handle:
+        found = pyarrow.parquet.ParquetFile(handle)
+        schema = found.schema_arrow
+        return Footer(found.metadata.num_rows, tuple(schema.names), datasets.Features.from_arrow_schema(schema))
+
+
+def read_hub_file(repo: str, revision: str, file: HubFile, skip: int, count: int) -> Iterator[dict[str, Any]]:
+    """Up to ``count`` rows of ``file`` after its first ``skip``: a parquet file reads only the row groups that hold
+    them (:func:`row_group_slices`), a JSON lines file its lines from the start (:func:`jsonl_rows`)."""
+    with hub_file(repo, revision, file.name) as handle:
+        if file.kind == "jsonl":
+            yield from jsonl_rows(handle, skip, count, file.name)
+            return
+        import pyarrow.parquet
+        found = pyarrow.parquet.ParquetFile(handle)
+        sizes = [found.metadata.row_group(group).num_rows for group in range(found.num_row_groups)]
+        for group, start, stop in row_group_slices(sizes, skip, count):
+            yield from found.read_row_group(group).slice(start, stop - start).to_pylist()
+
+
+def _hub_rows(repo: str, revision: str, names: tuple[str, ...], sizes: tuple[int, ...], kinds: tuple[str, ...],
+              quotas: tuple[int, ...], tally: str) -> Iterator[dict[str, Any]]:
+    """:func:`read_hub_rows` for ``Dataset.from_generator`` (tuples: it would split lists into separate calls),
+    writing the rows taken from each file to the JSON file ``tally`` at the end."""
+    taken = [0] * len(names)
+    yield from read_hub_rows(repo, revision, [HubFile(*item) for item in zip(names, sizes, kinds)], quotas, taken)
+    Path(tally).write_text(json.dumps(taken), encoding="utf-8")
+
+
+def _footers(address: HubAddress, revision: str, files: Sequence[HubFile]) -> list[Footer]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    def footer(file: HubFile) -> Footer:
+        try:
+            return parquet_footer(address.repo, revision, file.name)
+        except Exception as error:  # whatever the network, the file system or pyarrow raise
+            raise SystemExit(f"--data {address}: reading the footer of {file.name} at commit {revision} failed "
+                             f"({type(error).__name__}: {error}); run the same command again") from None
+
+    with ThreadPoolExecutor(FOOTER_THREADS) as pool:
+        return list(pool.map(footer, files))
+
+
+def _keep_hub_rows(address: HubAddress, revision: str, files: Sequence[HubFile], max_rows: int,
+                   folder: Path) -> None:
+    """Read the rows of ``address`` at ``revision`` (:func:`plan_quotas` over the parquet footers' row counts, or the
+    JSON lines files' sizes) and keep them in ``folder``: ``rows/`` (``save_to_disk``) and ``read.json``
+    (:func:`hub_read`), made in a temporary folder and renamed, so ``folder`` is complete or absent. A failure
+    stops the script naming the file, and keeps nothing."""
+    import datasets
+    counts: list[int | None] = [None] * len(files)
+    features = None
+    if files[0].kind == "parquet":
+        say(f"{address}: reading the footers of {len(files)} parquet files (row counts and columns, no rows)")
+        footers = _footers(address, revision, files)
+        problem = column_problem([file.name for file in files], [footer.columns for footer in footers])
+        if problem:
+            raise SystemExit(f"--data {address}: {problem}")
+        counts, features = [footer.rows for footer in footers], footers[0].features
+    quotas, how = plan_quotas(len(files), counts, [file.size for file in files], max_rows)
+    if files[0].kind == "jsonl":
+        how += JSONL_SHARES
+    temporary = folder.with_name(f"{folder.name}.tmp-{os.getpid()}")
+    shutil.rmtree(temporary, ignore_errors=True)
+    temporary.mkdir(parents=True)
+    try:
+        try:
+            rows = datasets.Dataset.from_generator(_hub_rows, features=features, cache_dir=str(temporary / "build"),
+                                                   gen_kwargs={
+                "repo": address.repo, "revision": revision, "names": tuple(file.name for file in files),
+                "sizes": tuple(file.size for file in files), "kinds": tuple(file.kind for file in files),
+                "quotas": tuple(quotas), "tally": str(temporary / "taken.json")})
+        except Exception as error:  # the datasets library wraps what the generator raised
+            raise SystemExit(f"--data {address}: {read_failure(error)}; nothing was kept: run the same command again "
+                             "(a passing network failure), or download the dataset with a recipe and give --data its "
+                             "folder") from None
+        rows.save_to_disk(str(temporary / "rows"))
+        taken = json.loads((temporary / "taken.json").read_text(encoding="utf-8"))
+        read = hub_read(address, revision, max_rows, files, counts, quotas, taken, how)
+        (temporary / "read.json").write_text(json.dumps(read, indent=2) + "\n", encoding="utf-8")
+        shutil.rmtree(temporary / "build", ignore_errors=True)
+        (temporary / "taken.json").unlink()
+        with contextlib.suppress(OSError):  # another job kept the same rows first: theirs are used
+            temporary.rename(folder)
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+
+
+def open_hub(address: HubAddress, max_rows: int, pinned: tuple[str, Path] | None = None) -> tuple[Any, dict[str, Any]]:
+    """``(rows, dataset record)`` of the Hub dataset ``address``: the repo asked once from the Hub API
+    (:func:`hub_commit`, at the commit ``pinned`` names when a model's report records one, else the latest), its
+    data files chosen (:func:`hub_files`), and ``max_rows`` rows read at that commit (:func:`_keep_hub_rows`) or
+    taken from the copy an earlier read kept (:func:`hub_cache_key`; no other network then). Anything refused
+    stops the script before any row or model loads."""
+    import datasets
+    try:
+        revision, siblings = hub_commit(address, pinned[0] if pinned else None, hub_lib.fetch_json)
+        files, split = hub_files(address, siblings)
+    except (ValueError, hub_lib.HubUnreachable) as error:
+        raise SystemExit(f"--data {address}: {error}") from None
+    kind = "parquet" if files[0].kind == "parquet" else "JSON lines"
+    origin = f"recorded in {pinned[1]}" if pinned else "the repo's latest"
+    which = f", the {split} split" if split else ""
+    say(f"{address}: commit {revision} ({origin}); {len(files)} {kind} files{which}, "
+        f"{sum(file.size for file in files):,} bytes")
+    folder = Path(datasets.config.HF_DATASETS_CACHE) / HUB_CACHE / hub_cache_key(address, revision, max_rows)
+    if (folder / "read.json").is_file():
+        say(f"{address}: the rows of an earlier read with --max-rows {max_rows} at this commit, kept in {folder}")
+    else:
+        _keep_hub_rows(address, revision, files, max_rows, folder)
+    read = json.loads((folder / "read.json").read_text(encoding="utf-8"))
+    rows = datasets.load_from_disk(str(folder / "rows"))
+    say(max_rows_line(max_rows, len(rows), read["quotas"], read["how"]))
+    return rows, hub_record(read, len(rows))
+
+
 @contextlib.contextmanager
-def data_errors(data: Path) -> Iterator[None]:
+def data_errors(data: Path | HubAddress) -> Iterator[None]:
     """Turn a :class:`LayoutError` in the ``with`` body into the script's exit message, naming ``--data``."""
     try:
         yield
@@ -1429,19 +1932,26 @@ def data_errors(data: Path) -> Iterator[None]:
         raise SystemExit(f"--data {data}: {error}") from None
 
 
-def open_rows(args: argparse.Namespace) -> tuple[Any, Layout, dict[str, Any]]:
-    """``(rows, layout, dataset)`` of ``--data``: :func:`open_dataset` (``--max-rows``), :func:`detect_layout` on
-    its first rows with ``--format`` and ``--column``, :func:`row_content` over the first :data:`CHECK_ROWS` rows
-    (so a layout it cannot tell or a row of another shape stops the script before any model loads), and the
-    :func:`dataset_record` the reports keep."""
-    rows = open_dataset(args.data, args.max_rows)
+def open_rows(args: argparse.Namespace, models: Sequence[Path] = ()) -> tuple[Any, Layout, dict[str, Any]]:
+    """``(rows, layout, dataset)`` of ``--data``: :func:`open_dataset` (``--max-rows``), or :func:`open_hub` for a
+    ``hf:`` address (at the commit the report of one of the model folders ``models`` records,
+    :func:`recorded_revision`), :func:`detect_layout` on its first rows with ``--format`` and ``--column``,
+    :func:`row_content` over the first :data:`CHECK_ROWS` rows (so a layout it cannot tell or a row of another shape
+    stops the script before any model loads), and the :func:`dataset_record` (:func:`hub_record`) the reports
+    keep."""
+    hub = isinstance(args.data, HubAddress)
+    if hub:
+        rows, dataset = open_hub(args.data, args.max_rows, recorded_revision(models, args.data))
+    else:
+        rows = open_dataset(args.data, args.max_rows)
     first = rows.select(range(min(CHECK_ROWS, len(rows)))).to_list()
     with data_errors(args.data):
         layout = detect_layout(rows.column_names, first[:DETECT_ROWS], args.format, args.column)
         for index, row in enumerate(first):
             with contextlib.suppress(SkipRow):
                 row_content(row, layout, index)
-    dataset = dataset_record(args.data, len(rows), split_files(args.data))
+    if not hub:
+        dataset = dataset_record(args.data, len(rows), split_files(args.data))
     limit = f" (--max-rows {args.max_rows})" if args.max_rows else ""
     say(f"{args.data}: {len(rows):,} rows{limit}, {dataset['held_out']['count']:,} held out across them; "
         f"{describe_layout(layout)}")
@@ -1564,7 +2074,8 @@ def reload_check(model: Any, folder: Any, samples: list[list[int]], where: str) 
     difference on ``samples``."""
     import torch
     from transformers import AutoModelForCausalLM
-    reloaded, info = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32, output_loading_info=True)
+    reloaded, info = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float32, output_loading_info=True,
+                                                          local_files_only=True)
     reloaded.to(where).eval()
     problems = {key: [str(item) for item in value] for key, value in info.items() if value}
     ours, theirs = model.state_dict(), reloaded.state_dict()

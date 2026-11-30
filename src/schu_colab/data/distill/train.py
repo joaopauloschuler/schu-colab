@@ -316,14 +316,14 @@ def optimizer_for(student: Any, args: Any, where: str) -> Any:
 def main(argv: list[str] | None = None) -> int:
     """Distil, checkpoint, save and check; see the module docstring."""
     args = lib.train_parser().parse_args(argv)
-    lib.offline()
+    lib.hub_access(args.data)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     began = time.monotonic()
     import torch
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
-    rows, layout, dataset = lib.open_rows(args)
+    rows, layout, dataset = lib.open_rows(args, [args.student])
     train, held_out = lib.split_rows(len(rows))
     if not held_out:
         raise SystemExit(f"{args.data}: {len(rows)} rows leave no held-out rows")

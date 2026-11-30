@@ -101,13 +101,13 @@ def table(models: list[dict[str, Any]]) -> str:
 def main(argv: list[str] | None = None) -> int:
     """Score every --model; see the module docstring."""
     args = lib.evaluate_parser().parse_args(argv)
-    lib.offline()
+    lib.hub_access(args.data)
     began = time.monotonic()
     import torch
 
     where = lib.device()
     kwargs = lib.template_kwargs(args.template_arg)
-    rows, layout, dataset = lib.open_rows(args)
+    rows, layout, dataset = lib.open_rows(args, args.model)
     _, held_out = lib.split_rows(len(rows))
     indices = lib.spread_rows(held_out, args.rows)
     if not indices:
@@ -117,7 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             f"{indices[-1]}) on {where}")
     checked = {str(folder): lib.check_run(folder, args.data, layout, args.max_rows, dataset) for folder in args.model}
     models: list[dict[str, Any]] = []
-    report = {"data": str(args.data), "layout": layout.as_dict(), "max_rows": args.max_rows, "dataset_rows": len(rows),
+    report = {"data": lib.data_text(args.data), "layout": layout.as_dict(), "max_rows": args.max_rows,
+              "dataset_rows": len(rows),
               "dataset": dataset, "rows": indices, "max_seq": args.max_seq, "precision": args.precision,
               "template_args": kwargs, "max_new_tokens": args.max_new_tokens, "models": models}
 

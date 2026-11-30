@@ -324,8 +324,8 @@ checksum and unpack behaviour, the `hf` layout and links, markers and reruns, an
 language model below 1B parameters: `prune` removes a block of the teacher's transformer layers (or
 layers one at a time, `--choose greedy`), `train` trains every weight of the shorter model to reproduce
 the teacher, and `evaluate` compares them on held-out rows. They use the Colab image's PyTorch,
-transformers and datasets, read models and data from local folders made by `setup` (no Hub calls), and
-run as detached jobs. [Benchmarks](#benchmarks) scores
+transformers and datasets, read models from local folders made by `setup` and data from such a folder or
+straight from the Hugging Face Hub (`--data hf:...`, below), and run as detached jobs. [Benchmarks](#benchmarks) scores
 the teacher and its students on standard lm-evaluation-harness tasks.
 
 ```bash
@@ -364,11 +364,34 @@ to its size; a file with fewer rows than its share passes the rest on to the oth
 whenever the dataset holds them. A single file gives its first N rows. Each distinct `--max-rows` keeps
 its own copy of the rows in the Hugging Face datasets cache on the VM.
 
-`distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`,
-checks ARGS with the script's own parser on the local computer, and starts the job (id
+`--data hf:OWNER/REPO` or `--data hf:OWNER/REPO/SUBFOLDER` reads a public ungated Hugging Face dataset
+without downloading the repository, for quick runs on datasets too large to download. It needs
+`--max-rows N`; a revision suffix (`@REV`) is refused.
+
+```bash
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data hf:HuggingFaceTB/smol-smoltalk --max-rows 20000 --out /content/students/smol-hub-pruned
+```
+
+- The repo is asked once from the Hub API, without a token; a gated, private or unknown repo, or an
+  unanswered API call, stops the script before anything loads.
+- The files under the address are read as the folder reader reads a folder: files whose paths name
+  splits give the `train` split (else the first), and N rows are shared out the same way. Parquet files
+  are read by HTTP ranges, only the row groups that hold the rows taken, with row counts from their
+  footers; JSON lines files (`.jsonl`, `.json`) record no row count, so their shares follow their sizes
+  and each is read from its start (the log line says so). Files with other columns, or parquet and JSON
+  lines files together, need a SUBFOLDER of one kind. A repo of zipped, text, csv or other files is
+  refused with the recipe that downloads it (`schu-colab setup NAME recipes/dataset-....yaml`).
+- `prune` reads the repo's latest commit; `train` and `evaluate` read the commit their model's report
+  records for that address. Every read is pinned to that commit.
+- The rows read are kept in the datasets cache on the VM (`schu-colab-hub/`), one copy per address,
+  commit and `--max-rows`; a run that finds them reads nothing else from the Hub besides the API answer.
+  A read that fails (such as a network error) names the file and keeps nothing.
+
+`distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`
+(and the Hub access module they share with `benchmark` to `/content/.schu-colab/hub/`), checks ARGS with the script's own parser on the local computer, and starts the job (id
 `SCRIPT-HHMMSS-xxxx` by default; `job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
 `-- --help` prints the script's arguments and starts nothing. `--data` is a folder `datasets.load_dataset`
-reads (a dataset repo, or parquet, jsonl, csv, txt or zipped txt files). Its rows are in one of three
+reads (a dataset repo, or parquet, jsonl, csv, txt or zipped txt files), or a `hf:` address. Its rows are in one of three
 layouts, detected from the columns and the first rows: `sharegpt` (a list of `{from, value}`) or
 `messages` (a list of `{role, content}`), rendered with each model's chat template, or `text` (a string
 in a column named `text`, tokenized as it is, with no template and no assistant turns). A text row is one
@@ -381,7 +404,8 @@ read are cut into that many equal stretches and one row is drawn from each with 
 three scripts hold out the same rows whatever their `--seed`. `prune` never reads them, `train` trains
 only on the other rows (and scores a few held-out rows to log progress), `evaluate` reads only them.
 `prune.json`, `train.json` and `evaluate`'s report record the dataset (rows read, the count, bytes and a
-hash of the names and sizes of the data files read, and how the held-out rows were drawn); `train` and
+hash of the names and sizes of the data files read, and how the held-out rows were drawn; for a `hf:`
+address also the commit and the rows taken from each file, so a folder and a Hub dataset never match); `train` and
 `evaluate` refuse a model whose report records other `--data`, layout, `--max-rows` or dataset, and a
 model whose report records no dataset is refused (prune it again). `train --resume` checks its
 checkpoint the same way.

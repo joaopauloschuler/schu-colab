@@ -11,32 +11,22 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import re
+import sys
 import time
 import urllib.error
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
+#: The shared Hub module's folder (``hub_lib``), synced beside this one (``schu_colab.scripts.ScriptFolder.shared``).
+HUB_FOLDER = Path(__file__).resolve().parent.parent / "hub"
+if str(HUB_FOLDER) not in sys.path:
+    sys.path.append(str(HUB_FOLDER))
+import hub_lib  # noqa: E402
+
 #: The dtypes ``--precision`` offers.
 PRECISIONS = ("fp32", "bf16", "fp16")
-#: The environment variables that carry a Hugging Face token.
-TOKEN_VARIABLES = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HF_API_TOKEN")
-#: Where :func:`no_token` points the stored-token files: a path that does not exist.
-NO_TOKEN_FILE = "/nonexistent/schu-colab-no-token"
-
-
-def no_token(environ: Any = None) -> None:
-    """Let Hugging Face libraries download (the task datasets, a model given as a repo id) without any token: in
-    ``environ`` (default ``os.environ``) the token variables and the offline switches removed, the stored token
-    disabled (``HF_HUB_DISABLE_IMPLICIT_TOKEN=1``) and the stored-token files pointed at :data:`NO_TOKEN_FILE`
-    (``HF_TOKEN_PATH``, ``HF_STORED_TOKENS_PATH``)."""
-    environ = os.environ if environ is None else environ
-    for name in (*TOKEN_VARIABLES, "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE", "TRANSFORMERS_OFFLINE"):
-        environ.pop(name, None)
-    environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-    environ["HF_TOKEN_PATH"] = environ["HF_STORED_TOKENS_PATH"] = NO_TOKEN_FILE
 
 
 def say(text: str) -> None:
@@ -146,11 +136,6 @@ PARSERS = {"benchmark": benchmark_parser}
 
 # -- models -----------------------------------------------------------------------------------------
 
-HF_MODEL_API = "https://huggingface.co/api/models/"
-_REPO_PART = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?"
-_REPO_ID = re.compile(rf"(?:{_REPO_PART}/)?{_REPO_PART}")
-
-
 class ModelSource(NamedTuple):
     """Where one ``--model`` is read from: ``given`` (as typed), ``kind`` (``folder`` or ``hub``) and, for a Hub
     repo, the commit ``revision`` the Hub API lists (set by :func:`check_model_repos`)."""
@@ -175,26 +160,10 @@ def model_source(given: str, exists: bool) -> ModelSource:
     if given.startswith(("/", ".", "~")) or ".." in given or given.count("/") > 1:
         raise ValueError(f"--model {given}: no such folder on the VM (and not a Hugging Face repo id such as "
                          "HuggingFaceTB/SmolLM2-135M)")
-    if not _REPO_ID.fullmatch(given):
+    if not hub_lib.REPO_ID.fullmatch(given):
         raise ValueError(f"--model {given}: neither a folder on the VM nor a Hugging Face repo id such as "
                          "HuggingFaceTB/SmolLM2-135M")
     return ModelSource(given, "hub")
-
-
-class HubUnreachable(Exception):
-    """The Hub API could not be asked (no answer, a network error); the message says what to do."""
-
-
-def ask_hub(fetch: Any, url: str) -> Any:
-    """``fetch(url)``: the Hub API's JSON. An HTTP error (the Hub's answer, such as 401 or 404 for a private or
-    missing repo) is raised as it is; any other failure raises :class:`HubUnreachable`."""
-    try:
-        return fetch(url)
-    except urllib.error.HTTPError:
-        raise
-    except Exception as error:
-        raise HubUnreachable(f"the Hub API could not be reached ({url}: {type(error).__name__}: {error}); check the "
-                             "VM's network and run the same command again") from error
 
 
 #: The file of a PEFT adapter repo: transformers then loads the base model it names instead.
@@ -203,24 +172,24 @@ ADAPTER_FILE = "adapter_config.json"
 
 def check_model_repos(sources: Sequence[ModelSource], fetch: Any) -> tuple[list[ModelSource], list[str]]:
     """``(sources, problems)``: each Hub repo of ``sources`` asked once from the Hub API (``fetch(url)`` returns the
-    API's JSON, no token, and raises on an HTTP or network error; :func:`ask_hub`), its ``revision`` set to the
+    API's JSON, no token, and raises on an HTTP or network error; :func:`hub_lib.ask_hub`), its ``revision`` set to the
     commit the API lists; one line per repo that is gated, private, unknown or an adapter, naming the model and
-    what to do. :class:`HubUnreachable` when the API cannot be asked (never read as public)."""
+    what to do. :class:`hub_lib.HubUnreachable` when the API cannot be asked (never read as public)."""
     answers: dict[str, tuple[str | None, str | None]] = {}
     for source in sources:
         if source.kind != "hub" or source.given in answers:
             continue
         repo = source.given
         try:
-            info = ask_hub(fetch, HF_MODEL_API + repo)
+            info = hub_lib.ask_hub(fetch, hub_lib.HF_MODEL_API + repo)
         except urllib.error.HTTPError as error:  # 401/404: private or missing
             answers[repo] = (None, f"--model {repo}: no folder of that name on the VM, and the Hub API lists no "
                                    f"public model repo {repo} (HTTP {error.code}); check the spelling, or give a "
                                    "model folder on the VM")
             continue
-        gated = info.get("gated", False)
         files = {item.get("rfilename") for item in info.get("siblings") or () if isinstance(item, dict)}
-        why = (f"the model repo is gated ({gated})" if gated else "the model repo is private" if info.get("private")
+        problem = hub_lib.access_problem(info)
+        why = (f"the model repo {problem}" if problem
                else "the Hub API lists no commit for it" if not info.get("sha") else None)
         answer = None if why is None else (
             f"--model {repo}: {why}; schu-colab never uses a Hugging Face token, so only public ungated model "
@@ -442,13 +411,10 @@ def dataset_repo(config: dict[str, Any]) -> str | None:
     return path
 
 
-HF_DATASET_API = "https://huggingface.co/api/datasets/"
-
-
 def gated_problems(repos: dict[str, str | None], fetch: Any) -> dict[str, str]:
     """Per task of ``repos`` (task -> Hub dataset repo) whose dataset is not openly readable (gated, private,
     missing, or not known), the reason. ``fetch(url)`` returns the Hub API's JSON for a URL (no token) and raises
-    on an HTTP or network error; :class:`HubUnreachable` when the API cannot be asked. Each repo is asked once."""
+    on an HTTP or network error; :class:`hub_lib.HubUnreachable` when the API cannot be asked. Each repo is asked once."""
     answers: dict[str, str | None] = {}
     problems = {}
     for task, repo in repos.items():
@@ -457,9 +423,8 @@ def gated_problems(repos: dict[str, str | None], fetch: Any) -> dict[str, str]:
             continue
         if repo not in answers:
             try:
-                info = ask_hub(fetch, HF_DATASET_API + repo)
-                gated = info.get("gated", False)
-                answers[repo] = (f"is gated ({gated})" if gated else "is private" if info.get("private") else None)
+                info = hub_lib.ask_hub(fetch, hub_lib.HF_DATASET_API + repo)
+                answers[repo] = hub_lib.access_problem(info)
             except urllib.error.HTTPError as error:  # 401/404: private or missing
                 answers[repo] = f"cannot be read without a token or is missing (HTTP {error.code})"
         if answers[repo]:

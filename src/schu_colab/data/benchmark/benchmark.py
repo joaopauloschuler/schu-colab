@@ -34,7 +34,6 @@ import json
 import sys
 import time
 import traceback
-import urllib.request
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -45,11 +44,8 @@ import benchmark_lib as lib
 PACKAGES = ("lm_eval", "torch", "transformers", "datasets", "accelerate", "huggingface_hub")
 
 
-def fetch_json(url: str) -> Any:
-    """The JSON at ``url``, fetched without a token."""
-    request = urllib.request.Request(url, headers={"User-Agent": "schu-colab-benchmark"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+#: The Hub API fetcher (no token), a module name so tests replace it.
+fetch_json = lib.hub_lib.fetch_json
 
 
 def task_index(manager: Any) -> dict[str, lib.TaskEntry]:
@@ -77,7 +73,7 @@ def check_tasks(args: Any, manager: Any) -> lib.Plan:
     try:
         problems.update(lib.gated_problems({leaf: lib.dataset_repo(config) for leaf, config in configs.items()
                                             if leaf not in problems}, fetch_json))
-    except lib.HubUnreachable as error:
+    except lib.hub_lib.HubUnreachable as error:
         raise SystemExit(f"--tasks {','.join(args.tasks)}: {error}") from None
     if problems:
         rest, notes = lib.remaining_tasks(plan, problems)
@@ -106,7 +102,7 @@ def check_models(given: list[str]) -> list[lib.ModelSource]:
                              "prune/train --out) or a Hugging Face model repo id")
     try:
         sources, problems = lib.check_model_repos(sources, fetch_json)
-    except lib.HubUnreachable as error:
+    except lib.hub_lib.HubUnreachable as error:
         raise SystemExit(f"--model: {error}") from None
     if problems:
         raise SystemExit("; ".join(problems))
@@ -179,7 +175,7 @@ def versions() -> dict[str, str | None]:
 def main(argv: list[str] | None = None) -> int:
     """Benchmark every --model; see the module docstring."""
     args = lib.benchmark_parser().parse_args(argv)
-    lib.no_token()
+    lib.hub_lib.no_token()
     began = time.monotonic()
     try:
         import lm_eval  # noqa: F401

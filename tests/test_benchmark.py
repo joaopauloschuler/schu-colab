@@ -118,7 +118,7 @@ def hub(answers: dict[str, Any]) -> tuple[Any, list[str]]:
 
     def fetch(url: str) -> Any:
         asked.append(url)
-        found = answers[url.removeprefix(lib.HF_DATASET_API).removeprefix(lib.HF_MODEL_API)]
+        found = answers[url.removeprefix(lib.hub_lib.HF_DATASET_API).removeprefix(lib.hub_lib.HF_MODEL_API)]
         if isinstance(found, Exception):
             raise found
         return found
@@ -140,17 +140,17 @@ def test_gated_private_missing_and_unknown_datasets_are_refused_and_each_repo_is
         "p": "the dataset me/private is private",
         "g": "the dataset gone/repo cannot be read without a token or is missing (HTTP 401)",
         "n": "its lm-eval config names no Hub dataset repo, so it cannot be checked for gating"}
-    assert asked.count(lib.HF_DATASET_API + "cais/mmlu") == 1 and len(asked) == 4
+    assert asked.count(lib.hub_lib.HF_DATASET_API + "cais/mmlu") == 1 and len(asked) == 4
 
 
 @pytest.mark.parametrize("error", [OSError("Network is unreachable"), TimeoutError("timed out"),
                                    urllib.error.URLError("Name or service not known"), ValueError("not JSON")])
 def test_an_unreachable_hub_api_stops_and_is_never_read_as_public(error: Exception) -> None:
     fetch, _ = hub({"cais/mmlu": error, SMOL: error})
-    with pytest.raises(lib.HubUnreachable, match="the Hub API could not be reached .*; check the VM's network and "
+    with pytest.raises(lib.hub_lib.HubUnreachable, match="the Hub API could not be reached .*; check the VM's network and "
                                                  "run the same command again"):
         lib.gated_problems({"a": "cais/mmlu"}, fetch)
-    with pytest.raises(lib.HubUnreachable):
+    with pytest.raises(lib.hub_lib.HubUnreachable):
         lib.check_model_repos([lib.ModelSource(SMOL, "hub")], fetch)
 
 
@@ -163,10 +163,10 @@ def test_python_class_and_file_builder_tasks_cannot_be_checked() -> None:
 
 def test_no_token_removes_the_token_and_offline_variables() -> None:
     environ = {"HF_TOKEN": "x", "HUGGING_FACE_HUB_TOKEN": "y", "HF_HUB_OFFLINE": "1", "PATH": "/bin"}
-    lib.no_token(environ)
-    assert environ == {"PATH": "/bin", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_TOKEN_PATH": lib.NO_TOKEN_FILE,
-                       "HF_STORED_TOKENS_PATH": lib.NO_TOKEN_FILE}
-    assert not Path(lib.NO_TOKEN_FILE).exists()
+    lib.hub_lib.no_token(environ)
+    assert environ == {"PATH": "/bin", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_TOKEN_PATH": lib.hub_lib.NO_TOKEN_FILE,
+                       "HF_STORED_TOKENS_PATH": lib.hub_lib.NO_TOKEN_FILE}
+    assert not Path(lib.hub_lib.NO_TOKEN_FILE).exists()
 
 
 def test_the_headline_metric_and_its_stderr() -> None:
@@ -499,8 +499,8 @@ def test_the_script_without_lm_eval_names_the_preset(benchmark: Any, monkeypatch
     monkeypatch.setattr(os, "environ", {"HF_TOKEN": "x"})
     with pytest.raises(SystemExit, match="schu-colab setup NAME --preset lm-eval"):
         benchmark.main(ARGS)
-    assert os.environ == {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_TOKEN_PATH": lib.NO_TOKEN_FILE,
-                          "HF_STORED_TOKENS_PATH": lib.NO_TOKEN_FILE}
+    assert os.environ == {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_TOKEN_PATH": lib.hub_lib.NO_TOKEN_FILE,
+                          "HF_STORED_TOKENS_PATH": lib.hub_lib.NO_TOKEN_FILE}
 
 
 # -- models: folders, Hub repo ids, remote code, the batch size --------------------------------------
@@ -534,7 +534,7 @@ def test_repo_ids_are_checked_once_and_gated_private_and_unknown_repos_are_refus
     sources, problems = lib.check_model_repos([folder, lib.ModelSource(SMOL, "hub"), lib.ModelSource(SMOL, "hub")],
                                               fetch)
     assert sources == [folder, lib.ModelSource(SMOL, "hub", SHA), lib.ModelSource(SMOL, "hub", SHA)] and not problems
-    assert asked == [lib.HF_MODEL_API + SMOL]
+    assert asked == [lib.hub_lib.HF_MODEL_API + SMOL]
     _, problems = lib.check_model_repos([lib.ModelSource(name, "hub") for name in (
         "meta-llama/Llama-3.2-1B", "me/secret", "nobody/nothing", "me/lora")], fetch)
     assert problems == [

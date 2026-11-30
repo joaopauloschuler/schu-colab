@@ -5,6 +5,9 @@ they run only on the VM, with a library module that imports only the standard li
 script name to its argument parser (``PARSERS``). :func:`launch` checks the arguments with that parser here, syncs
 the folder to :attr:`ScriptFolder.remote` (rsync over the master; files gone here are deleted there; SHA-256 of
 what moved checked) and starts ``python3 -u REMOTE/SCRIPT.py ARGS`` as a job, so ``job logs|wait|kill`` work on it.
+A folder's :attr:`ScriptFolder.shared` folders (such as ``hub``, the Hugging Face Hub access both script folders use)
+are synced beside it first; its library puts them on ``sys.path`` from its own location, which is the same layout
+here and on the VM.
 ``schu-colab distill`` and ``schu-colab benchmark`` start their scripts through :func:`run_command`.
 """
 
@@ -35,9 +38,11 @@ EXCLUDE = ("__pycache__/",)
 
 
 class ScriptFolder(NamedTuple):
-    """A shipped script folder: ``name`` under ``schu_colab/data/`` and its standard-library module ``library``."""
+    """A shipped script folder: ``name`` under ``schu_colab/data/``, its standard-library module ``library``, and the
+    ``shared`` folders of ``schu_colab/data/`` its modules import, synced beside it."""
     name: str
     library: str
+    shared: tuple[str, ...] = ()
 
     @property
     def remote(self) -> str:
@@ -46,7 +51,12 @@ class ScriptFolder(NamedTuple):
 
     def local(self) -> Path:
         """The shipped folder."""
-        return Path(str(resources.files("schu_colab").joinpath("data", self.name)))
+        return data_folder(self.name)
+
+
+def data_folder(name: str) -> Path:
+    """The shipped folder ``name`` of ``schu_colab/data/``."""
+    return Path(str(resources.files("schu_colab").joinpath("data", name)))
 
 
 def library(folder: ScriptFolder) -> ModuleType:
@@ -56,6 +66,7 @@ def library(folder: ScriptFolder) -> ModuleType:
     if spec is None or spec.loader is None:
         raise SchuColabError(f"cannot load {path}", "pip install -e .")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up there
     spec.loader.exec_module(module)
     return module
 
@@ -79,10 +90,13 @@ def check_args(folder: ScriptFolder, script: str, args: list[str], help_command:
 
 
 def upload(folder: ScriptFolder, session: Session, help_command: str) -> files.Transfer:
-    """Make :attr:`ScriptFolder.remote` on the VM match the shipped folder (SHA-256 of what moved checked)."""
-    transfer = files.sync(session, folder.local(), folder.remote, delete=True, exclude=EXCLUDE, sha256=True)
-    if not transfer.ok:
-        raise SchuColabError(f"the {folder.name} scripts did not arrive intact on {session.name}", help_command)
+    """Make :attr:`ScriptFolder.remote` and each shared folder beside it on the VM match the shipped folders (SHA-256
+    of what moved checked); the script folder's transfer."""
+    for name in (*folder.shared, folder.name):
+        transfer = files.sync(session, data_folder(name), f"{REMOTE_ROOT}/{name}", delete=True, exclude=EXCLUDE,
+                              sha256=True)
+        if not transfer.ok:
+            raise SchuColabError(f"the {name} scripts did not arrive intact on {session.name}", help_command)
     return transfer
 
 

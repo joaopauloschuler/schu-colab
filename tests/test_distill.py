@@ -1112,7 +1112,7 @@ def test_distill_starts_train_with_its_arguments(fake_vm: dict[str, Any], capsys
     assert document["ok"] and document["id"] == "t1" and document["out"] == "/content/students/T"
     assert fake_vm["start"][0] == ["python3", "-u", f"{distill.REMOTE_DIR}/train.py", *TRAIN_ARGS, "--resume"]
     assert cli.main(["distill", "vm1", "train", "--", "--help"]) == 0
-    assert "usage: train.py" in capsys.readouterr().out and set(fake_vm) == {"parses", "sync", "start"}
+    assert "usage: train.py" in capsys.readouterr().out and set(fake_vm) == {"parses", "sync", "synced", "start"}
 
 
 def test_answers_continue_the_raw_prompt_when_the_tokenizer_has_no_chat_template(

@@ -147,6 +147,17 @@ most a tenth) are drawn evenly across all the rows read, the same in all three s
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned
 ```
 
+`--data hf:OWNER/REPO` or `hf:OWNER/REPO/SUBFOLDER` reads a public ungated Hugging Face dataset without
+downloading it (quick runs on datasets too large to download); it needs `--max-rows N`. Only parquet and
+JSON lines files are read (parquet by row groups); a repo of zipped or text files is refused with the
+recipe that downloads it. The commit read and the rows taken from each file go into the reports; `train`
+and `evaluate` read the commit their model's report records. The rows read stay in the datasets cache on
+the VM, so the same address, commit and `--max-rows` are read once.
+
+```bash
+schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data hf:HuggingFaceTB/smol-smoltalk --max-rows 20000 --out /content/students/smol-hub-pruned
+```
+
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
 reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`
 them). `train` writes a checkpoint to `OUT/checkpoints/` every `--save-minutes` (by default a third of `--minutes`, at most 10); after a

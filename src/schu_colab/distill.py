@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from schu_colab.ssh import Session
 
 #: The distillation scripts.
-FOLDER = scripts.ScriptFolder("distill", "distill_lib")
+FOLDER = scripts.ScriptFolder("distill", "distill_lib", shared=("hub",))
 #: Where they live on the VM.
 REMOTE_DIR = FOLDER.remote
 #: The scripts ``distill`` can start, by name (``benchmark`` is :data:`schu_colab.benchmark.FOLDER`'s).
@@ -57,7 +57,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         usage="schu-colab distill NAME {" + ",".join(SCRIPTS) + "} [--id ID] [--wait] [--json] -- SCRIPT-ARGS...",
         description=f"Sync the shipped distillation scripts to {REMOTE_DIR} on the session NAME and start one as a "
                     "detached job (plain PyTorch and transformers from the Colab image; prune, train and evaluate "
-                    "read models from local folders, with HF_HUB_OFFLINE=1). prune: remove the block of transformer layers whose removal "
+                    "read models from local folders only, and data from a folder or, with --data "
+                    "hf:OWNER/REPO[/SUBFOLDER], from the Hugging Face Hub without a token). prune: remove the block of "
+                    "transformer layers whose removal "
                     "costs the least loss (or the least angular distance, or --layers A-B) and save the shorter model. train: "
                     "train every weight of the student to reproduce the teacher (KL, hidden states), with "
                     "checkpoints and --resume. evaluate: "
