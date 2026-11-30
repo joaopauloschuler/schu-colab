@@ -8,7 +8,7 @@ schu-colab log                                     # the session names logged, w
 schu-colab log gpu1 --run 2                        # the steps of a run (default the latest)
 schu-colab log gpu1 --save exp.yaml                # a replay file; a .sh name writes a shell script
 schu-colab log gpu1 --save exp.py                  # a Python script that runs the steps inside a Colab VM
-schu-colab log gpu1 --save b.py --steps 2,9         # only log steps 2 and 9 (numbered as `log gpu1` lists them)
+schu-colab log gpu1 --save b.py --steps 2,9        # only log steps 2 and 9 (numbered as `log gpu1` lists them)
 schu-colab replay exp.yaml gpu2 --dry-run          # the steps, the local files they read, the warnings
 schu-colab replay exp.yaml gpu2 --from 3           # run from step 3 on gpu2, which must exist
 ```

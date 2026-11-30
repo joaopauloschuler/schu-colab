@@ -11,6 +11,7 @@ its own steps from 1.
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -36,7 +37,7 @@ def step_numbers(name: str, run: steplog.LogRun, text: str) -> set[int]:
     shown = f"schu-colab log {name} --run {run.number}"
     for part in text.split(","):
         ends = part.strip().split("-")
-        if len(ends) > 2 or not all(end.strip().isdigit() for end in ends):
+        if len(ends) > 2 or not all(re.fullmatch(r"\d+", end.strip(), re.ASCII) for end in ends):
             raise SchuColabError(f"--steps {text!r}: {part.strip()!r} is not a step number or a range like 7-9", shown)
         first, last = int(ends[0]), int(ends[-1])
         if first > last:
@@ -67,10 +68,10 @@ def save(name: str, run: steplog.LogRun, path: Path, force: bool = False, failed
     :func:`schu_colab.steplog.refresh` first to use the job states found on the session)."""
     kind = check_target(name, run, path, force, skip_missing)
     numbers = None if steps is None else step_numbers(name, run, steps)
+    retry = (f"schu-colab log {name} --run {run.number} --save {shlex.quote(str(path))}"
+             + (f" --steps {shlex.quote(steps)}" if steps is not None else "")
+             + (" --force" if force else "") + (" --failed" if failed else ""))
     if kind == "py":
-        retry = (f"schu-colab log {name} --run {run.number} --save {shlex.quote(str(path))}"
-                 + (f" --steps {shlex.quote(steps)}" if steps is not None else "")
-                 + (" --force" if force else "") + (" --failed" if failed else ""))
         text, left_out, notes, count, substituted = pyexport.build(name, run, retry, failed, skip_missing, numbers)
         if len(text.encode("utf-8")) > pyexport.LARGE_SCRIPT:
             notes = [*notes, f"the file is over {pyexport.LARGE_SCRIPT // (1024 * 1024)} MiB: copy it to the VM "
@@ -79,8 +80,7 @@ def save(name: str, run: steplog.LogRun, path: Path, force: bool = False, failed
     else:
         document, left_out, notes = replayfile.from_run(name, run, failed, numbers)
         if not document.steps:
-            raise SchuColabError(f"run {run.number} of {name} has no step to save",
-                                 f"schu-colab log {name} --run {run.number}")
+            raise replayfile.nothing_to_save(name, run, left_out, numbers, retry, failed)
         text = replayfile.dump_yaml(document) if kind == "yaml" else replayfile.dump_shell(document)
         count, substituted = len(document.steps), sum(bool(step.replay_with) for step in document.steps)
     data = text.encode("utf-8")
@@ -92,7 +92,7 @@ def save(name: str, run: steplog.LogRun, path: Path, force: bool = False, failed
 def _run_log(args: argparse.Namespace) -> dict[str, Any]:
     if args.name is None:
         if args.run is not None or args.save or args.skip_missing or args.steps is not None:
-            raise SchuColabError("--run and --save need a session NAME", "schu-colab log NAME --save run.yaml")
+            raise SchuColabError("--run, --save and --steps need a session NAME", "schu-colab log NAME --save run.yaml")
         return {"command": "log", "ok": True,
                 "sessions": [{"name": name, "runs": [run.summary() for run in steplog.runs(name)]}
                              for name in steplog.names()]}

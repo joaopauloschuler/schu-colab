@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 import yaml
 
-from schu_colab import cli, jobs, ledger, replayfile, snapshots, steplog
+from schu_colab import cli, jobs, ledger, logcommand, replayfile, snapshots, steplog
 from schu_colab.errors import SchuColabError
 from schu_colab.jobs import JobStatus
 from schu_colab.ssh import Result
@@ -501,7 +501,8 @@ def test_log_save_steps_saves_the_chosen_steps_and_refuses_bad_lists(remote: lis
     assert cli.main(["log", "s1", "--save", str(shell), "--steps", " 2 "]) == 0
     assert "echo b" in shell.read_text(encoding="utf-8") and "echo a" not in shell.read_text(encoding="utf-8")
     for bad, message in (("0", "has steps 1 to 4"), ("2-5", "has steps 1 to 4"), ("3-1", "runs backwards"),
-                         ("1,,2", "is not a step number"), ("x", "is not a step number"), ("1-2-3", "a range")):
+                         ("1,,2", "is not a step number"), ("x", "is not a step number"), ("1-2-3", "a range"),
+                         ("\u00b2", "is not a step number"), ("\u0662", "is not a step number")):
         assert cli.main(["log", "s1", "--save", str(tmp_path / "bad.yaml"), "--steps", bad]) == 2
         err = capsys.readouterr().err
         assert message in err and "next: schu-colab log s1 --run 1" in err
@@ -509,6 +510,7 @@ def test_log_save_steps_saves_the_chosen_steps_and_refuses_bad_lists(remote: lis
     assert cli.main(["log", "s1", "--steps", "1"]) == 2
     assert "--steps chooses the steps --save writes" in capsys.readouterr().err
     assert cli.main(["log", "--steps", "1"]) == 2
+    assert "--run, --save and --steps need a session NAME" in capsys.readouterr().err
 
     def no_listing(session: Any) -> list[Any]:
         raise AssertionError("the session was asked about a step that was not chosen")
@@ -516,6 +518,37 @@ def test_log_save_steps_saves_the_chosen_steps_and_refuses_bad_lists(remote: lis
     monkeypatch.setattr("schu_colab.jobs.jobs", no_listing)
     assert cli.main(["job", "start", "s1", "--id", "j1", "--", "sleep", "1"]) == 0
     assert cli.main(["log", "s1", "--save", str(tmp_path / "one.yaml"), "--steps", "1"]) == 0
+
+
+@pytest.mark.parametrize("target", ["b.yaml", "b.py"])
+def test_a_selection_whose_steps_are_all_left_out_says_why(tmp_path: Path, target: str) -> None:
+    lines = [_line(["run", "s1", "--", "a"], 1, cwd="/x", vm_line="a"),
+             _line(["run", "s1", "--", "b"], 1, cwd="/x", vm_line="b", ok=False),
+             _line(["job", "kill", "s1", "j1"], 2, command="job kill")]
+    run = steplog.LogRun(1, "k", "k", None, None, lines)
+    path = tmp_path / target
+    with pytest.raises(SchuColabError) as failed:
+        logcommand.save("s1", run, path, steps="2")
+    assert failed.value.message == ("the chosen log steps of run 1 of s1 were all left out: "
+                                    "log step 2 (run): it failed")
+    assert failed.value.next_command == f"schu-colab log s1 --run 1 --save {path} --steps 2 --failed"
+    with pytest.raises(SchuColabError) as killed:
+        logcommand.save("s1", run, path, steps="3")
+    assert "log step 3 (job kill)" in killed.value.message and killed.value.next_command == "schu-colab log s1 --run 1"
+    assert not path.exists()
+
+
+def test_refresh_asks_only_about_the_chosen_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    train = _line(["distill", "s1", "train", "--", *TRAIN], 1, command="distill train", id="t", job="tr1",
+                  job_state="done", job_exit=0)
+    run = steplog.LogRun(1, "k", "k", None, None, [train, _line(["run", "s1", "--", "a"], 1, id="r")])
+    asked: list[str] = []
+    monkeypatch.setattr(steplog, "current_run", lambda name: "k")
+    monkeypatch.setattr("schu_colab.jobs.jobs", lambda session: asked.append(session.name) or [])
+    steplog.refresh("s1", run, {2})
+    assert asked == []
+    steplog.refresh("s1", run)
+    assert asked == ["s1"]
 
 
 @pytest.mark.parametrize("text, message", [

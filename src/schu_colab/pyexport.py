@@ -240,7 +240,7 @@ def build(name: str, run: steplog.LogRun, retry: str, failed: bool = False, skip
             entries.append(entry)
             chosen.append(line)
     if not chosen:
-        raise SchuColabError(f"run {run.number} of {name} has no step to save", f"schu-colab log {name} --run {run.number}")
+        raise replayfile.nothing_to_save(name, run, left_out, numbers, retry, failed)
     if export.refused:
         raise SchuColabError("a .py file cannot carry files the log did not keep (copy them to the VM yourself, or "
                              "write the file with a check in their place): " + "; ".join(export.refused),

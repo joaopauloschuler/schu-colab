@@ -165,6 +165,18 @@ def select(run: LogRun, failed: bool = False, kills: bool = False, numbers: set[
     return chosen, left_out, notes
 
 
+def nothing_to_save(name: str, run: LogRun, left_out: list[str], numbers: set[int] | None, command: str,
+                    failed: bool) -> SchuColabError:
+    """The error for a save that kept no step; under a selection it gives the reasons, and ``command`` (the ``log``
+    command that tried) with ``--failed`` as next when that keeps a step."""
+    shown = f"schu-colab log {name} --run {run.number}"
+    if numbers is None:
+        return SchuColabError(f"run {run.number} of {name} has no step to save", shown)
+    helps = not failed and any(": it failed" in item or ": interrupted before" in item for item in left_out)
+    return SchuColabError(f"the chosen log steps of run {run.number} of {name} were all left out: "
+                          + "; ".join(left_out), f"{command} --failed" if helps else shown)
+
+
 def step_of(line: dict[str, Any]) -> Step:
     """The saved step of a merged log line: its argument list, files and the ``--minutes`` to ``--steps``
     substitution of a time-budgeted ``distill train`` whose step count is known."""
