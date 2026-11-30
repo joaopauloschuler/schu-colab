@@ -14,8 +14,8 @@ from schu_colab.errors import SchuColabError
 UNSLOTH_LABELS = ("check for an NVIDIA GPU", "datasets==4.3.0, sentencepiece, protobuf, hf tools",
                   "unsloth, unsloth_zoo and their libraries, --no-deps", "install-kernels", "torchao>=0.16.0, --no-deps",
                   "transformers==4.57.6", "trl==0.22.2, --no-deps")
-LM_EVAL_LABELS = ("constraints: the image's protected packages", "lm-eval[hf]==0.4.13 under those constraints",
-                  "import check, protected packages unchanged")
+LM_EVAL_LABELS = ("constraints: every package of the image", "lm-eval[hf]==0.4.13 under those constraints",
+                  "import check, packages unchanged")
 
 
 @pytest.fixture(autouse=True)
@@ -94,16 +94,46 @@ def test_the_lm_eval_preset_installs_under_constraints_of_the_image_versions() -
     recipe = presets.preset("lm-eval")
     assert recipe.run == presets.LM_EVAL_RUN and not (recipe.apt or recipe.pip or recipe.git or recipe.hf)
     write, install, check = presets.LM_EVAL_RUN
-    assert repr(presets.LM_EVAL_PROTECTED) in write and f"open('{presets.LM_EVAL_CONSTRAINTS}', 'w'" in write
-    assert set(presets.LM_EVAL_PROTECTED) == {"torch", "torchvision", "torchaudio", "transformers", "tokenizers",
-                                              "safetensors", "datasets", "accelerate", "peft", "numpy",
-                                              "huggingface_hub"}
+    assert f"pip list --format=freeze > {presets.LM_EVAL_DIR}/freeze.txt" in write and presets.LM_EVAL_WRITER in write
     assert install.splitlines()[1] == (f"pip install -q -c {presets.LM_EVAL_CONSTRAINTS} "
                                        f"'lm-eval[hf]=={presets.LM_EVAL_VERSION}'")
-    assert "import lm_eval, lm_eval.models.huggingface" in check and "assert not changed" in check
-    for words in ("constraints file", "fails rather than change", "lm_eval imports", "distill NAME benchmark",
-                  "Downloads no model or dataset"):
+    assert presets.LM_EVAL_CHECKER in check and "import lm_eval, lm_eval.models.huggingface" in check
+    assert repr(presets.LM_EVAL_PROTECTED) in check and "assert not core" in check and "assert not others" in check
+    for words in ("constraints file", "every package of the image", "fails rather than change", "lm_eval imports",
+                  "distill NAME benchmark", "Downloads no model or dataset"):
         assert words in presets.LM_EVAL_DESCRIPTION
+
+
+FREEZE = """torch==2.14.1+cu130
+huggingface_hub==1.33.0
+lm_eval==0.4.13
+-e git+https://example.org/x.git#egg=x
+mypkg @ file:///tmp/mypkg.whl
+Numpy==2.4.6
+"""
+
+
+def test_the_constraint_writer_keeps_every_pinned_package_but_lm_eval(tmp_path: Any) -> None:
+    found: dict[str, Any] = {}
+    exec(presets.LM_EVAL_WRITER, found)
+    path = tmp_path / "lm-eval" / "constraints.txt"
+    assert found["write_constraints"](FREEZE, str(path)) == 3
+    assert path.read_text(encoding="utf-8") == "torch==2.14.1+cu130\nhuggingface_hub==1.33.0\nNumpy==2.4.6\n"
+
+
+def test_the_checker_names_changed_and_missing_packages_core_ones_apart() -> None:
+    found: dict[str, Any] = {}
+    exec(presets.LM_EVAL_CHECKER, found)
+    installed = {"torch": "2.14.1+cu130", "huggingface-hub": "1.40.0"}
+
+    def version(name: str) -> str:
+        return installed[name.replace("_", "-").lower()]
+
+    constraints = "torch==2.14.1+cu130\nhuggingface_hub==1.33.0\nNumpy==2.4.6\n"
+    assert found["changed_packages"](constraints, version, presets.LM_EVAL_PROTECTED) == [
+        "huggingface_hub 1.33.0 -> 1.40.0", "Numpy 2.4.6 -> None"]
+    assert found["changed_packages"](constraints, version, ("torch",)) == []
+    assert found["changed_packages"]("torch==2.14.1+cu130\n", version) == []
 
 
 def test_one_preset(capsys: pytest.CaptureFixture[str]) -> None:

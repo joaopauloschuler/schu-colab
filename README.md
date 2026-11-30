@@ -312,8 +312,8 @@ Presets (they combine with each other and with recipe files; `schu-colab presets
 - `gpu-webgl`: the NVIDIA Vulkan and EGL vendor files, so Chromium can render WebGL on the GPU.
 - `lazarus`: Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages.
 - `unsloth`: Unsloth for LLM fine-tuning, as its official Colab notebooks install it (a GPU session).
-- `lm-eval`: the lm-evaluation-harness for `distill NAME benchmark`, under pip constraints that keep the
-  image's torch, transformers, datasets and their neighbours.
+- `lm-eval`: the lm-evaluation-harness for `distill NAME benchmark`, under pip constraints that keep every
+  package of the image (torch, transformers, datasets among them) at its version.
 
 [docs/recipes.md](docs/recipes.md) is the full reference: every key's fields and rules, download,
 checksum and unpack behaviour, the `hf` layout and links, markers and reruns, and each preset's items.
@@ -435,8 +435,7 @@ In Python:
 ### Benchmarks
 
 `benchmark` runs lm-evaluation-harness tasks on every `--model`, after `setup NAME --preset lm-eval`
-(lm-eval installed under pip constraints that keep the image's torch, transformers, datasets and their
-neighbours as they are):
+(lm-eval installed under pip constraints that keep every package of the image as it is):
 
 ```bash
 schu-colab setup gpu1 --preset lm-eval
@@ -447,16 +446,22 @@ schu-colab job wait gpu1 bench1 --timeout 540
 - `--tasks` takes group names and any lm-eval task, group or tag names, comma-separated
   (`--tasks quick,sciq`): `quick` is boolq, piqa, truthfulqa_mc2, arc_easy, winogrande, hellaswag,
   openbookqa, arc_challenge and lambada_openai, zero-shot; `long` is mmlu and gsm8k, five-shot. A task
-  named by itself takes lm-eval's default shots; `--num-fewshot N` sets them for every task.
+  named by itself takes lm-eval's default shots; `--num-fewshot N` sets them for every task. A tag (such
+  as `ai2_arc`) gives one row per task. A task that two names stand for is scored once; when they would
+  give it different shot counts, or two groups share only some tasks, the script stops and names them.
 - Before any model loads, the Hub dataset of every task is checked with the Hub API, without a token:
-  a gated, private or unknown one is refused, naming the task, its repo and the `--tasks` left without it.
+  a gated, private or unknown one is refused, and so is a task with no Hub dataset repo to check (a
+  Python-class task, or one on a `datasets` file builder). The message names each task and the `--tasks`
+  that run all the others (a group that lost a task is given as its other tasks).
 - Every model is scored with the same prompts (no chat template), in one dtype (`--precision`, default
-  bf16; fp32 on a GPU without bfloat16), with lm-eval's automatic batch size (at most
-  `--max-batch-size`, default 64), on the full test sets. `--limit N` scores only the first N documents
+  fp32) and one batch size (`--batch-size`, default 32), on the full test sets. In bf16 or fp16, and with
+  `--batch-size auto` (a probe per model, at most `--max-batch-size`), a score depends on which documents
+  share a batch. `--limit N` scores only the first N documents
   of each task (of each subtask of a group such as mmlu): a quick check, not comparable with full runs.
 - `--out` holds per task the shots, the headline metric, the dataset, the documents scored and the
   chance level (and, where every document offers the same answers, as in boolq, the majority-class
   rate); per model each score with its stderr and, for every model after the first, the difference from
-  the first with a paired stderr over the same documents; the settings, package versions and seconds.
+  the first with a paired stderr over the same documents (none, with the reason, when the models scored
+  different documents, the metric is not a per-document mean, or a group averages its subtasks equally); the settings, package versions and seconds.
   lm-eval's own results of each model are next to it (`OUT.N-NAME.lm-eval.json`), with the per-document
   values of the headline metric instead of the full sample records.

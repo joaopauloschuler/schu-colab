@@ -75,7 +75,7 @@ official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsl
 replaces the image's transformers, huggingface_hub and datasets with the versions Unsloth's notebooks
 pin (these win over a recipe's pip items) and downloads no model.
 `schu-colab setup gpu1 --preset lm-eval` installs the lm-evaluation-harness for `distill NAME benchmark`
-under pip constraints that keep the image's torch, transformers, datasets and their neighbours.
+under pip constraints that keep every package of the image (torch, transformers, datasets among them).
 
 (c) Push a project, run a long job detached, follow it, pull the results:
 
@@ -148,7 +148,9 @@ schu-colab job wait gpu1 bench1 --timeout 540        # repeat until it ends
 
 `--tasks` mixes the groups `quick` (nine zero-shot multiple-choice tasks) and `long` (mmlu, gsm8k,
 five-shot) with any lm-eval task names (`--tasks quick,sciq`); `--num-fewshot N` sets the shots of all.
-Tasks whose dataset is gated are refused before any model loads, with the `--tasks` left without them.
+Before any model loads, tasks on gated or private datasets and tasks with no Hub dataset repo to check
+(Python-class tasks, file builders) are refused, with the `--tasks` that run the others. Scores use fp32
+and `--batch-size 32` by default; bf16 or `--batch-size auto` make them depend on the batch composition.
 `--limit N` (the first N documents per task) is a quick check only; leave it out for real scores.
 
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the

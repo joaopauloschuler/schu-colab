@@ -22,12 +22,15 @@ ARGS = ["--model", "/content/models/T", "--model", "/content/students/S", "--tas
 def test_benchmark_arguments_and_defaults() -> None:
     parsed = lib.benchmark_parser().parse_args(ARGS)
     assert parsed.model == [Path("/content/models/T"), Path("/content/students/S")] and parsed.tasks == ["quick"]
-    assert (parsed.num_fewshot, parsed.limit, parsed.precision, parsed.max_batch_size) == (None, None, "bf16", 64)
+    assert (parsed.num_fewshot, parsed.limit, parsed.precision, parsed.batch_size, parsed.max_batch_size) == (
+        None, None, "fp32", 32, 64)
+    assert lib.benchmark_parser().parse_args([*ARGS, "--batch-size", "auto"]).batch_size == "auto"
+    assert lib.benchmark_parser().parse_args([*ARGS, "--batch-size", "8"]).batch_size == 8
     parsed = lib.benchmark_parser().parse_args([*ARGS[:-4], "--tasks", "quick, mmlu,gsm8k", "--out", "b.json",
                                                 "--num-fewshot", "0", "--limit", "50"])
     assert parsed.tasks == ["quick", "mmlu", "gsm8k"] and (parsed.num_fewshot, parsed.limit) == (0, 50)
     for bad in (["--tasks", "quick,,mmlu"], ["--tasks", "bad name"], ["--limit", "0"], ["--num-fewshot", "-1"],
-                ["--precision", "int8"]):
+                ["--precision", "int8"], ["--batch-size", "0"], ["--batch-size", "big"]):
         with pytest.raises(SystemExit):
             lib.benchmark_parser().parse_args([*ARGS, *bad])
     with pytest.raises(SystemExit):
@@ -39,6 +42,8 @@ def test_the_help_lists_the_groups_and_calls_limit_a_quick_check() -> None:
     assert "quick: boolq, piqa, truthfulqa_mc2, arc_easy, winogrande, hellaswag, openbookqa, arc_challenge, " \
            "lambada_openai (0-shot)" in text and "long: mmlu, gsm8k (5-shot)" in text
     assert "a quick check only" in text and "--preset lm-eval" in text and "gated" in text
+    assert "default fp32" in text and "depends on which documents share a batch" in text
+    assert "depend on the batch composition" in text
 
 
 def test_groups_expand_to_their_tasks_with_their_shots() -> None:
@@ -122,13 +127,21 @@ def test_gated_private_unreachable_and_unknown_datasets_are_refused_and_each_rep
         "g": "the dataset gone/repo cannot be read without a token or is unreachable (OSError: HTTP Error 401)",
         "n": "its lm-eval config names no Hub dataset repo, so it cannot be checked for gating"}
     assert asked.count(lib.HF_DATASET_API + "cais/mmlu") == 1 and len(asked) == 4
-    assert lib.without(["quick", "gpqa_main_zeroshot"], {"gpqa_main_zeroshot"}) == ["quick"]
+
+
+def test_python_class_and_file_builder_tasks_cannot_be_checked() -> None:
+    assert lib.uncheckable({"task": "squadv2", "class": "lm_eval.tasks.squadv2.task.SQuAD2"}).startswith(
+        "a Python-class task")
+    assert "names no Hub dataset repo" in lib.uncheckable({"task": "w", "dataset_path": "json"})
+    assert lib.uncheckable({"task": "boolq", "dataset_path": "aps/super_glue"}) is None
 
 
 def test_no_token_removes_the_token_and_offline_variables() -> None:
     environ = {"HF_TOKEN": "x", "HUGGING_FACE_HUB_TOKEN": "y", "HF_HUB_OFFLINE": "1", "PATH": "/bin"}
     lib.no_token(environ)
-    assert environ == {"PATH": "/bin", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
+    assert environ == {"PATH": "/bin", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_TOKEN_PATH": lib.NO_TOKEN_FILE,
+                       "HF_STORED_TOKENS_PATH": lib.NO_TOKEN_FILE}
+    assert not Path(lib.NO_TOKEN_FILE).exists()
 
 
 def test_the_headline_metric_and_its_stderr() -> None:
@@ -141,6 +154,9 @@ def test_the_headline_metric_and_its_stderr() -> None:
     assert lib.headline_metric({"alias": "x"}) is None
     assert lib.stderr_key("exact_match,strict-match") == "exact_match_stderr,strict-match"
     assert lib.score_of({"acc,none": 0.5, "acc_stderr,none": "N/A"}, "acc,none") == {"score": 0.5, "stderr": None}
+
+
+MEAN_ACC = [{"metric": "acc", "aggregation": "mean", "higher_is_better": True}]
 
 
 def mc(task: str, targets: list[int], correct: list[int], choices: tuple[str, ...] = ("no", "yes"),
@@ -164,8 +180,10 @@ def run(boolq: list[int], algebra: list[int], physics: list[int], gsm: list[int]
             "n-shot": {"boolq": 0, "m_algebra": 0, "m_physics": 0, "m": 0},
             "n-samples": {"boolq": {"original": 3270, "effective": 4}, "m_algebra": {"original": 100, "effective": 2},
                           "m_physics": {"original": 100, "effective": 3}},
-            "configs": {"boolq": {"output_type": "multiple_choice", "dataset_path": "aps/super_glue"},
-                        "m_algebra": {"output_type": "multiple_choice"}, "m_physics": {"output_type": "multiple_choice"}},
+            "configs": {"boolq": {"output_type": "multiple_choice", "dataset_path": "aps/super_glue",
+                                  "metric_list": [{"metric": "acc"}]},
+                        "m_algebra": {"output_type": "multiple_choice", "metric_list": MEAN_ACC},
+                        "m_physics": {"output_type": "multiple_choice", "metric_list": MEAN_ACC}},
             "higher_is_better": {"boolq": {"acc": True}, "m": {"acc": True}},
             "samples": {"boolq": mc("boolq", [1, 1, 0, 1], boolq),
                         "m_algebra": mc("m_algebra", [0, 2], algebra, ("A", "B", "C", "D")),
@@ -177,7 +195,8 @@ def run(boolq: list[int], algebra: list[int], physics: list[int], gsm: list[int]
     five = {"results": {"gsm8k": {"exact_match,strict-match": mean(gsm), "exact_match_stderr,strict-match": 0.2,
                                   "exact_match,flexible-extract": 1.0, "exact_match_stderr,flexible-extract": 0.0}},
             "n-shot": {"gsm8k": 5}, "n-samples": {"gsm8k": {"original": 1319, "effective": 3}},
-            "configs": {"gsm8k": {"output_type": "generate_until", "dataset_path": "openai/gsm8k"}},
+            "configs": {"gsm8k": {"output_type": "generate_until", "dataset_path": "openai/gsm8k",
+                                  "metric_list": [{"metric": "exact_match", "aggregation": "mean"}]}},
             "higher_is_better": {"gsm8k": {"exact_match": True}}, "samples": {"gsm8k": gsm_records}}
     return [zero, five]
 
@@ -186,9 +205,14 @@ CHOSEN = [lib.ChosenTask("boolq", "quick", "quick", 0), lib.ChosenTask("m", "m",
           lib.ChosenTask("gsm8k", "long", "long", 5)]
 
 
-def summaries(merged: dict[str, Any]) -> list[dict[str, Any]]:
-    return [lib.task_summary(task, merged, repos) for task, repos in
+def summaries(merged: dict[str, Any], pooled: bool = True) -> list[dict[str, Any]]:
+    return [lib.task_summary(task, merged, repos, pooled or task.name != "m") for task, repos in
             zip(CHOSEN, [["aps/super_glue"], ["cais/mmlu", "cais/mmlu"], ["openai/gsm8k"]])]
+
+
+def models(teacher: dict[str, Any], student: dict[str, Any], tasks: list[dict[str, Any]]) -> tuple[Any, Any]:
+    return ({"scores": lib.model_scores(teacher, tasks), "docs": lib.model_docs(teacher, tasks)},
+            {"scores": lib.model_scores(student, tasks), "docs": lib.model_docs(student, tasks)})
 
 
 def test_runs_with_different_shot_counts_merge_and_a_task_in_two_runs_is_refused() -> None:
@@ -204,7 +228,7 @@ def test_task_summaries_give_shots_metric_documents_and_chance_levels() -> None:
     boolq, group, gsm = summaries(lib.merge_runs(run([1, 0, 1, 1], [1, 0], [0, 1, 1], [1, 0, 0])))
     assert boolq == {"task": "boolq", "given": "quick", "group": "quick", "shots": 0, "metric": "acc,none",
                      "higher_is_better": True, "datasets": ["aps/super_glue"], "documents": 4, "subtasks": 0,
-                     "chance": 0.5, "majority": 0.75}
+                     "chance": 0.5, "majority": 0.75, "paired": True}
     assert (group["documents"], group["subtasks"], group["chance"], group["datasets"]) == (5, 2, 0.25, ["cais/mmlu"])
     assert group["majority"] == pytest.approx(2 / 5)
     assert (gsm["shots"], gsm["metric"], gsm["documents"], gsm["chance"], gsm["majority"]) == (
@@ -239,22 +263,58 @@ def test_models_are_compared_document_by_document_over_groups_and_filters() -> N
     assert set(first["docs"]["m"]) == {"m_algebra/0", "m_algebra/1", "m_physics/0", "m_physics/1", "m_physics/2"}
     assert first["docs"]["gsm8k"] == {"gsm8k/0": 1.0, "gsm8k/1": 0.0, "gsm8k/2": 0.0}
     found = lib.compare(first, second, tasks)
-    assert found["boolq"] == {"difference": -0.25, "stderr": 0.25, "documents": 4}
+    assert found["boolq"] == {"difference": -0.25, "stderr": 0.25, "documents": {"first": 4, "this": 4}}
     differences = [0, 1, 0, -1, 0]
     spread = math.sqrt(sum(value ** 2 for value in differences) / 4)
     assert found["m"]["difference"] == pytest.approx(0.0) and found["m"]["stderr"] == pytest.approx(spread / math.sqrt(5))
-    assert found["gsm8k"]["difference"] == pytest.approx(-1 / 3) and found["gsm8k"]["documents"] == 3
+    assert found["gsm8k"]["difference"] == pytest.approx(-1 / 3) and found["gsm8k"]["documents"] == {"first": 3,
+                                                                                                     "this": 3}
 
 
 def test_a_metric_that_is_not_a_mean_gets_no_paired_stderr() -> None:
-    summary = [{"task": "w", "metric": "word_perplexity,none"}]
-    merged = {"results": {"w": {"word_perplexity,none": 30.0}}, "samples": {"w": []}, "group_subtasks": {}}
-    other = {"results": {"w": {"word_perplexity,none": 40.0}}, "samples": {"w": []}, "group_subtasks": {}}
-    first = {"scores": lib.model_scores(merged, summary), "docs": lib.model_docs(merged, summary)}
-    second = {"scores": lib.model_scores(other, summary), "docs": lib.model_docs(other, summary)}
+    configs = {"w": {"metric_list": [{"metric": "word_perplexity", "aggregation": "weighted_perplexity"}]}}
+    merged = {"results": {"w": {"word_perplexity,none": 30.0}}, "samples": {"w": []}, "group_subtasks": {},
+              "configs": configs, "n-samples": {}, "n-shot": {}, "higher_is_better": {}}
+    other = {**merged, "results": {"w": {"word_perplexity,none": 40.0}}}
+    summary = [lib.task_summary(lib.ChosenTask("w", "w", None, None), merged, [])]
+    assert summary[0]["paired"] is False
+    first, second = models(merged, other, summary)
     assert lib.compare(first, second, summary)["w"] == {
-        "difference": 10.0, "stderr": None, "documents": 0,
-        "why": "word_perplexity,none is not a mean of per-document values: no paired stderr"}
+        "difference": 10.0, "stderr": None, "documents": {"first": 0, "this": 0},
+        "why": "word_perplexity,none is not a mean of per-document values in its lm-eval config: no paired stderr"}
+    nothing = lib.task_summary(lib.ChosenTask("x", "x", None, None), {**merged, "results": {"x": {}}}, [])
+    assert (nothing["paired"], nothing["why_unpaired"]) == (False, "lm-eval reports no metric for it")
+
+
+def test_a_per_document_mean_is_read_from_the_metric_list() -> None:
+    assert lib.mean_metric("acc,none", [{"metric_list": [{"metric": "acc"}]}, {"metric_list": MEAN_ACC}])
+    assert not lib.mean_metric("perplexity,none", [{"metric_list": [{"metric": "perplexity"}]}])
+    assert not lib.mean_metric("acc,none", [{"metric_list": [{"metric": "acc", "aggregation": "median"}]}])
+    assert not lib.mean_metric("f1,none", [{"metric_list": [{"metric": "acc"}]}])
+    assert not lib.mean_metric("acc,none", [])
+
+
+def test_a_group_averaging_its_subtasks_equally_gets_no_pooled_chance_or_paired_stderr() -> None:
+    teacher = lib.merge_runs(run([1, 0, 1, 1], [1, 0], [0, 1, 1], [1, 0, 0]))
+    student = lib.merge_runs(run([0, 0, 1, 1], [1, 1], [0, 0, 1], [0, 0, 0]))
+    tasks = summaries(teacher, pooled=False)
+    group = tasks[1]
+    assert (group["chance"], group["majority"], group["paired"], group["why_unpaired"]) == (
+        None, None, False, lib.EQUAL_WEIGHTS)
+    first, second = models(teacher, student, tasks)
+    found = lib.compare(first, second, tasks)["m"]
+    assert found["stderr"] is None and found["why"] == lib.EQUAL_WEIGHTS and found["difference"] == pytest.approx(0)
+    assert tasks[0]["paired"] and lib.compare(first, second, tasks)["boolq"]["stderr"] == 0.25
+
+
+def test_models_that_scored_different_documents_get_no_paired_stderr() -> None:
+    teacher = lib.merge_runs(run([1, 0, 1, 1], [1, 0], [0, 1, 1], [1, 0, 0]))
+    student = lib.merge_runs(run([0, 0, 1], [1, 1], [0, 0, 1], [0, 0, 0]))
+    tasks = summaries(teacher)
+    first, second = models(teacher, student, tasks)
+    found = lib.compare(first, second, tasks)["boolq"]
+    assert found["stderr"] is None and found["documents"] == {"first": 4, "this": 3}
+    assert found["why"] == "the models scored different documents (4 and 3, 3 shared): no paired stderr"
 
 
 def test_the_table_shows_scores_differences_chance_and_majority() -> None:
@@ -272,6 +332,10 @@ def test_the_table_shows_scores_differences_chance_and_majority() -> None:
                                 "-25.0", "±", "25.0"]
     assert lines[3].split()[:5] == ["gsm8k", "5", "exact_match,strict-mat", "3", "-"]
     assert lines[-1] == "majority-class rate (always the most common answer): boolq 75.0, m 40.0"
+    report["tasks"] = summaries(teacher, pooled=False)
+    first, second = models(teacher, student, report["tasks"])
+    report["models"][1]["differences"] = lib.compare(first, second, report["tasks"])
+    assert lib.benchmark_table(report).splitlines()[-1] == f"note: m: {lib.EQUAL_WEIGHTS}"
 
 
 # -- the script's VM side with a fake lm-eval task manager --------------------------------------------
@@ -286,37 +350,118 @@ class Entry:
         self.kind, self.cfg, self.tags = Kind(kind), cfg, tags or set()
 
 
+def plain(name: str, repo: str | None = None, **more: Any) -> lib.TaskEntry:
+    return lib.TaskEntry("task", {"task": name, "dataset_path": repo or f"public/{name}", **more},
+                         frozenset(more.pop("tags", ())))
+
+
+INDEX2 = {
+    **{name: plain(name) for group in lib.TASK_GROUPS.values() for name in group.tasks if name not in ("mmlu",)},
+    "gsm8k": plain("gsm8k", num_fewshot=5),
+    "arc_easy": lib.TaskEntry("task", {"task": "arc_easy", "dataset_path": "public/arc"}, frozenset({"ai2_arc"})),
+    "arc_challenge": lib.TaskEntry("task", {"task": "arc_challenge", "dataset_path": "public/arc"},
+                                   frozenset({"ai2_arc"})),
+    "ai2_arc": lib.TaskEntry("tag", None),
+    "mmlu": lib.TaskEntry("group", {"group": "mmlu", "task": ["mmlu_stem", "mmlu_law"],
+                                    "aggregate_metric_list": [{"metric": "acc", "weight_by_size": True}]}),
+    "mmlu_stem": lib.TaskEntry("group", {"group": "mmlu_stem", "task": ["mmlu_math"],
+                                         "aggregate_metric_list": [{"metric": "acc", "weight_by_size": True}]}),
+    "mmlu_math": plain("mmlu_math", "cais/mmlu"), "mmlu_law": plain("mmlu_law", "cais/mmlu"),
+    "blimp": lib.TaskEntry("group", {"group": "blimp", "task": ["blimp_a", "blimp_b"],
+                                     "aggregate_metric_list": [{"metric": "acc", "weight_by_size": False}]}),
+    "blimp_a": plain("blimp_a", "nyu-mll/blimp"), "blimp_b": plain("blimp_b", "nyu-mll/blimp"),
+    "both": lib.TaskEntry("group", {"group": "both", "task": ["blimp_a", "mmlu_law"]}),
+    "gpqa_main_zeroshot": plain("gpqa_main_zeroshot", "Idavidrein/gpqa"),
+    "squadv2": lib.TaskEntry("py_task", {"task": "squadv2", "class": "lm_eval.tasks.squadv2.task.SQuAD2"}),
+}
+
+
+def test_a_tag_becomes_one_row_per_member_task() -> None:
+    plan = lib.plan_tasks(["ai2_arc"], None, INDEX2)
+    assert [(row.name, row.given) for row in plan.rows] == [("arc_easy", "ai2_arc"), ("arc_challenge", "ai2_arc")]
+    assert plan.runs == {None: ["arc_easy", "arc_challenge"]}
+
+
+def test_a_task_given_twice_is_scored_once_inside_the_largest_item() -> None:
+    plan = lib.plan_tasks(["quick", "ai2_arc"], None, INDEX2)
+    assert [row.name for row in plan.rows] == list(lib.TASK_GROUPS["quick"].tasks)
+    assert plan.runs == {0: list(lib.TASK_GROUPS["quick"].tasks)}
+    plan = lib.plan_tasks(["long", "mmlu_stem"], 5, INDEX2)
+    assert [row.name for row in plan.rows] == ["mmlu", "gsm8k", "mmlu_stem"]
+    assert plan.runs == {5: ["mmlu", "gsm8k"]} and plan.leaves["mmlu_stem"].keys() == {"mmlu_math"}
+    assert lib.plan_tasks(["quick", "long"], None, INDEX2).runs == {0: list(lib.TASK_GROUPS["quick"].tasks),
+                                                                    5: ["mmlu", "gsm8k"]}
+    assert lib.plan_tasks(["gsm8k", "long"], None, INDEX2).runs == {None: ["gsm8k"], 5: ["mmlu"]}
+
+
+def test_conflicting_shot_counts_and_partial_overlaps_are_refused() -> None:
+    with pytest.raises(lib.PlanError, match="^mmlu_math would be scored 5-shot \\(from long\\) and 0-shot \\(from "
+                                            "mmlu_stem\\): give only one of long, mmlu_stem, or --num-fewshot N for "
+                                            "all$"):
+        lib.plan_tasks(["long", "mmlu_stem"], None, INDEX2)
+    with pytest.raises(lib.PlanError, match="^both and mmlu share the tasks mmlu_law but neither holds all"):
+        lib.plan_tasks(["mmlu", "both"], None, INDEX2)
+
+
+def test_only_groups_weighted_by_size_at_every_level_are_pooled() -> None:
+    plan = lib.plan_tasks(["mmlu", "blimp", "boolq"], None, INDEX2)
+    assert plan.pooled == {"mmlu": True, "blimp": False, "boolq": True}
+    assert not lib.size_weighted("both", INDEX2)
+    default = {"g": lib.TaskEntry("group", {"group": "g", "task": ["boolq"], "aggregate_metric_list": [{"metric": "acc"}]})}
+    assert lib.size_weighted("g", {**INDEX2, **default})
+
+
+def test_a_refusal_keeps_every_other_task_of_a_group() -> None:
+    plan = lib.plan_tasks(["quick", "gpqa_main_zeroshot", "blimp"], None, INDEX2)
+    assert lib.remaining_tasks(plan, {"gpqa_main_zeroshot"}) == (["quick", "blimp"], [])
+    rest, notes = lib.remaining_tasks(plan, {"hellaswag", "blimp_b"})
+    assert rest == [name for name in lib.TASK_GROUPS["quick"].tasks if name != "hellaswag"] + [
+        "gpqa_main_zeroshot", "blimp_a"]
+    assert notes == ["add --num-fewshot 0 for quick's 0-shot"]
+
+
+class Kind:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+class Entry:
+    def __init__(self, entry: lib.TaskEntry) -> None:
+        self.kind, self.cfg, self.tags = Kind(entry.kind.upper()), entry.config, set(entry.tags)
+
+
 class Manager:
-    task_index = {"boolq": Entry("TASK", {"task": "boolq", "dataset_path": "aps/super_glue"}),
-                  "gpqa_main_zeroshot": Entry("TASK", {"task": "gpqa_main_zeroshot", "dataset_path": "Idavidrein/gpqa"}),
-                  **{name: Entry("TASK", {"task": name, "dataset_path": f"public/{name}"})
-                     for group in lib.TASK_GROUPS.values() for name in group.tasks if name != "boolq"}}
+    task_index = {name: Entry(entry) for name, entry in INDEX2.items()}
 
 
 @pytest.fixture
 def benchmark(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.syspath_prepend(str(FOLDER))
     import benchmark as module
-    fetch, _ = hub({"aps/super_glue": {"gated": False}, "Idavidrein/gpqa": {"gated": "auto"},
-                    **{f"public/{name}": {"gated": False} for group in lib.TASK_GROUPS.values() for name in group.tasks}})
+    repos = {config["dataset_path"] for entry in INDEX2.values() if entry.config and "dataset_path" in entry.config
+             for config in [entry.config]}
+    fetch, _ = hub({**{repo: {"gated": False} for repo in repos}, "Idavidrein/gpqa": {"gated": "auto"}})
     monkeypatch.setattr(module, "fetch_json", fetch)
     return module
 
 
 def test_the_tasks_are_checked_and_a_gated_one_is_refused_naming_the_tasks_left(benchmark: Any) -> None:
     args = lib.benchmark_parser().parse_args([*ARGS[:-4], "--tasks", "quick,long", "--out", "b.json"])
-    chosen, repos = benchmark.check_tasks(args, Manager())
-    assert len(chosen) == 11 and repos["boolq"] == {"boolq": "aps/super_glue"}
-    assert benchmark.shot_buckets(chosen) == {0: list(lib.TASK_GROUPS["quick"].tasks), 5: ["mmlu", "gsm8k"]}
-    args.tasks = ["quick", "gpqa_main_zeroshot"]
+    plan = benchmark.check_tasks(args, Manager())
+    assert len(plan.rows) == 11 and plan.leaves["boolq"] == {"boolq": INDEX2["boolq"].config}
+    assert plan.runs == {0: list(lib.TASK_GROUPS["quick"].tasks), 5: ["mmlu", "gsm8k"]}
+    args.tasks = ["quick", "gpqa_main_zeroshot", "squadv2"]
     with pytest.raises(SystemExit) as stop:
         benchmark.check_tasks(args, Manager())
     assert str(stop.value) == (
-        "refused (gpqa_main_zeroshot): gpqa_main_zeroshot: the dataset Idavidrein/gpqa is gated (auto). schu-colab "
-        "never uses a Hugging Face token, so only public ungated datasets are read; run the same command with "
-        "--tasks quick")
+        "refused: squadv2: a Python-class task: its dataset is set in code, so it cannot be checked for gating; "
+        "gpqa_main_zeroshot: the dataset Idavidrein/gpqa is gated (auto). schu-colab never uses a Hugging Face "
+        "token, so only tasks on public ungated Hub datasets are run; run the same command with --tasks quick")
     args.tasks = ["hellaswg"]
     with pytest.raises(SystemExit, match="'hellaswg' is not an lm-eval task, group or tag \\(close: hellaswag\\)"):
+        benchmark.check_tasks(args, Manager())
+    args.tasks = ["mmlu", "both"]
+    with pytest.raises(SystemExit, match="^--tasks mmlu,both: both and mmlu share the tasks mmlu_law"):
         benchmark.check_tasks(args, Manager())
 
 
@@ -333,4 +478,5 @@ def test_the_script_without_lm_eval_names_the_preset(benchmark: Any, monkeypatch
     monkeypatch.setattr(os, "environ", {"HF_TOKEN": "x"})
     with pytest.raises(SystemExit, match="schu-colab setup NAME --preset lm-eval"):
         benchmark.main(ARGS)
-    assert os.environ == {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"}
+    assert os.environ == {"HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_TOKEN_PATH": lib.NO_TOKEN_FILE,
+                          "HF_STORED_TOKENS_PATH": lib.NO_TOKEN_FILE}

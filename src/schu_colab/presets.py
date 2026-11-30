@@ -27,8 +27,9 @@
   ``setup``, so these pins win over a recipe's ``pip`` items. The first item stops the preset, before it
   installs any of its packages, on a VM whose ``nvidia-smi -L`` lists no GPU. It downloads no model.
 - **lm-eval**: the lm-evaluation-harness (``lm-eval[hf]``, :data:`LM_EVAL_VERSION`) for ``distill NAME benchmark``,
-  installed under a pip constraints file written from the image's own versions of :data:`LM_EVAL_PROTECTED`,
-  so pip fails rather than change them; the last item checks that ``lm_eval`` imports and those versions held.
+  installed under a pip constraints file of every package the image has (:data:`LM_EVAL_WRITER`), so pip fails
+  rather than change one; the last item (:data:`LM_EVAL_CHECKER`) checks that ``lm_eval`` imports and that no
+  constrained version changed, the :data:`LM_EVAL_PROTECTED` core packages named first.
 
 :data:`REGISTRY` is the one list of presets: each name with its builder and the ``setup`` options
 it takes. :func:`preset`, :data:`PRESETS`, the option checks of ``setup`` and ``schu-colab presets``
@@ -124,39 +125,87 @@ UNSLOTH_DESCRIPTION = (f"Unsloth ({UNSLOTH_URL}, LLM fine-tuning) in Colab's Pyt
 LM_EVAL_URL = "https://github.com/EleutherAI/lm-evaluation-harness"
 #: The lm-eval release the preset installs (task configs change between releases, and with them the scores).
 LM_EVAL_VERSION = "0.4.13"
-#: The image's packages the lm-eval preset must leave as they are.
+#: The core packages whose versions the lm-eval preset's last item asserts (every installed package is
+#: constrained).
 LM_EVAL_PROTECTED = ("torch", "torchvision", "torchaudio", "transformers", "tokenizers", "safetensors", "datasets",
                      "accelerate", "peft", "numpy", "huggingface_hub")
-#: The pip constraints file the lm-eval preset writes on the VM.
-LM_EVAL_CONSTRAINTS = "/content/.schu-colab/lm-eval/constraints.txt"
-_PROTECTED = repr(LM_EVAL_PROTECTED)
+#: The folder of the lm-eval preset's files on the VM: ``freeze.txt`` (the image's ``pip list --format=freeze``)
+#: and ``constraints.txt``.
+LM_EVAL_DIR = "/content/.schu-colab/lm-eval"
+LM_EVAL_CONSTRAINTS = f"{LM_EVAL_DIR}/constraints.txt"
+#: Python run by the first item (and by the tests): ``write_constraints(freeze, path)`` keeps every ``NAME==VERSION``
+#: line of a ``pip list --format=freeze`` text but lm-eval's own and writes them to ``path``.
+LM_EVAL_WRITER = """import re
+from pathlib import Path
+
+
+def normal(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def write_constraints(freeze, path):
+    lines = [line.strip() for line in freeze.splitlines()
+             if "==" in line and normal(line.split("==")[0].strip()) != "lm-eval"]
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text("".join(line + chr(10) for line in lines), encoding="utf-8")
+    return len(lines)
+"""
+#: Python run by the last item (and by the tests): ``changed_packages(constraints, version, names=None)`` lists
+#: the ``NAME==VERSION`` lines of ``constraints`` (only ``names``, when given) whose installed version, by
+#: ``version(name)``, differs or is gone.
+LM_EVAL_CHECKER = """import re
+
+
+def normal(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def changed_packages(constraints, version, names=None):
+    wanted = None if names is None else {normal(name) for name in names}
+    changed = []
+    for line in constraints.split():
+        name, _, pinned = line.partition("==")
+        if wanted is not None and normal(name) not in wanted:
+            continue
+        try:
+            now = version(name)
+        except Exception:
+            now = None
+        if now != pinned:
+            changed.append(f"{name} {pinned} -> {now}")
+    return changed
+"""
 #: The lm-eval preset's ``run`` items, in order.
 LM_EVAL_RUN = (
-    "# lm-eval: constraints: the image's protected packages\n"
-    f"mkdir -p {LM_EVAL_CONSTRAINTS.rsplit('/', 1)[0]}\n"
-    "python3 -c \"from importlib import metadata\n"
-    "lines = []\n"
-    f"for name in {_PROTECTED}:\n"
-    "    try: lines.append(name + '==' + metadata.version(name))\n"
-    "    except metadata.PackageNotFoundError: print('not installed (not constrained):', name)\n"
-    f"open('{LM_EVAL_CONSTRAINTS}', 'w', encoding='utf-8').write(''.join(line + chr(10) for line in lines))\"\n"
-    f"cat {LM_EVAL_CONSTRAINTS}",
+    "# lm-eval: constraints: every package of the image\n"
+    f"mkdir -p {LM_EVAL_DIR}\n"
+    f"pip list --format=freeze > {LM_EVAL_DIR}/freeze.txt\n"
+    f"python3 - {LM_EVAL_DIR}/freeze.txt {LM_EVAL_CONSTRAINTS} <<'PY'\n"
+    f"{LM_EVAL_WRITER}import sys\n"
+    "print(write_constraints(open(sys.argv[1], encoding='utf-8').read(), sys.argv[2]), 'packages constrained')\n"
+    "PY",
     f"# lm-eval: lm-eval[hf]=={LM_EVAL_VERSION} under those constraints\n"
     f"pip install -q -c {LM_EVAL_CONSTRAINTS} 'lm-eval[hf]=={LM_EVAL_VERSION}'",
-    "# lm-eval: import check, protected packages unchanged\n"
-    "python3 -c \"from importlib import metadata; import lm_eval, lm_eval.models.huggingface\n"
-    f"lines = open('{LM_EVAL_CONSTRAINTS}', encoding='utf-8').read().split()\n"
-    "changed = [line for line in lines if line.split('==')[0] + '==' + metadata.version(line.split('==')[0]) != line]\n"
-    "assert not changed, 'changed: ' + ', '.join(changed)\n"
-    "print('lm_eval', metadata.version('lm-eval'), 'imports; protected packages unchanged')\"",
+    "# lm-eval: import check, packages unchanged\n"
+    f"python3 - {LM_EVAL_CONSTRAINTS} <<'PY'\n"
+    f"{LM_EVAL_CHECKER}import sys\n"
+    "from importlib import metadata\n"
+    "import lm_eval, lm_eval.models.huggingface\n"
+    "constraints = open(sys.argv[1], encoding='utf-8').read()\n"
+    f"core = changed_packages(constraints, metadata.version, {LM_EVAL_PROTECTED!r})\n"
+    "assert not core, 'core packages changed: ' + ', '.join(core)\n"
+    "others = changed_packages(constraints, metadata.version)\n"
+    "assert not others, 'packages changed: ' + ', '.join(others)\n"
+    "print('lm_eval', metadata.version('lm-eval'), 'imports;', len(constraints.split()), 'constrained packages unchanged')\n"
+    "PY",
 )
 LM_EVAL_DESCRIPTION = (f"The lm-evaluation-harness ({LM_EVAL_URL}) with its Hugging Face backend, lm-eval[hf] "
                        f"{LM_EVAL_VERSION}, for `distill NAME benchmark`. It first writes a pip constraints file "
-                       f"({LM_EVAL_CONSTRAINTS}) pinning the image's own versions of "
-                       f"{', '.join(LM_EVAL_PROTECTED[:-1])} and {LM_EVAL_PROTECTED[-1]}, and installs under it, so pip "
-                       "fails rather than change any of them; then checks that lm_eval imports and that those versions "
-                       "are unchanged. Downloads no model or dataset (lm-eval downloads a task's dataset when it runs).")
-
+                       f"({LM_EVAL_CONSTRAINTS}) pinning every package of the image at its installed version "
+                       f"(from pip list --format=freeze), and installs under it, so pip fails rather than change any "
+                       f"of them (torch, transformers, datasets and the other core packages among them); then checks "
+                       "that lm_eval imports and that every constrained version is unchanged. Downloads no model or "
+                       "dataset (lm-eval downloads a task's dataset when it runs).")
 
 def node_item(spec: str) -> GitItem:
     """The git item of a ComfyUI custom node: ``OWNER/REPO`` (on GitHub) or an https URL, ``@REF`` optional."""
