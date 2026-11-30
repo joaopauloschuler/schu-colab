@@ -207,7 +207,8 @@ class Session:
         return run_command(self.ssh_args("-O", "check", LOGIN), CONTROL_SECONDS).ok
 
     @contextmanager
-    def _open_lock(self) -> Iterator[None]:
+    def open_lock(self) -> Iterator[None]:
+        """Hold the lock that serialises opening this session's master (other processes' :meth:`connect` waits)."""
         with (self.socket_dir / f"{short_hash(self.name)}.lock").open("a", encoding="utf-8") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             try:
@@ -221,23 +222,36 @@ class Session:
         if self.master_up():
             return
         self.prepare()
-        with self._open_lock():
+        with self.open_lock():
             if self.master_up():
                 return
-            self.known_hosts.unlink(missing_ok=True)  # a new VM has a new host key
-            self.control_path.unlink(missing_ok=True)
-            self.forwards_file.unlink(missing_ok=True)  # a new master has no forwards
-            self.proxy_errors.unlink(missing_ok=True)
-            result = run_command(self.ssh_args("-o", "ControlMaster=yes", "-o", f"ControlPersist={PERSIST}",
-                                               "-f", "-N", LOGIN, proxy=True, proxy_errors=self.proxy_errors),
-                                 OPEN_SECONDS)
-            if not result.ok or not self.master_up():
-                raise open_error(self.name, result.returncode, result.output, _read_text(self.proxy_errors))
-            self.opened = True
-        probe = self._call(PROBE, CONTROL_SECONDS, echo=False)
+            self.open_master()
+
+    def open_master(self) -> None:
+        """Open a new master and check it carries :data:`PROBE`; the caller holds :meth:`open_lock` and has checked
+        that Colab lists the session."""
+        self.known_hosts.unlink(missing_ok=True)  # a new VM has a new host key
+        self.control_path.unlink(missing_ok=True)
+        self.forwards_file.unlink(missing_ok=True)  # a new master has no forwards
+        self.proxy_errors.unlink(missing_ok=True)
+        result = run_command(self.ssh_args("-o", "ControlMaster=yes", "-o", f"ControlPersist={PERSIST}",
+                                           "-f", "-N", LOGIN, proxy=True, proxy_errors=self.proxy_errors),
+                             OPEN_SECONDS)
+        if not result.ok or not self.master_up():
+            raise open_error(self.name, result.returncode, result.output, _read_text(self.proxy_errors))
+        self.opened = True
+        probe = self._probe()
         if probe.returncode != 0 or "schu-colab-ssh-ok" not in probe.stdout:
             raise SchuColabError(f"the SSH connection to {self.name} opened but does not run commands: "
                                  f"{last_line(probe.stderr) or 'no answer to the probe'}", f"schu-colab status {self.name}")
+
+    def _probe(self) -> StreamResult:
+        return self._call(PROBE, CONTROL_SECONDS, echo=False)
+
+    def answers(self) -> bool:
+        """Whether the current master runs :data:`PROBE` (opens no connection: False when no master is up)."""
+        probe = self._probe()
+        return probe.returncode == 0 and "schu-colab-ssh-ok" in probe.stdout
 
     def close(self) -> None:
         """End the master when this object opened it (safe to repeat)."""
@@ -414,9 +428,9 @@ def open_error(name: str, code: int, ssh_output: str, proxy_output: str) -> Schu
         return SchuColabError(
             f"cannot open an SSH connection to {name}: Colab refuses it because it counts another SSH connection to "
             f"this runtime ({reason}). That connection may be open from another computer or another process here, "
-            "or it ended without Colab noticing; schu-colab cannot close it. Close the other connection if you find it, "
-            "or try again later",
-            f'ps -eo pid,etime,args | grep "[c]olab ssh --proxy-mode -s {name}"')
+            f"or it ended without Colab noticing. `schu-colab ssh {name} --reset` ends what is left of it here and on "
+            "the VM (it cuts SSH calls in flight and port forwards; detached jobs and services keep running)",
+            f"schu-colab ssh {name} --reset")
     if not reason:
         reason = f"ssh exited with code {code} and printed no reason"
     return SchuColabError(f"cannot open an SSH connection to {name}: {reason}", f"schu-colab status {name}")
@@ -447,10 +461,22 @@ def _run_run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _run_ssh(args: argparse.Namespace) -> dict[str, Any]:
+    if args.reset:
+        from schu_colab.reset import reset  # reset imports this module
+        return reset(args.name, force=args.force)
+    if args.force:
+        raise SchuColabError("--force goes only with --reset", f"schu-colab ssh {args.name} --reset --force")
     session = Session(args.name)
     session.prepare()
     login = session.login_args()
     return {"command": "ssh", "ok": True, "session": args.name, "argv": login, "line": shlex.join(login)}
+
+
+def _render_ssh(result: dict[str, Any]) -> str:
+    if result.get("reset"):
+        from schu_colab.reset import format_reset
+        return format_reset(result)
+    return str(result["line"])
 
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
@@ -468,8 +494,25 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                      help=f"stop waiting after this long, exit 124 (default {RUN_SECONDS:g})")
     run.set_defaults(handler=_run_run, render=lambda result: "", takes_command=True)
     ssh = subparsers.add_parser(
-        "ssh", parents=[parent], help="print the ssh command line for a session",
+        "ssh", parents=[parent], help="print the ssh command line for a session; --reset ends stuck connections",
+        usage="schu-colab ssh NAME [--reset [--force]] [--json]",
         description="Print the exact ssh command (ProxyCommand and ControlPath included) for the session NAME. "
-                    "It opens no shell. Check NAME is listed first: the ProxyCommand creates a missing session.")
+                    "It opens no shell. Check NAME is listed first: the ProxyCommand creates a missing session. "
+                    "--reset is the way out when Colab refuses every new SSH connection with \"Already-active SSH "
+                    "session (HTTP 429)\": Colab's server on the VM allows one SSH connection at a time and keeps "
+                    "counting one whose network path died. --reset ends, on the VM through `colab exec` (the kernel "
+                    "channel, no SSH), every SSH connection's sshd process and the commands running in it; then, on the "
+                    "local computer, NAME's SSH master and this user's `colab ssh --proxy-mode -s NAME` and ssh "
+                    "processes on NAME's socket. Then it opens a new connection, trying again for up to 60 s while "
+                    "Colab still refuses it; schu-colab commands that reconnect meanwhile wait for it. Commands running "
+                    "over SSH end on the VM; a schu-colab run, push, pull or sync still running starts its call once "
+                    "more on the new connection (as after any dropped connection), and `job logs --follow` reads on. "
+                    "Port forwards end (listed, with the command that starts each again). Detached jobs and services "
+                    "keep running, and so does the keepalive. When the current connection "
+                    "answers it refuses unless --force. If Colab still refuses after the reset, waiting may clear it; "
+                    "the remaining way is `schu-colab stop NAME` and `schu-colab new`. Never creates a session.")
     ssh.add_argument("name", metavar="NAME")
-    ssh.set_defaults(handler=_run_ssh, render=lambda result: result["line"])
+    ssh.add_argument("--reset", action="store_true",
+                     help="end what is left of earlier SSH connections to NAME (here and on the VM), then reconnect")
+    ssh.add_argument("--force", action="store_true", help="with --reset: reset even when the connection answers")
+    ssh.set_defaults(handler=_run_ssh, render=_render_ssh)

@@ -32,6 +32,10 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - Every error prints `next:` with the command to run next.
+- **SSH refused with "Already-active SSH session (HTTP 429)"**: Colab allows one SSH connection per session
+  and can keep counting one whose network path died. `schu-colab ssh NAME --reset` ends what is left of it on
+  the VM and on the local computer, then reconnects. Commands running over SSH end (a `run` still waiting runs
+  its command again on the new connection) and port forwards end; detached jobs and services keep running.
 
 ## Recipes
 

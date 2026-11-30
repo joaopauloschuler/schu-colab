@@ -304,10 +304,10 @@ def test_a_refused_master_names_the_proxy_reason(vm: FakeVm, monkeypatch: pytest
         session.run("true")
     assert "Colab refuses it because it counts another SSH connection" in error.value.message
     assert "HTTP 429" in error.value.message
-    assert error.value.next_command == 'ps -eo pid,etime,args | grep "[c]olab ssh --proxy-mode -s sc3"'
+    assert error.value.next_command == "schu-colab ssh sc3 --reset"
     assert "2>" not in vm.option(session.login_args(), "ProxyCommand")  # the printed line shows errors to a person
     check = ssh.check_connection("sc3")
-    assert not check.ok and check.fix != "schu-colab doctor sc3"
+    assert not check.ok and check.fix == "schu-colab ssh sc3 --reset"
 
 
 def test_an_open_failure_without_output_still_gives_a_reason(vm: FakeVm, monkeypatch: pytest.MonkeyPatch) -> None:

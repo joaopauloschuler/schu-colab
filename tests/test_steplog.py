@@ -74,8 +74,9 @@ def test_every_command_and_verb_has_an_explicit_logging_decision() -> None:
         assert steplog.kind_of(cli.parse(argv, parser)[1]) == kind, command
 
 
-def test_sync_back_and_script_help_are_not_logged() -> None:
+def test_sync_back_script_help_and_ssh_reset_are_not_logged() -> None:
     assert steplog.kind_of(cli.parse(["sync", "s1", "a", "b", "--back"])[1]) is None
+    assert steplog.kind_of(cli.parse(["ssh", "s1", "--reset", "--force"])[1]) is None  # repairs a connection: no step
     assert steplog.kind_of(cli.parse(["distill", "s1", "train", "--", "--help"])[1]) is None
 
 

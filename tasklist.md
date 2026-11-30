@@ -123,3 +123,9 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   compiled setup scripts and the shipped VM scripts embedded; `--steps N` for a time-budgeted train; a step whose
   files the log did not keep refused unless `--skip-missing-files` (then it checks the VM). The log now records the
   path a `push`/`sync` wrote, the names of files not kept and the executable bits (`schu_colab.pyexport`).
+- [x] **Step 32 — `ssh NAME --reset`.** The way out when Colab refuses every `colab ssh` with HTTP 429 (its server on
+  the VM keeps one SSH slot and holds it for a connection whose network path died): through `colab exec`, the VM's
+  per-connection sshd processes and the commands in their SSH sessions end (detached jobs and services keep running);
+  then NAME's master and this user's leftover `colab ssh --proxy-mode -s NAME` and ssh processes end on the local
+  computer; then a new master opens, retried while Colab still refuses it. Refuses a connection that answers unless
+  `--force`; holds the session's open lock; reports the forwards it ended. The 429 error and `doctor NAME` name it.
