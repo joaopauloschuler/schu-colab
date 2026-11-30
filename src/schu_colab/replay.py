@@ -92,7 +92,7 @@ def plan_step(step: replayfile.Step, name: str, number: int, again: str, parser:
     warnings = []
     for word, recorded in step.files.items():
         exclude = [*args.exclude, *args.protect] if args.command == "sync" else []
-        digest = snapshots.snapshot(word, exclude=exclude)[0]
+        digest = snapshots.snapshot(word, exclude=exclude).digest
         if digest is None:
             raise SchuColabError(f"step {number} reads {word}, which does not exist here", again)
         if recorded and digest != recorded:

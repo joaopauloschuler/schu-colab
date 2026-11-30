@@ -6,13 +6,15 @@ the recorded machine and ``STEPS``, one entry per step with the command it was; 
 (``data/export/runner.py``); at the bottom the embedded files (UTF-8 text as triple-quoted strings, anything else as
 base64) by SHA-256. Each step becomes the VM-side form it took:
 
-- ``run``: its remote line (``cd DIR || exit 3; COMMAND``, :func:`schu_colab.ssh.remote_command`) under ``bash -c``;
+- ``run``: its remote line (``cd DIR || exit 3; COMMAND``, :func:`schu_colab.ssh.remote_command`) under ``bash -c``
+  from the home folder (as over SSH), stopped after its ``--timeout`` (default :data:`schu_colab.ssh.RUN_SECONDS`);
 - ``job start``, ``distill``, ``benchmark``: the job's command line, run to its end in the job's folder (``--cwd`` or
   ``/content``) as the job runner runs it (``bash CMDFILE``); ``distill``/``benchmark`` first write the shipped
   scripts they used under ``/content/.schu-colab/``; a ``train --minutes M`` with a known step count runs
   ``--steps N``;
 - ``setup``: the compiled setup script (it skips what its markers say is done);
-- ``serve``: the server started in the background; the step ends when its port answers (it goes on running);
+- ``serve``: the server started in the background; the step ends when its port answers (it goes on running); a
+  ``job kill`` of that server's name stops the process group the script started;
 - ``push``/``sync``: the kept contents written to the path they went to (``sync --delete`` deletes nothing).
 
 Lines logged before the VM command line was recorded get it rebuilt from their argument list by the same functions
@@ -34,7 +36,7 @@ from typing import Any
 
 from schu_colab import benchmark, cli, distill, files, jobs, replayfile, scripts, services, steplog
 from schu_colab.errors import SchuColabError
-from schu_colab.ssh import DEFAULT_CWD, remote_command
+from schu_colab.ssh import DEFAULT_CWD, RUN_SECONDS, remote_command
 
 #: The runner put into every script, split at its entry point.
 RUNNER = scripts.data_folder("export") / "runner.py"
@@ -45,6 +47,8 @@ CANNOT_CARRY = ("files too large for the log", "port forwards and anything reach
                 "the Colab image and its packages")
 #: The length of a base64 line.
 BASE64_LINE = 100
+#: Above this size, ``--save`` notes that the file is better copied to the VM than pasted into a cell.
+LARGE_SCRIPT = 4 * 1024 * 1024
 
 
 def text_literal(text: str) -> str | None:
@@ -91,6 +95,7 @@ class _Export:
         self.script_sets: list[dict[str, str]] = []
         self.notes: list[str] = []
         self.refused: list[str] = []
+        self.servers: set[str] = set()
         self.parser = cli.build_parser()
 
     def embed(self, sha: str) -> str:
@@ -122,7 +127,8 @@ class _Export:
         skipped = (line.get("contents_skipped") or {}).get(word, 0)
         missing_names = (line.get("contents_missing") or {}).get(word)
         executable = set((line.get("contents_exec") or {}).get(word, []))
-        single = "." in (kept or {}) or (missing_names or []) == ["."]
+        digest = str((line.get("files") or {}).get(word) or "")
+        single = digest.startswith("sha256:") or "." in (kept or {}) or (missing_names or []) == ["."]
         step: dict[str, Any] = {"kind": "files"}
         if line.get("target"):
             step["dest"] = line["target"]
@@ -151,6 +157,8 @@ class _Export:
             else:
                 reason = f"{skipped} file(s) of {word} (larger than the log keeps) are"
                 paths = missing_names if missing_names is not None and len(missing_names) == skipped else None
+            if single:
+                paths = ["."]  # the destination is the file itself
             if not self.skip_missing:
                 shown = f": {', '.join(missing_names[:3])}" if missing_names and missing_names != ["."] else ""
                 self.refused.append(f"{what}: {reason.removesuffix(' are')} not in the log{shown}")
@@ -159,16 +167,22 @@ class _Export:
             self.notes.append(f"{what}: {reason} not in the file; the script stops there unless they are on the VM")
         return step
 
-    def step(self, line: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-        """The script's entry for the merged log ``line`` and its comment lines."""
+    def step(self, line: dict[str, Any]) -> tuple[dict[str, Any], list[str]] | None:
+        """The script's entry for the merged log ``line`` and its comment lines; None for a ``job kill`` of anything
+        but a server an earlier step of the script starts."""
         number = line["log_step"]
         what = f"log step {number} ({line['command']})"
         saved = replayfile.step_of(line)
         args = cli.parse(replayfile.apply(saved, self.name, number), self.parser)[1]
         comments: list[str] = []
         command = line["command"]
-        if command == "run":
-            step = {"kind": "run", "line": self.vm_line(line, remote_command(_words(args.passed), args.cwd), comments)}
+        if command == "job kill":
+            if args.id not in self.servers:
+                return None
+            step = {"kind": "kill", "label": args.id}
+        elif command == "run":
+            step = {"kind": "run", "line": self.vm_line(line, remote_command(_words(args.passed), args.cwd), comments),
+                    "timeout": args.timeout or RUN_SECONDS}
         elif command == "job start":
             step = {"kind": "job", "label": line.get("job") or args.id or "job", "cwd": args.cwd or DEFAULT_CWD,
                     "line": self.vm_line(line, jobs.command_line(_words(args.passed)), comments)}
@@ -176,6 +190,7 @@ class _Export:
             step = {"kind": "serve", "label": services.service_name(args.port, args.svc), "cwd": args.cwd or DEFAULT_CWD,
                     "line": self.vm_line(line, jobs.command_line(_words(args.passed)), comments), "port": args.port,
                     "wait": args.wait if args.wait is not None else services.WAIT_SECONDS}
+            self.servers.add(step["label"])
             if args.forward or args.bind:
                 comments.append("its forward to the local computer is not carried")
         elif command == "setup":
@@ -208,18 +223,27 @@ def _comment(text: str) -> str:
     return text.replace("\r", "\\r").replace("\n", "\\n")
 
 
-def build(name: str, run: steplog.LogRun, failed: bool = False, skip_missing: bool = False,
-          retry: str = "") -> tuple[str, list[str], list[str], int]:
-    """The script of ``run`` of session ``name``, what was left out, notes and the number of steps; ``retry``: the
-    ``log`` command to suggest with ``--skip-missing-files`` when a step's files are not all in the log."""
-    chosen, left_out, notes = replayfile.select(run, failed)
+def build(name: str, run: steplog.LogRun, retry: str, failed: bool = False, skip_missing: bool = False
+          ) -> tuple[str, list[str], list[str], int, int]:
+    """The script of ``run`` of session ``name``, what was left out, notes, the number of steps and of ``--minutes``
+    substitutions; ``retry``: the ``log`` command that wrote it, suggested with ``--skip-missing-files`` when a step's
+    files are not all in the log. A ``job kill`` is kept only when it stops a server the script starts."""
+    lines, left_out, notes = replayfile.select(run, failed, kills=True)
+    export = _Export(name, skip_missing)
+    entries, chosen = [], []
+    for line in lines:
+        entry = export.step(line)
+        if entry is None:
+            left_out.append(f"log step {line['log_step']} (job kill): it does not stop a server this file starts")
+        else:
+            entries.append(entry)
+            chosen.append(line)
     if not chosen:
         raise SchuColabError(f"run {run.number} of {name} has no step to save", f"schu-colab log {name} --run {run.number}")
-    export = _Export(name, skip_missing)
-    entries = [export.step(line) for line in chosen]
     if export.refused:
-        raise SchuColabError("a .py file cannot carry files the log did not keep: " + "; ".join(export.refused),
-                             f"{retry} --skip-missing-files   (or copy those files to the VM yourself)")
+        raise SchuColabError("a .py file cannot carry files the log did not keep (copy them to the VM yourself, or "
+                             "write the file with a check in their place): " + "; ".join(export.refused),
+                             f"{retry} --skip-missing-files")
     blobs = steplog.blobs_dir()
     gone = [sha for sha in export.shas if not (blobs / sha).is_file()]
     if gone:
@@ -235,10 +259,11 @@ def build(name: str, run: steplog.LogRun, failed: bool = False, skip_missing: bo
     head = (f"Experiment recorded by schu-colab on session {name}, run {run.number} ({run.key}), "
             f"{replayfile.machine_text(run.machine)}, schu-colab {built_with}. Run it inside a Colab VM, without "
             "schu-colab: `python FILE [--from N] [--content DIR]`, or paste it into a notebook cell (set FROM and "
-            "CONTENT below). It runs the steps below in order: push/sync steps write the embedded files, each job runs "
-            "to its end before the next step, and the first failing step stops the run, naming its output file. Each "
-            f"step's output is shown and kept in /content/.schu-colab/runs/{title}/TIME/. It does not carry: "
-            f"{', '.join(CANNOT_CARRY)}.")
+            "CONTENT below). It runs the steps below in order: push/sync steps write the embedded files, every job "
+            "except a serve server runs to its end before the next step, and the first failing step stops the run, "
+            f"naming its output file. Each step's output is shown and kept in /content/.schu-colab/runs/{title}/TIME/. "
+            "CONTENT moves paths under /content only; embedded file contents are not changed. Of a file's mode only "
+            f"the execute bit is carried. It does not carry: {', '.join(CANNOT_CARRY)}.")
     out = [*(f"# {text}" for text in textwrap.wrap(head, 114, break_on_hyphens=False, break_long_words=False)),
            f"# {replayfile.SECRETS_NOTICE[0].upper()}{replayfile.SECRETS_NOTICE[1:]}.",
            "# This file is code: it runs every command in it. Run only files you trust.",
@@ -258,4 +283,5 @@ def build(name: str, run: steplog.LogRun, failed: bool = False, skip_missing: bo
     for sha in export.shas:
         out.append(f"FILES[{sha!r}] = {file_literal((blobs / sha).read_bytes())}")
     out += ["", "", ENTRY + entry.lstrip("\n")]
-    return "\n".join(out), left_out, notes + export.notes, len(entries)
+    substituted = sum(1 for line in chosen if replayfile.step_of(line).replay_with)
+    return "\n".join(out), left_out, notes + export.notes, len(entries), substituted

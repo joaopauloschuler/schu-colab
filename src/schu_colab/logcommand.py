@@ -50,8 +50,11 @@ def save(name: str, run: steplog.LogRun, path: Path, force: bool = False, failed
     if kind == "py":
         retry = (f"schu-colab log {name} --run {run.number} --save {shlex.quote(str(path))}"
                  + (" --force" if force else "") + (" --failed" if failed else ""))
-        text, left_out, notes, count = pyexport.build(name, run, failed, skip_missing, retry)
-        substituted = sum(1 for line in replayfile.select(run, failed)[0] if replayfile.step_of(line).replay_with)
+        text, left_out, notes, count, substituted = pyexport.build(name, run, retry, failed, skip_missing)
+        if len(text.encode("utf-8")) > pyexport.LARGE_SCRIPT:
+            notes = [*notes, f"the file is over {pyexport.LARGE_SCRIPT // (1024 * 1024)} MiB: copy it to the VM "
+                             f"(schu-colab push NAME {shlex.quote(str(path))}, or the notebook's file panel) and run "
+                             "`python FILE` there rather than pasting it into a cell"]
     else:
         document, left_out, notes = replayfile.from_run(name, run, failed)
         if not document.steps:

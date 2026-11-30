@@ -1,7 +1,7 @@
 # Command log and replay
 
 schu-colab logs every command that changes a session. `schu-colab log` shows the log, `log NAME --save`
-writes a run to a file, and `schu-colab replay` runs that file on another session.
+writes a run to a file, and `schu-colab replay` runs that file on a session.
 
 ```bash
 schu-colab log                                     # the session names logged, with their runs
@@ -25,8 +25,8 @@ schu-colab replay exp.yaml gpu2 --from 3           # run from step 3 on gpu2, wh
 
 - The log is `~/.local/share/schu-colab/log/`, beside the ledger; the folder is mode 0700 and its files 0600.
 - Command lines may contain secrets: check a saved file before sharing it.
-- A saved file is mode 0600; a `.sh` file is 0700.
-- The log folder only grows; delete it when you no longer need it.
+- A saved `.yaml` or `.py` file is mode 0600; a `.sh` file is 0700.
+- The log folder only grows; it may be deleted.
 
 ## Saved files
 
@@ -37,7 +37,7 @@ schu-colab replay exp.yaml gpu2 --from 3           # run from step 3 on gpu2, wh
 - The YAML file holds the recorded machine, the schu-colab commit and the steps, with `{name}` in place of the session name.
 - The YAML file can be edited by hand; `replay --from N` counts its steps from 1.
 - The `.sh` file runs the same commands with `bash FILE NAME`, waiting for each job, without any checks.
-- A `.py` file is mode 0600 and starts with the secrets notice; see below.
+- A `.py` file runs the steps inside a Colab VM; see below.
 
 ## Replay
 
@@ -49,7 +49,8 @@ only files you trust.
 - Also refused: a `distill train --out` that holds checkpoints without `--resume`, and a `serve` name of an ended job.
 - A changed local file, other hardware and a running service of the same name give warnings.
 - `--new-ids` drops the `--id` of every job step.
-- Every job ends before the next step runs; the steps are logged like any command.
+- Each `job start`, `distill` and `benchmark` job ends before the next step; a `serve` step's server goes on running.
+- The steps are logged like any command.
 - The first failing step stops the replay and names `--from N` to go on; relative paths are read from the folder `replay` runs in.
 
 A replay does not reproduce the environment. The Colab image and its packages, Hugging Face content not
@@ -58,26 +59,29 @@ pinned to a commit and GPU arithmetic can differ. Files on the VM that the steps
 ## The Python file
 
 `log NAME --save exp.py` writes one Python script (standard library only) that runs the run's steps inside a
-Colab VM, with no schu-colab, no SSH and no local computer: `python exp.py` on the VM, or the file pasted into a
-notebook cell. The steps are listed at its top and the files they write are embedded at its end (text as text,
-other files as base64).
+Colab VM, with no schu-colab, no SSH and no local computer: `python exp.py` on the VM, `%run exp.py`, or the file
+pasted into a notebook cell. The steps are listed at its top and the files they write are embedded at its end
+(text as text, other files as base64). It starts with the secrets notice.
 
-- Steps run in order, as the VM-side command each one became: `run` its remote line, `job start`, `distill` and
-  `benchmark` their job's command line in the job's folder, `setup` its compiled setup script (it skips what its
-  markers say is done), `push` and `sync` write the embedded files where they went.
-- Every job runs to its end before the next step. The first failing step stops the script, naming the step and
-  its output file; as a file it exits 1, in a notebook cell it raises `StepFailed`.
+- Steps run in order, as the VM-side command each one became: `run` its remote line (with its `--timeout`, exit
+  124), `job start`, `distill` and `benchmark` their job's command line in the job's folder, `setup` its compiled
+  setup script (it skips what its markers say is done), `push` and `sync` write the embedded files where they went.
+- Each `job start`, `distill` and `benchmark` job ends before the next step. A `serve` step goes on when its port
+  answers, and its server keeps running; a `job kill` of that server stops it.
+- A port that already answers is refused, unless the server on it is one this file started: that one is stopped
+  and started again.
+- The first failing step stops the script, naming the step and its output file; as a file it exits 1, in a
+  notebook cell it raises `StepFailed`. Ctrl-C, SIGTERM and SIGHUP stop the running step's processes.
 - Each step's output is shown and kept in `/content/.schu-colab/runs/SESSION-runN/TIME/`.
 - `distill` and `benchmark` write the shipped scripts they used under `/content/.schu-colab/` first.
 - A `distill ... train --minutes M` runs with `--steps N` when its step count is known (noted in the file).
-- `serve` starts the server in the background and goes on when its port answers; the server keeps running.
-  A port that already answers is taken as the server running, and it is not started again.
-- `sync --delete` deletes nothing; symbolic links and empty folders of a pushed folder are not carried.
+- `sync --delete` deletes nothing. Of a file's mode only the execute bit is carried; symbolic links and empty
+  folders of a pushed folder are not carried.
 - The file prints the recorded machine and warns when `nvidia-smi` shows another GPU; it never refuses.
 - `--from N` (or `FROM = N` at the top, in a notebook) starts at step N. Running it again runs every step again;
   a `distill train` whose `--out` holds checkpoints refuses on its own.
-- `--content DIR` (or `CONTENT`) moves every path under `/content` in the steps to DIR, for a separate copy;
-  a command that names `/content` in another way is not changed.
+- `--content DIR` (or `CONTENT`) moves every path under `/content` in the steps to DIR, for a separate copy or a
+  computer without `/content`. Paths outside `/content` and the contents of embedded files are not changed.
 
 Files larger than the log keeps cannot be embedded: `--save` refuses such a step and names it. With
 `--skip-missing-files` the file is written and that step checks the VM instead: it stops the script, naming

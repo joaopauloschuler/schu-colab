@@ -130,10 +130,10 @@ def saved_command(line: dict[str, Any]) -> list[str]:
     return [word for word in argv[:end] if word != "--json"] + argv[end:]
 
 
-def select(run: LogRun, failed: bool = False) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+def select(run: LogRun, failed: bool = False, kills: bool = False) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """The merged lines of ``run`` a saved file keeps, what was left out and notes, numbered as ``log NAME`` numbers
     the steps: failed steps (a detached job that ended with another exit code too) and steps interrupted before they
-    started a job are left out unless ``failed``; ``job kill`` always (a replay waits for every job). A step
+    started a job are left out unless ``failed``; ``job kill`` unless ``kills`` (a replay waits for every job). A step
     interrupted after it started its job is kept, and so is a ``train --resume`` whose earlier run was left out
     (noted)."""
     left_out, notes, chosen = [], [], []
@@ -141,7 +141,7 @@ def select(run: LogRun, failed: bool = False) -> tuple[list[dict[str, Any]], lis
     for number, line in enumerate(run.steps, 1):
         what = f"log step {number} ({line.get('command')})"
         found = state(line)
-        if line.get("command") == "job kill":
+        if line.get("command") == "job kill" and not kills:
             left_out.append(f"{what}: a replay waits for every job to end")
         elif found == "failed" and not failed:
             exit_text = f", job exit {line['job_exit']}" if line.get("job_exit") is not None else ""
