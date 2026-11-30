@@ -154,6 +154,15 @@ def test_an_unreachable_hub_api_stops_and_is_never_read_as_public(error: Excepti
         lib.check_model_repos([lib.ModelSource(SMOL, "hub")], fetch)
 
 
+@pytest.mark.parametrize("code", [429, 503])
+def test_a_busy_hub_api_is_unreachable_not_a_refusal(code: int) -> None:
+    fetch, _ = hub({"cais/mmlu": http_error(code), SMOL: http_error(code)})
+    with pytest.raises(lib.hub_lib.HubUnreachable, match=f"HTTP {code}"):
+        lib.gated_problems({"a": "cais/mmlu"}, fetch)
+    with pytest.raises(lib.hub_lib.HubUnreachable, match=f"HTTP {code}"):
+        lib.check_model_repos([lib.ModelSource(SMOL, "hub")], fetch)
+
+
 def test_python_class_and_file_builder_tasks_cannot_be_checked() -> None:
     assert lib.uncheckable({"task": "squadv2", "class": "lm_eval.tasks.squadv2.task.SQuAD2"}).startswith(
         "a Python-class task")

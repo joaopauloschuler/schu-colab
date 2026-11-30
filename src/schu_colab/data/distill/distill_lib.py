@@ -627,9 +627,10 @@ def read_quotas(quotas: Sequence[int], read: Any) -> Iterator[Any]:
 
 
 def max_rows_line(max_rows: int, read: int, quotas: Sequence[int], how: str) -> str:
-    """The log line of a ``--max-rows`` read: the rows read, ``how`` the shares were made and their range, and
-    whether the dataset held fewer rows than asked for."""
-    shares = f" (shares of {min(quotas):,} to {max(quotas):,})" if len(quotas) > 1 else ""
+    """The log line of a ``--max-rows`` read: the rows read, ``how`` the shares were made and the range of the shares
+    above 0, and whether the dataset held fewer rows than asked for."""
+    used = [quota for quota in quotas if quota]
+    shares = f" (shares of {min(used):,} to {max(used):,})" if len(used) > 1 else ""
     short = f"; the dataset holds only {read:,} rows, all read" if read < max_rows else ""
     return f"--max-rows {max_rows}: {read:,} rows read {how}{shares}{short}"
 
@@ -671,9 +672,12 @@ def dataset_change(recorded: dict[str, Any], now: dict[str, Any]) -> str | None:
     if all(recorded.get(key) == now.get(key) for key in DATASET_KEYS):
         return None
     scheme = (recorded.get("held_out") or {}).get("scheme") != (now.get("held_out") or {}).get("scheme")
+    before, after = recorded.get("taken") or {}, now.get("taken") or {}
+    differ = [name for name in sorted({*before, *after}) if before.get(name) != after.get(name)]
+    taken = "".join(f"; {name}: {before.get(name, 0):,} rows then, {after.get(name, 0):,} now" for name in differ[:3])
     return (f"the dataset is not the one that run read: {_dataset_text(recorded, scheme)} then, "
-            f"{_dataset_text(now, scheme)} now; the held-out rows follow the rows read, so give the files that run "
-            "read, or run prune (and train) again on the dataset as it is")
+            f"{_dataset_text(now, scheme)} now{taken}; the held-out rows follow the rows read, so give the files that "
+            "run read, or run prune (and train) again on the dataset as it is")
 
 
 #: Why a report or checkpoint without a :func:`dataset_record` is refused (``{what}``: what its run did to rows).
@@ -690,6 +694,8 @@ HUB_PREFIX = "hf:"
 HUB_KINDS = {".parquet": "parquet", ".jsonl": "jsonl", ".json": "jsonl"}
 #: Suffixes of data files a ``hf:`` read does not take: a recipe downloads them and the folder reader reads them.
 DOWNLOAD_ONLY = (".zip", ".txt", ".csv", ".tsv", ".gz", ".bz2", ".xz", ".zst", ".tar", ".arrow", ".7z")
+#: JSON files the datasets library writes beside parquet files (``save_to_disk``, ``push_to_hub``): not rows.
+METADATA_JSON = ("dataset_info.json", "dataset_infos.json", "state.json")
 #: The shipped recipe (``recipes/``) of each dataset repo one downloads, named when a ``hf:`` read is refused.
 DATASET_RECIPES = {
     "HuggingFaceTB/smol-smoltalk": "dataset-smol-smoltalk.yaml",
@@ -707,7 +713,8 @@ DATASET_RECIPES = {
 SPLIT_WORDS = {"train": ("train", "training"), "validation": ("validation", "valid", "dev", "val"),
                "test": ("test", "testing", "eval", "evaluation")}
 #: How a ``hf:`` read takes its rows; part of :func:`hub_cache_key`.
-HUB_SCHEME = "parquet by row groups, JSON lines by lines, each file from its start, at one commit"
+HUB_SCHEME = ("parquet by row groups from as many files, spread evenly in name order, as a typical first row group "
+              "asks for; JSON lines by lines from every file; each file from its start, at one commit")
 #: Added to the ``--max-rows`` log line of JSON lines files, which record no row count.
 JSONL_SHARES = " (JSON lines files record no row count: each file is read from its start)"
 #: The folder under the datasets cache where the rows of ``hf:`` reads are kept.
@@ -796,7 +803,7 @@ def hub_files(address: HubAddress, siblings: Sequence[dict[str, Any]]) -> tuple[
     """``(files, split)``: the data files of ``address`` among the repo's files (``siblings``, the Hub API's
     ``{rfilename, size}`` list; hidden files left out), sorted by name, and the split they come from. As the folder
     reader does, files whose paths name splits (:func:`split_of`) give the ``train`` split, else the first; files
-    that name none are all read (split None). A ValueError says why there is nothing to read: no files under the
+    that name none are all read (split None); :data:`METADATA_JSON` files are left out. A ValueError says why there is nothing to read: no files under the
     subfolder, none of :data:`HUB_KINDS` (:func:`hub_download_advice`), parquet and JSON lines mixed, a file
     without a size."""
     prefix = f"{address.subfolder}/" if address.subfolder else ""
@@ -808,7 +815,7 @@ def hub_files(address: HubAddress, siblings: Sequence[dict[str, Any]]) -> tuple[
     if not under:
         raise ValueError(f"the repo {address.repo} has no files" + (f" under {address.subfolder}/" if prefix else ""))
     data = [(name, size, HUB_KINDS[Path(name).suffix.lower()]) for name, size in under
-            if Path(name).suffix.lower() in HUB_KINDS]
+            if Path(name).suffix.lower() in HUB_KINDS and Path(name).name not in METADATA_JSON]
     if not data:
         raise ValueError(hub_download_advice(address, [name for name, _ in under
                                                        if Path(name).suffix.lower() in DOWNLOAD_ONLY]))
@@ -859,37 +866,100 @@ def hub_commit(address: HubAddress, revision: str | None, fetch: Any) -> tuple[s
     return sha, list(info.get("siblings") or ())
 
 
-def hub_cache_key(address: HubAddress, revision: str, max_rows: int) -> str:
-    """The folder name under :data:`HUB_CACHE` of the rows ``address`` gives at ``revision`` with ``max_rows``: the
-    repo and a hash of everything that decides the rows (the read and quota schemes included)."""
-    key = json.dumps([str(address), revision, max_rows, QUOTA_SCHEME, HUB_SCHEME])
+def hub_cache_key(address: HubAddress, revision: str, max_rows: int, files: Sequence[HubFile]) -> str:
+    """The folder name under :data:`HUB_CACHE` of the rows ``address`` gives at ``revision`` with ``max_rows`` from
+    ``files`` (:func:`hub_files`): the repo and a hash of everything that decides the rows (the files chosen and the
+    read and quota schemes included)."""
+    key = json.dumps([str(address), revision, max_rows, [list(file) for file in files], QUOTA_SCHEME, HUB_SCHEME])
     return f"{address.repo.replace('/', '--')}-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
 
 
 def recorded_revision(folders: Iterable[Path], data: Path | HubAddress) -> tuple[str, Path] | None:
-    """``(commit, report path)``: the commit the first of the model ``folders`` whose report (:func:`run_report`)
-    read the Hub dataset ``data`` records, so this run reads the same commit; None for a folder ``data`` or when no
-    report records one."""
+    """``(commit, report path)``: the commit the reports (:func:`run_report`) of the model ``folders`` that read the
+    Hub dataset ``data`` record, so this run reads the same commit; None for a folder ``data`` or when no report
+    records one. A ValueError naming each model and its commit when they record different commits."""
     if not isinstance(data, HubAddress):
         return None
+    found: dict[Path, tuple[str, Path]] = {}
     for folder in folders:
-        found = run_report(folder)
-        record = found[1].get("dataset") if found else None
-        if isinstance(record, dict) and record.get("source") == str(data) and record.get("revision"):
-            return record["revision"], found[0]
-    return None
+        report = run_report(folder)
+        record = report[1].get("dataset") if report else None
+        if report and isinstance(record, dict) and record.get("source") == str(data) and record.get("revision"):
+            found[folder] = (record["revision"], report[0])
+    if len({commit for commit, _ in found.values()}) > 1:
+        listed = "; ".join(f"{folder}: commit {commit}" for folder, (commit, _) in found.items())
+        raise ValueError(f"the models read {data} at different commits ({listed}), so they have no held-out rows in "
+                         "common: evaluate them in separate runs")
+    return next(iter(found.values()), None)
 
 
-def column_problem(names: Sequence[str], columns: Sequence[Sequence[str]]) -> str | None:
-    """Why the files ``names`` cannot be read as one dataset: their ``columns`` (from the parquet footers) differ;
-    None when every file has the first file's columns."""
-    differ = [index for index, found in enumerate(columns) if set(found) != set(columns[0])]
+def column_problem(names: Sequence[str], columns: Sequence[dict[str, str]]) -> str | None:
+    """Why the parquet files ``names`` cannot be read as one dataset: their ``columns`` (name -> Arrow type, from the
+    footers) differ in names or types; None when every file has the first file's columns."""
+    differ = [index for index, found in enumerate(columns) if found != columns[0]]
     if not differ:
         return None
     other = differ[0]
     more = f" (and {len(differ) - 1} more files)" if len(differ) > 1 else ""
-    return (f"the files do not share their columns: {names[0]} has {', '.join(columns[0])}, {names[other]} has "
-            f"{', '.join(columns[other])}{more}; give hf:OWNER/REPO/SUBFOLDER, a folder of files with the same columns")
+    first, then = columns[0], columns[other]
+    if set(first) != set(then):
+        what = f"{names[0]} has {', '.join(first)}, {names[other]} has {', '.join(then)}"
+    else:
+        column = next(name for name in first if first[name] != then[name])
+        what = f"column {column} is {first[column]} in {names[0]}, {then[column]} in {names[other]}"
+    return (f"the files do not share their columns: {what}{more}; give hf:OWNER/REPO/SUBFOLDER, a folder of files "
+            "with the same columns")
+
+
+#: The bytes of parquet row groups a ``hf:`` read may move (2 GiB): above it, downloading the dataset with a recipe
+#: or reading fewer files is the better way.
+MAX_READ_BYTES = 2 << 30
+
+
+def read_size(groups: Sequence[Sequence[tuple[int, int]]], quotas: Sequence[int]) -> tuple[int, int]:
+    """``(bytes, row groups)`` a parquet read moves: per file, the compressed bytes of the row groups
+    (``groups[i]``: ``(rows, bytes)`` of each, from the footer) that hold its first ``quotas[i]`` rows."""
+    total = count = 0
+    for found, quota in zip(groups, quotas):
+        for group, _, _ in row_group_slices([rows for rows, _ in found], 0, quota):
+            total += found[group][1]
+            count += 1
+    return total, count
+
+
+def parquet_quotas(groups: Sequence[Sequence[tuple[int, int]]], sizes: Sequence[int],
+                   max_rows: int) -> tuple[list[int], str]:
+    """``(quotas, how)`` of a parquet ``hf:`` read: each file's share comes in whole row groups (``groups[i]``:
+    ``(rows, bytes)`` of each), so a share from every file of a folder of many files reads a row group of each. The
+    rows come from as many files as ``max_rows`` over the typical (median) first row group's rows asks for, spread
+    evenly over the files in name order (:func:`spread_rows`; every file when those hold fewer rows), shared out
+    among them by :func:`plan_quotas`; the other files get 0."""
+    counts = [sum(rows for rows, _ in found) for found in groups]
+    firsts = sorted(found[0][0] for found in groups if found)
+    typical = max(firsts[len(firsts) // 2] if firsts else 1, 1)
+    chosen = spread_rows(range(len(groups)), max(1, math.ceil(max_rows / typical)))
+    if sum(counts[index] for index in chosen) < max_rows:
+        chosen = list(range(len(groups)))
+    part, how = plan_quotas(len(chosen), [counts[index] for index in chosen], [sizes[index] for index in chosen],
+                            max_rows)
+    quotas = [0] * len(groups)
+    for index, quota in zip(chosen, part):
+        quotas[index] = quota
+    if len(chosen) < len(groups):
+        how += (f": {len(chosen)} of {len(groups)} files, spread evenly in name order (a typical first row group "
+                f"holds {typical:,} rows, and each share is read in whole row groups)")
+    return quotas, how
+
+
+def size_problem(size: int, files: int, max_rows: int, limit: int = MAX_READ_BYTES) -> str | None:
+    """Why a read of ``size`` bytes of row groups from ``files`` files is refused (above ``limit``); None when it is
+    not."""
+    if size <= limit:
+        return None
+    return (f"--max-rows {max_rows} would read {size:,} bytes of row groups from {files} files, more than "
+            f"{limit:,} (each file's share comes in whole row groups): give a lower --max-rows, or "
+            "hf:OWNER/REPO/SUBFOLDER with fewer files, or download the dataset with a recipe and give --data its "
+            "folder")
 
 
 def row_group_slices(sizes: Sequence[int], skip: int, count: int) -> list[tuple[int, int, int]]:
@@ -908,8 +978,24 @@ def row_group_slices(sizes: Sequence[int], skip: int, count: int) -> list[tuple[
 
 
 class HubReadError(Exception):
-    """A file of a Hub dataset could not be read (the network, or a line that is not a JSON object); the message
-    names the file."""
+    """A file of a Hub dataset could not be read; the message names the file. ``network``: the failure may pass
+    (:func:`network_error`), so running again is the advice; else the file cannot be read as these scripts read
+    it (a line that is not a JSON object, a JSON array)."""
+
+    def __init__(self, message: str, network: bool = False) -> None:
+        super().__init__(message)
+        self.network = network
+
+
+#: Modules whose exceptions are network failures (HTTP clients and remote file systems).
+NETWORK_MODULES = ("requests", "urllib3", "httpx", "httpcore", "aiohttp", "fsspec", "huggingface_hub")
+
+
+def network_error(error: BaseException) -> bool:
+    """Whether ``error`` is a failure that may pass when run again: an OSError (connection, timeout) or an
+    exception class from :data:`NETWORK_MODULES`."""
+    return isinstance(error, OSError) or any(kind.__module__.split(".")[0] in NETWORK_MODULES
+                                             for kind in type(error).__mro__)
 
 
 def jsonl_rows(lines: Iterable[bytes | str], skip: int, count: int, name: str) -> Iterator[dict[str, Any]]:
@@ -922,6 +1008,9 @@ def jsonl_rows(lines: Iterable[bytes | str], skip: int, count: int, name: str) -
     for number, line in enumerate(lines, 1):
         if not line.strip():
             continue
+        if not seen and line.lstrip()[:1] in (b"[", "["):
+            raise HubReadError(f"{name} is a JSON array, not JSON lines: a hf: read takes JSON lines files, one "
+                               "object per line")
         seen += 1
         if seen <= skip:
             continue
@@ -943,7 +1032,8 @@ def read_hub_rows(repo: str, revision: str, files: Sequence[HubFile], quotas: Se
                   taken: list[int]) -> Iterator[dict[str, Any]]:
     """The rows :func:`read_quotas` takes with ``quotas`` from the Hub ``files`` of ``repo`` at ``revision``
     (:func:`read_hub_file`), counting in ``taken`` the rows given from each file. A failure while reading a file
-    raises :class:`HubReadError` naming it and the rows it gave."""
+    raises :class:`HubReadError` naming it, the rows it gave and the failure, and whether it may pass
+    (:func:`network_error`)."""
 
     def read(shard: int, skip: int, count: int) -> Iterator[dict[str, Any]]:
         file = files[shard]
@@ -955,20 +1045,32 @@ def read_hub_rows(repo: str, revision: str, files: Sequence[HubFile], quotas: Se
             raise
         except Exception as error:  # whatever the network, the file system or pyarrow raise mid-read
             raise HubReadError(f"reading {file.name} at commit {revision} failed after {taken[shard]:,} rows "
-                               f"({type(error).__name__}: {error})") from error
+                               f"({type(error).__name__}: {error})", network_error(error)) from error
 
     yield from read_quotas(quotas, read)
 
 
+#: What to do after a read that fails the same way every time.
+DOWNLOAD_ADVICE = ("give hf:OWNER/REPO/SUBFOLDER, a folder of files these scripts read as one dataset, or download "
+                   "the dataset with a recipe and give --data its folder")
+
+
 def read_failure(error: BaseException) -> str:
-    """The message of the :class:`HubReadError` behind ``error`` (the datasets library wraps what a generator
-    raises), else ``error`` itself."""
+    """What failed in a ``hf:`` read and what to do, from ``error`` (the datasets library wraps what a generator
+    raises): the :class:`HubReadError` behind it (naming the file), else the innermost cause; "run the same command
+    again" only for a failure that may pass (:func:`network_error`), else :data:`DOWNLOAD_ADVICE`."""
+    chain: list[BaseException] = []
     found: BaseException | None = error
-    while found is not None:
-        if isinstance(found, HubReadError):
-            return str(found)
+    while found is not None and found not in chain:
+        chain.append(found)
         found = found.__cause__ or found.__context__
-    return f"{type(error).__name__}: {error}"
+    read = next((item for item in chain if isinstance(item, HubReadError)), None)
+    if read is not None:
+        text, network = str(read), read.network
+    else:
+        text, network = f"{type(chain[-1]).__name__}: {chain[-1]}", network_error(chain[-1])
+        text = text if network else f"the rows read cannot be stored as one dataset ({text})"
+    return f"{text}; nothing was kept: " + ("run the same command again" if network else DOWNLOAD_ADVICE)
 
 
 def hub_read(address: HubAddress, revision: str, max_rows: int, files: Sequence[HubFile],
@@ -1218,15 +1320,16 @@ def run_record(report: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
-def run_conflicts(report: dict[str, Any], data: Path | HubAddress, layout: Layout, max_rows: int | None) -> list[str]:
+def run_conflicts(report: dict[str, Any], data: Path | HubAddress, layout: Layout | None,
+                  max_rows: int | None) -> list[str]:
     """The flags to pass so that this run reads the rows the run of ``report`` read: one entry per difference in
-    ``--data``, the resolved layout or ``--max-rows``, with this run's value (:func:`check_run` also compares the
-    dataset itself)."""
+    ``--data``, the resolved layout (not compared when ``layout`` is None) or ``--max-rows``, with this run's value
+    (:func:`check_run` also compares the dataset itself)."""
     found = run_record(report)
     conflicts = []
     if "data" in found and found["data"] != data_text(data):
         conflicts.append(f"--data {found['data']} (now {data})")
-    if "layout" in found and found["layout"] != f"{layout.format}/{layout.column}":
+    if layout is not None and "layout" in found and found["layout"] != f"{layout.format}/{layout.column}":
         given_format, given_column = found["layout"].split("/", 1)
         conflicts.append(f"--format {given_format} --column {given_column} (now {layout.format}/{layout.column})")
     if "max_rows" in found and found["max_rows"] != max_rows:
@@ -1245,12 +1348,13 @@ def run_report(folder: Path) -> tuple[Path, dict[str, Any]] | None:
     return None
 
 
-def check_run(folder: Path, data: Path | HubAddress, layout: Layout, max_rows: int | None,
-              dataset: dict[str, Any]) -> Path | None:
+def check_run(folder: Path, data: Path | HubAddress, layout: Layout | None, max_rows: int | None,
+              dataset: dict[str, Any] | None) -> Path | None:
     """Stop the script when the ``train.json`` (else ``prune.json``) in the model ``folder`` comes from a run on
     other rows: it records no :func:`dataset_record`, other data arguments than these (:func:`run_conflicts`), or another dataset than ``dataset``
-    (:func:`dataset_change`). The held-out rows depend on all of them. Returns the report checked, or None when
-    the folder holds neither."""
+    (:func:`dataset_change`). The held-out rows depend on all of them. With ``layout`` and ``dataset`` None (before
+    the rows are read) only the record's presence, ``--data`` and ``--max-rows`` are checked. Returns the report
+    checked, or None when the folder holds neither."""
     found = run_report(folder)
     if found is None:
         return None
@@ -1263,7 +1367,7 @@ def check_run(folder: Path, data: Path | HubAddress, layout: Layout, max_rows: i
         raise SystemExit(f"{path} comes from a run on other rows: pass {'; '.join(conflicts)}. The held-out "
                          "rows are drawn from the rows read, so other values would score or train on rows "
                          "that run trained on or measured")
-    change = dataset_change(report["dataset"], dataset)
+    change = None if dataset is None else dataset_change(report["dataset"], dataset)
     if change:
         raise SystemExit(f"{path}: {change}")
     return path
@@ -1790,9 +1894,11 @@ def open_dataset(folder: Path, max_rows: int | None = None) -> Any:
 
 
 class Footer(NamedTuple):
-    """What a parquet file's footer says: its ``rows``, its ``columns`` and their datasets ``features``."""
+    """What a parquet file's footer says: its ``rows``, its ``columns`` (name -> Arrow type), its row ``groups``
+    (``(rows, compressed bytes)`` of each) and the columns' datasets ``features``."""
     rows: int
-    columns: tuple[str, ...]
+    columns: dict[str, str]
+    groups: tuple[tuple[int, int], ...]
     features: Any
 
 
@@ -1809,8 +1915,13 @@ def parquet_footer(repo: str, revision: str, name: str) -> Footer:
     import pyarrow.parquet
     with hub_file(repo, revision, name) as handle:
         found = pyarrow.parquet.ParquetFile(handle)
-        schema = found.schema_arrow
-        return Footer(found.metadata.num_rows, tuple(schema.names), datasets.Features.from_arrow_schema(schema))
+        schema, meta = found.schema_arrow, found.metadata
+        groups = tuple((meta.row_group(group).num_rows,
+                        sum(meta.row_group(group).column(column).total_compressed_size
+                            for column in range(meta.row_group(group).num_columns)))
+                       for group in range(meta.num_row_groups))
+        return Footer(meta.num_rows, {field.name: str(field.type) for field in schema}, groups,
+                      datasets.Features.from_arrow_schema(schema))
 
 
 def read_hub_file(repo: str, revision: str, file: HubFile, skip: int, count: int) -> Iterator[dict[str, Any]]:
@@ -1843,8 +1954,9 @@ def _footers(address: HubAddress, revision: str, files: Sequence[HubFile]) -> li
         try:
             return parquet_footer(address.repo, revision, file.name)
         except Exception as error:  # whatever the network, the file system or pyarrow raise
+            advice = "run the same command again" if network_error(error) else DOWNLOAD_ADVICE
             raise SystemExit(f"--data {address}: reading the footer of {file.name} at commit {revision} failed "
-                             f"({type(error).__name__}: {error}); run the same command again") from None
+                             f"({type(error).__name__}: {error}); {advice}") from None
 
     with ThreadPoolExecutor(FOOTER_THREADS) as pool:
         return list(pool.map(footer, files))
@@ -1853,24 +1965,36 @@ def _footers(address: HubAddress, revision: str, files: Sequence[HubFile]) -> li
 def _keep_hub_rows(address: HubAddress, revision: str, files: Sequence[HubFile], max_rows: int,
                    folder: Path) -> None:
     """Read the rows of ``address`` at ``revision`` (:func:`plan_quotas` over the parquet footers' row counts, or the
-    JSON lines files' sizes) and keep them in ``folder``: ``rows/`` (``save_to_disk``) and ``read.json``
-    (:func:`hub_read`), made in a temporary folder and renamed, so ``folder`` is complete or absent. A failure
-    stops the script naming the file, and keeps nothing."""
+    JSON lines files' sizes; a parquet read above :data:`MAX_READ_BYTES` refused) and keep them in ``folder``:
+    ``rows/`` (``save_to_disk``) and ``read.json`` (:func:`hub_read`), made in a temporary folder and renamed, so
+    ``folder`` is complete or absent; temporary folders a killed read left are removed first. A failure stops the
+    script (:func:`read_failure`) and keeps nothing."""
     import datasets
     counts: list[int | None] = [None] * len(files)
     features = None
     if files[0].kind == "parquet":
+        began = time.monotonic()
         say(f"{address}: reading the footers of {len(files)} parquet files (row counts and columns, no rows)")
         footers = _footers(address, revision, files)
         problem = column_problem([file.name for file in files], [footer.columns for footer in footers])
         if problem:
             raise SystemExit(f"--data {address}: {problem}")
         counts, features = [footer.rows for footer in footers], footers[0].features
-    quotas, how = plan_quotas(len(files), counts, [file.size for file in files], max_rows)
+        say(f"{address}: footers read in {time.monotonic() - began:.1f} s")
     if files[0].kind == "jsonl":
+        quotas, how = plan_quotas(len(files), counts, [file.size for file in files], max_rows)
         how += JSONL_SHARES
+    else:
+        quotas, how = parquet_quotas([footer.groups for footer in footers], [file.size for file in files], max_rows)
+        size, groups = read_size([footer.groups for footer in footers], quotas)
+        used = sum(1 for quota in quotas if quota)
+        say(f"{address}: reading {size:,} bytes: {groups} row groups of {used} files")
+        problem = size_problem(size, used, max_rows)
+        if problem:
+            raise SystemExit(f"--data {address}: {problem}")
+    for stale in folder.parent.glob(f"{folder.name}.tmp-*"):
+        shutil.rmtree(stale, ignore_errors=True)
     temporary = folder.with_name(f"{folder.name}.tmp-{os.getpid()}")
-    shutil.rmtree(temporary, ignore_errors=True)
     temporary.mkdir(parents=True)
     try:
         try:
@@ -1880,9 +2004,7 @@ def _keep_hub_rows(address: HubAddress, revision: str, files: Sequence[HubFile],
                 "sizes": tuple(file.size for file in files), "kinds": tuple(file.kind for file in files),
                 "quotas": tuple(quotas), "tally": str(temporary / "taken.json")})
         except Exception as error:  # the datasets library wraps what the generator raised
-            raise SystemExit(f"--data {address}: {read_failure(error)}; nothing was kept: run the same command again "
-                             "(a passing network failure), or download the dataset with a recipe and give --data its "
-                             "folder") from None
+            raise SystemExit(f"--data {address}: {read_failure(error)}") from None
         rows.save_to_disk(str(temporary / "rows"))
         taken = json.loads((temporary / "taken.json").read_text(encoding="utf-8"))
         read = hub_read(address, revision, max_rows, files, counts, quotas, taken, how)
@@ -1900,7 +2022,8 @@ def open_hub(address: HubAddress, max_rows: int, pinned: tuple[str, Path] | None
     (:func:`hub_commit`, at the commit ``pinned`` names when a model's report records one, else the latest), its
     data files chosen (:func:`hub_files`), and ``max_rows`` rows read at that commit (:func:`_keep_hub_rows`) or
     taken from the copy an earlier read kept (:func:`hub_cache_key`; no other network then). Anything refused
-    stops the script before any row or model loads."""
+    stops the script before any row or model loads; a kept folder without its rows or ``read.json`` stops it
+    naming the folder to remove."""
     import datasets
     try:
         revision, siblings = hub_commit(address, pinned[0] if pinned else None, hub_lib.fetch_json)
@@ -1912,11 +2035,14 @@ def open_hub(address: HubAddress, max_rows: int, pinned: tuple[str, Path] | None
     which = f", the {split} split" if split else ""
     say(f"{address}: commit {revision} ({origin}); {len(files)} {kind} files{which}, "
         f"{sum(file.size for file in files):,} bytes")
-    folder = Path(datasets.config.HF_DATASETS_CACHE) / HUB_CACHE / hub_cache_key(address, revision, max_rows)
-    if (folder / "read.json").is_file():
+    folder = Path(datasets.config.HF_DATASETS_CACHE) / HUB_CACHE / hub_cache_key(address, revision, max_rows, files)
+    if not folder.exists():
+        _keep_hub_rows(address, revision, files, max_rows, folder)
+    elif (folder / "read.json").is_file() and (folder / "rows").is_dir():
         say(f"{address}: the rows of an earlier read with --max-rows {max_rows} at this commit, kept in {folder}")
     else:
-        _keep_hub_rows(address, revision, files, max_rows, folder)
+        raise SystemExit(f"--data {address}: {folder} holds no complete read (rows/ and read.json): remove it "
+                         f"(rm -rf {folder}) and run the same command again")
     read = json.loads((folder / "read.json").read_text(encoding="utf-8"))
     rows = datasets.load_from_disk(str(folder / "rows"))
     say(max_rows_line(max_rows, len(rows), read["quotas"], read["how"]))
@@ -1934,14 +2060,20 @@ def data_errors(data: Path | HubAddress) -> Iterator[None]:
 
 def open_rows(args: argparse.Namespace, models: Sequence[Path] = ()) -> tuple[Any, Layout, dict[str, Any]]:
     """``(rows, layout, dataset)`` of ``--data``: :func:`open_dataset` (``--max-rows``), or :func:`open_hub` for a
-    ``hf:`` address (at the commit the report of one of the model folders ``models`` records,
-    :func:`recorded_revision`), :func:`detect_layout` on its first rows with ``--format`` and ``--column``,
+    ``hf:`` address (at the commit the reports of the model folders ``models`` record, :func:`recorded_revision`;
+    those reports are first checked for ``--data`` and ``--max-rows``, :func:`check_run`), :func:`detect_layout` on its first rows with ``--format`` and ``--column``,
     :func:`row_content` over the first :data:`CHECK_ROWS` rows (so a layout it cannot tell or a row of another shape
     stops the script before any model loads), and the :func:`dataset_record` (:func:`hub_record`) the reports
     keep."""
+    for folder in models:  # a model from a run on another --data or --max-rows is refused before any read
+        check_run(folder, args.data, None, args.max_rows, None)
     hub = isinstance(args.data, HubAddress)
     if hub:
-        rows, dataset = open_hub(args.data, args.max_rows, recorded_revision(models, args.data))
+        try:
+            pinned = recorded_revision(models, args.data)
+        except ValueError as error:
+            raise SystemExit(f"--data {args.data}: {error}") from None
+        rows, dataset = open_hub(args.data, args.max_rows, pinned)
     else:
         rows = open_dataset(args.data, args.max_rows)
     first = rows.select(range(min(CHECK_ROWS, len(rows)))).to_list()

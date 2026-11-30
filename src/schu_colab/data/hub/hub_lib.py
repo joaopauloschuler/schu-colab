@@ -51,13 +51,22 @@ class HubUnreachable(Exception):
     """The Hub API could not be asked (no answer, a network error); the message says what to do."""
 
 
+#: HTTP codes that are the Hub's answer about the repo (private, gated, missing): refusals. Any other HTTP error
+#: (429, 5xx) is the Hub not answering now.
+REFUSAL_CODES = (401, 403, 404)
+
+
 def ask_hub(fetch: Any, url: str) -> Any:
-    """``fetch(url)``: the Hub API's JSON. An HTTP error (the Hub's answer, such as 401 or 404 for a private or
-    missing repo) is raised as it is; any other failure raises :class:`HubUnreachable`."""
+    """``fetch(url)``: the Hub API's JSON. An HTTP error with a :data:`REFUSAL_CODES` code (a private, gated or
+    missing repo) is raised as it is; any other failure (another HTTP code such as 429 or 503, no answer, a network
+    error, bad JSON) raises :class:`HubUnreachable`."""
     try:
         return fetch(url)
-    except urllib.error.HTTPError:
-        raise
+    except urllib.error.HTTPError as error:
+        if error.code in REFUSAL_CODES:
+            raise
+        raise HubUnreachable(f"the Hub API did not answer ({url}: HTTP {error.code}); run the same command again "
+                             "later") from error
     except Exception as error:
         raise HubUnreachable(f"the Hub API could not be reached ({url}: {type(error).__name__}: {error}); check the "
                              "VM's network and run the same command again") from error

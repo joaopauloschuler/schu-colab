@@ -148,11 +148,12 @@ schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Ins
 ```
 
 `--data hf:OWNER/REPO` or `hf:OWNER/REPO/SUBFOLDER` reads a public ungated Hugging Face dataset without
-downloading it (quick runs on datasets too large to download); it needs `--max-rows N`. Only parquet and
-JSON lines files are read (parquet by row groups); a repo of zipped or text files is refused with the
-recipe that downloads it. The commit read and the rows taken from each file go into the reports; `train`
-and `evaluate` read the commit their model's report records. The rows read stay in the datasets cache on
-the VM, so the same address, commit and `--max-rows` are read once.
+downloading it (quick runs on datasets too large to download); it needs `--max-rows N`. Only parquet
+(by row groups, from as few files as the rows need, spread in name order) and JSON lines files are read;
+a repo without them is refused, naming its shipped dataset recipe when there is one. A read above a fixed
+size is refused: give a lower N or a SUBFOLDER. The commit read and the rows taken from each file go into
+the reports; `train` and `evaluate` read the commit their model's report records. The rows read stay in
+the datasets cache on the VM, so the same address, commit and `--max-rows` are read once.
 
 ```bash
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data hf:HuggingFaceTB/smol-smoltalk --max-rows 20000 --out /content/students/smol-hub-pruned

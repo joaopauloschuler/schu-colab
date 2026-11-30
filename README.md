@@ -325,8 +325,8 @@ language model below 1B parameters: `prune` removes a block of the teacher's tra
 layers one at a time, `--choose greedy`), `train` trains every weight of the shorter model to reproduce
 the teacher, and `evaluate` compares them on held-out rows. They use the Colab image's PyTorch,
 transformers and datasets, read models from local folders made by `setup` and data from such a folder or
-straight from the Hugging Face Hub (`--data hf:...`, below), and run as detached jobs. [Benchmarks](#benchmarks) scores
-the teacher and its students on standard lm-evaluation-harness tasks.
+straight from the Hugging Face Hub (`--data hf:...`, below), and run as detached jobs.
+[Benchmarks](#benchmarks) scores the teacher and its students on standard lm-evaluation-harness tasks.
 
 ```bash
 schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml   # /content/models/SmolLM2-135M-Instruct, /content/data/FineTome-100k
@@ -374,25 +374,33 @@ schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Ins
 
 - The repo is asked once from the Hub API, without a token; a gated, private or unknown repo, or an
   unanswered API call, stops the script before anything loads.
-- The files under the address are read as the folder reader reads a folder: files whose paths name
-  splits give the `train` split (else the first), and N rows are shared out the same way. Parquet files
-  are read by HTTP ranges, only the row groups that hold the rows taken, with row counts from their
-  footers; JSON lines files (`.jsonl`, `.json`) record no row count, so their shares follow their sizes
-  and each is read from its start (the log line says so). Files with other columns, or parquet and JSON
-  lines files together, need a SUBFOLDER of one kind. A repo of zipped, text, csv or other files is
-  refused with the recipe that downloads it (`schu-colab setup NAME recipes/dataset-....yaml`).
+- Only parquet and JSON lines files (`.jsonl`, `.json` holding one object per line) under the address
+  are read; the datasets library's metadata files (`dataset_info.json`, `state.json`) are left out.
+  Files whose paths name splits give the `train` split (else the first). The README's `configs:` are
+  not read, nor are JSON arrays. Parquet and JSON lines files together need a SUBFOLDER of one kind; so
+  do parquet files whose footers give other column names or types (JSON lines files are not compared).
+  A repo with no parquet or JSON lines file is refused, naming the shipped recipe that downloads it
+  when there is one (`schu-colab setup NAME recipes/dataset-....yaml`).
+- Parquet files are read over HTTP ranges, only the row groups that hold the rows taken, with row
+  counts from their footers. Each share comes in whole row groups, so the rows come from as many files
+  as N over a typical first row group's rows asks for, spread evenly over the files in name order and
+  shared out by their row counts. The log gives the bytes of the row groups read and the files; a read
+  above a fixed size is refused. JSON lines files record no row count: N is shared out by their sizes
+  and each is read from its start (the log line says so).
 - `prune` reads the repo's latest commit; `train` and `evaluate` read the commit their model's report
-  records for that address. Every read is pinned to that commit.
+  records for that address, after checking its `--data` and `--max-rows`. Models whose reports record
+  different commits are evaluated in separate runs. Every read is pinned to that commit.
 - The rows read are kept in the datasets cache on the VM (`schu-colab-hub/`), one copy per address,
-  commit and `--max-rows`; a run that finds them reads nothing else from the Hub besides the API answer.
-  A read that fails (such as a network error) names the file and keeps nothing.
+  commit, files and `--max-rows`; a run that finds them reads nothing else from the Hub besides the
+  API answer. A read that fails names the file, the commit and the failure, keeps nothing, and says to
+  run the same command again only for a network failure.
 
 `distill NAME SCRIPT [--id ID] [--wait] -- ARGS` syncs the scripts to `/content/.schu-colab/distill/`
-(and the Hub access module they share with `benchmark` to `/content/.schu-colab/hub/`), checks ARGS with the script's own parser on the local computer, and starts the job (id
-`SCRIPT-HHMMSS-xxxx` by default; `job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
+(and the Hub access module they share with `benchmark` to `/content/.schu-colab/hub/`), checks ARGS
+with the script's own parser on the local computer, and starts the job (id `SCRIPT-HHMMSS-xxxx` by default; `job logs|wait|kill` work on it). `--wait` prints the log until the job ends and exits with its exit code.
 `-- --help` prints the script's arguments and starts nothing. `--data` is a folder `datasets.load_dataset`
-reads (a dataset repo, or parquet, jsonl, csv, txt or zipped txt files), or a `hf:` address. Its rows are in one of three
-layouts, detected from the columns and the first rows: `sharegpt` (a list of `{from, value}`) or
+reads (a dataset repo, or parquet, jsonl, csv, txt or zipped txt files), or a `hf:` address. Its rows
+are in one of three layouts, detected from the columns and the first rows: `sharegpt` (a list of `{from, value}`) or
 `messages` (a list of `{role, content}`), rendered with each model's chat template, or `text` (a string
 in a column named `text`, tokenized as it is, with no template and no assistant turns). A text row is one
 document, cut at `--max-seq` tokens. `--format sharegpt|messages|text` and `--column NAME` override the
@@ -405,8 +413,8 @@ three scripts hold out the same rows whatever their `--seed`. `prune` never read
 only on the other rows (and scores a few held-out rows to log progress), `evaluate` reads only them.
 `prune.json`, `train.json` and `evaluate`'s report record the dataset (rows read, the count, bytes and a
 hash of the names and sizes of the data files read, and how the held-out rows were drawn; for a `hf:`
-address also the commit and the rows taken from each file, so a folder and a Hub dataset never match); `train` and
-`evaluate` refuse a model whose report records other `--data`, layout, `--max-rows` or dataset, and a
+address also the commit and the rows taken from each file, so a folder and a Hub dataset never match);
+`train` and `evaluate` refuse a model whose report records other `--data`, layout, `--max-rows` or dataset, and a
 model whose report records no dataset is refused (prune it again). `train --resume` checks its
 checkpoint the same way.
 

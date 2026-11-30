@@ -47,11 +47,16 @@ class ScriptFolder(NamedTuple):
     @property
     def remote(self) -> str:
         """Where the folder is synced to on the VM."""
-        return f"{REMOTE_ROOT}/{self.name}"
+        return remote_folder(self.name)
 
     def local(self) -> Path:
         """The shipped folder."""
         return data_folder(self.name)
+
+
+def remote_folder(name: str) -> str:
+    """Where the shipped folder ``name`` is synced to on the VM."""
+    return f"{REMOTE_ROOT}/{name}"
 
 
 def data_folder(name: str) -> Path:
@@ -67,7 +72,11 @@ def library(folder: ScriptFolder) -> ModuleType:
         raise SchuColabError(f"cannot load {path}", "pip install -e .")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses look their module up there
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
     return module
 
 
@@ -93,7 +102,7 @@ def upload(folder: ScriptFolder, session: Session, help_command: str) -> files.T
     """Make :attr:`ScriptFolder.remote` and each shared folder beside it on the VM match the shipped folders (SHA-256
     of what moved checked); the script folder's transfer."""
     for name in (*folder.shared, folder.name):
-        transfer = files.sync(session, data_folder(name), f"{REMOTE_ROOT}/{name}", delete=True, exclude=EXCLUDE,
+        transfer = files.sync(session, data_folder(name), remote_folder(name), delete=True, exclude=EXCLUDE,
                               sha256=True)
         if not transfer.ok:
             raise SchuColabError(f"the {name} scripts did not arrive intact on {session.name}", help_command)
