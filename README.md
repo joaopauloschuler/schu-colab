@@ -312,7 +312,7 @@ Presets (they combine with each other and with recipe files; `schu-colab presets
 - `gpu-webgl`: the NVIDIA Vulkan and EGL vendor files, so Chromium can render WebGL on the GPU.
 - `lazarus`: Free Pascal, Lazarus, git-lfs, subversion, zip and unzip from Ubuntu's apt packages.
 - `unsloth`: Unsloth for LLM fine-tuning, as its official Colab notebooks install it (a GPU session).
-- `lm-eval`: the lm-evaluation-harness for `distill NAME benchmark`, under pip constraints that keep every
+- `lm-eval`: the lm-evaluation-harness for `schu-colab benchmark NAME`, under pip constraints that keep every
   package of the image (torch, transformers, datasets among them) at its version.
 
 [docs/recipes.md](docs/recipes.md) is the full reference: every key's fields and rules, download,
@@ -322,10 +322,10 @@ checksum and unpack behaviour, the `hf` layout and links, markers and reruns, an
 
 `schu-colab distill` runs shipped scripts on a GPU session to make a smaller student from a causal
 language model below 1B parameters: `prune` removes a block of the teacher's transformer layers, `train`
-trains every weight of the shorter model to reproduce the teacher, `evaluate` compares them on
-held-out rows, and `benchmark` scores them on standard lm-evaluation-harness tasks. They use the Colab
-image's PyTorch, transformers and datasets, read models and data from local folders made by `setup` (no
-Hub calls; `benchmark` downloads its task datasets), and run as detached jobs.
+trains every weight of the shorter model to reproduce the teacher, and `evaluate` compares them on
+held-out rows. They use the Colab image's PyTorch, transformers and datasets, read models and data from
+local folders made by `setup` (no Hub calls), and run as detached jobs. [Benchmarks](#benchmarks) scores
+the teacher and its students on standard lm-evaluation-harness tasks.
 
 ```bash
 schu-colab setup gpu1 recipes/distill-smollm2-135m.yaml   # /content/models/SmolLM2-135M-Instruct, /content/data/FineTome-100k
@@ -432,17 +432,33 @@ schu-colab distill gpu2 train --id train2 -- --teacher /content/models/SmolLM2-1
 In Python:
 `Session(NAME).distill("prune", [...args], id=None)` returns the job's `JobStatus`.
 
-### Benchmarks
+To score the teacher and its students on lm-evaluation-harness tasks, see [Benchmarks](#benchmarks);
+`schu-colab distill NAME benchmark` is the same command as `schu-colab benchmark NAME`.
 
-`benchmark` runs lm-evaluation-harness tasks on every `--model`, after `setup NAME --preset lm-eval`
-(lm-eval installed under pip constraints that keep every package of the image as it is):
+## Benchmarks
+
+`schu-colab benchmark` scores causal language models on lm-evaluation-harness tasks on a GPU session, as a
+detached job, after `setup NAME --preset lm-eval` (lm-eval installed under pip constraints that keep every
+package of the image as it is). With one `--model` the report gives each score with its stderr; with
+several, every later model is compared with the first.
 
 ```bash
 schu-colab setup gpu1 --preset lm-eval
-schu-colab distill gpu1 benchmark --id bench1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --tasks quick --out /content/students/bench.json
+schu-colab benchmark gpu1 -- --help                        # the script's arguments
+schu-colab benchmark gpu1 --id bench1 -- --model HuggingFaceTB/SmolLM2-135M --tasks quick --out /content/bench/smollm2.json
 schu-colab job wait gpu1 bench1 --timeout 540
+schu-colab pull gpu1 /content/bench/smollm2.json
+schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --tasks quick --out /content/students/bench.json
 ```
 
+- `--model` is a folder on the VM or a Hugging Face model repo id: a path that exists on the VM is a
+  folder, read from its files only. A repo id is checked with the Hub API, without a token, before
+  anything loads: a gated, private or unknown repo is refused, naming the model. A repo loads at the
+  commit the API lists (the report records it) and downloads into the Hugging Face cache on the VM.
+- `--trust-remote-code` (off by default) runs the code a model's repository or folder ships (its config's
+  `auto_map`) to load an architecture transformers does not have; the log says so in one line and the
+  report's settings record it. Without it, such a model is refused naming the flag; an error inside that
+  code names its file, its line and the transformers version.
 - `--tasks` takes group names and any lm-eval task, group or tag names, comma-separated
   (`--tasks quick,sciq`): `quick` is boolq, piqa, truthfulqa_mc2, arc_easy, winogrande, hellaswag,
   openbookqa, arc_challenge and lambada_openai, zero-shot; `long` is mmlu and gsm8k, five-shot. A task
@@ -454,14 +470,21 @@ schu-colab job wait gpu1 bench1 --timeout 540
   Python-class task, or one on a `datasets` file builder). The message names each task and the `--tasks`
   that run all the others (a group that lost a task is given as its other tasks).
 - Every model is scored with the same prompts (no chat template), in one dtype (`--precision`, default
-  fp32) and one batch size (`--batch-size`, default 32), on the full test sets. In bf16 or fp16, and with
-  `--batch-size auto` (a probe per model, at most `--max-batch-size`), a score depends on which documents
-  share a batch. `--limit N` scores only the first N documents
-  of each task (of each subtask of a group such as mmlu): a quick check, not comparable with full runs.
+  fp32) and one batch size (`--batch-size`, default 32), on the full test sets. A run out of GPU memory is
+  run again at half the batch size, down to 1; the report records each model's batch sizes and notes a
+  smaller one. In bf16 or fp16, and with `--batch-size auto` (a probe per model, at most
+  `--max-batch-size`), a score depends on which documents share a batch (a note on a smaller batch
+  size then says so). An
+  architecture without sdpa attention is loaded with eager attention, noted in the report. `--limit N`
+  scores only the first N documents of each task (of each subtask of a group such as mmlu): a quick
+  check, not comparable with full runs.
 - `--out` holds per task the shots, the headline metric, the dataset, the documents scored and the
   chance level (and, where every document offers the same answers, as in boolq, the majority-class
-  rate); per model each score with its stderr and, for every model after the first, the difference from
+  rate); per model the string given, folder or Hub, the commit, the batch sizes, the attention, each
+  score with its stderr and, when several models are given, for every model after the first the difference from
   the first with a paired stderr over the same documents (none, with the reason, when the models scored
   different documents, the metric is not a per-document mean, or a group averages its subtasks equally); the settings, package versions and seconds.
-  lm-eval's own results of each model are next to it (`OUT.N-NAME.lm-eval.json`), with the per-document
+  lm-eval's own results of each model are next to it (`OUT.N-LABEL.lm-eval.json`, LABEL the folder's or repo's last part), with the per-document
   values of the headline metric instead of the full sample records.
+
+In Python: `Session(NAME).benchmark([...args], id=None)` returns the job's `JobStatus`.

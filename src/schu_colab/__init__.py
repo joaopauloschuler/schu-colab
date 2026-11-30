@@ -8,7 +8,8 @@ with an optional SHA-256 :class:`Checksum`), detached jobs (``.job_start``/``.jo
 (``.serve``/``.services`` -> :class:`Service`), local port forwards over the master (``.forward(port) -> int``,
 ``.unforward``, ``.forwards`` -> :class:`Forward`), setup from recipes (``.setup(recipes) -> SetupReport``;
 recipes from :func:`load_recipe`, :func:`preset` or :class:`Recipe` with :class:`GitItem`, :class:`HfItem`, :class:`UrlItem`), the shipped
-layer-pruning, training and evaluation scripts as jobs (``.distill(script, args, id=None) -> JobStatus``), ``.close()``, a context manager), and
+layer-pruning, training and evaluation scripts as jobs (``.distill(script, args, id=None) -> JobStatus``), the
+lm-evaluation-harness benchmark as a job (``.benchmark(args, id=None) -> JobStatus``), ``.close()``, a context manager), and
 :func:`cost` (hours and compute units per session from the local ledger -> :class:`CostReport`), and
 :func:`start_keepalive`/:func:`stop_keepalive`/:func:`keepalive_status` (-> :class:`KeepaliveStatus`; a local
 process that keeps a session's kernel active with ``colab exec``, so the session keeps billing).

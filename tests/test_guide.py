@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from schu_colab import cli, distill, presets
+from schu_colab import benchmark, cli, distill, presets, scripts
 from schu_colab.guide import guide_text
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,8 +56,10 @@ def assert_parses(lines: list[str]) -> None:
         if args.command == "setup":
             for name in args.preset or []:
                 presets.registered(name)  # --preset has no argparse choices: a misspelled name raises here
-        if args.command == "distill" and "--help" not in passed:
-            distill.check_args(args.name, args.script, passed)  # the script's own arguments
+        if args.command == "distill" and "--help" not in passed:  # the script's own arguments
+            scripts.check_args(distill.folder_of(args.script), args.script, passed, line)
+        if args.command == "benchmark" and "--help" not in passed:
+            scripts.check_args(benchmark.FOLDER, benchmark.SCRIPT, passed, line)
 
 
 def test_every_command_line_in_the_guide_parses() -> None:
@@ -86,6 +88,15 @@ def test_every_command_line_of_the_readme_distill_section_parses() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     section = readme.split("## Distilling small language models", 1)[1].split("\n## ", 1)[0]
     lines = command_lines(section)
-    assert [line.split()[1] for line in lines] == ["setup", "distill", "distill", "distill", "job", "distill", "job", "pull", "sync", "sync", "distill",
-                                                   "setup", "distill", "job"]
+    assert [line.split()[1] for line in lines] == ["setup", "distill", "distill", "distill", "job", "distill", "job",
+                                                   "pull", "sync", "sync", "distill"]
+    assert_parses(lines)
+    assert "](#benchmarks)" in section
+
+
+def test_every_command_line_of_the_readme_benchmark_section_parses() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    section = readme.split("\n## Benchmarks\n", 1)[1].split("\n## ", 1)[0]
+    lines = command_lines(section)
+    assert [line.split()[1] for line in lines] == ["setup", "benchmark", "benchmark", "job", "pull", "benchmark"]
     assert_parses(lines)

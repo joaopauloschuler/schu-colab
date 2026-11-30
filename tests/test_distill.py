@@ -13,15 +13,14 @@ from typing import Any
 
 import pytest
 
-from schu_colab import cli, distill, files, jobs
+from schu_colab import benchmark, cli, distill, scripts
 from schu_colab.errors import SchuColabError
-from schu_colab.jobs import JobStatus
 from schu_colab.recipes import load_recipe
 from schu_colab.setupscript import hf_check
 
 ROOT = Path(__file__).resolve().parent.parent
 FOLDER = ROOT / "src" / "schu_colab" / "data" / "distill"
-lib = distill.script_library()
+lib = scripts.library(distill.FOLDER)
 PRUNE_ARGS = ["--model", "/content/models/M", "--data", "/content/data/D", "--out", "/content/students/S"]
 BENCHMARK_ARGS = ["--model", "/content/models/T", "--model", "/content/students/S", "--tasks", "quick",
                   "--out", "/content/b.json"]
@@ -33,19 +32,20 @@ TRAIN_ARGS = ["--teacher", "/content/models/M", "--student", "/content/students/
 
 @pytest.mark.parametrize("script", distill.SCRIPTS)
 def test_each_script_prints_its_help_with_the_standard_library_only(script: str) -> None:
-    result = subprocess.run([sys.executable, "-B", str(FOLDER / f"{script}.py"), "--help"], capture_output=True,
-                            text=True, timeout=60, encoding="utf-8")
+    folder = distill.folder_of(script)
+    result = subprocess.run([sys.executable, "-B", str(folder.local() / f"{script}.py"), "--help"],
+                            capture_output=True, text=True, timeout=60, encoding="utf-8")
     assert result.returncode == 0, result.stderr
     assert f"usage: {script}.py" in result.stdout and "--out" in result.stdout
-    assert distill.script_help(script) == lib.PARSERS[script]().format_help()
+    assert scripts.script_help(folder, script) == scripts.library(folder).PARSERS[script]().format_help()
 
 
 def test_the_scripts_are_package_data_and_found_by_importlib() -> None:
     assert '"data/distill/*.py"' in (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert distill.scripts_folder() == FOLDER
-    assert {f"{script}.py" for script in distill.SCRIPTS} | {"distill_lib.py"} <= {
-        path.name for path in FOLDER.glob("*.py")}
-    assert set(lib.PARSERS) == set(distill.SCRIPTS)
+    assert distill.FOLDER.local() == FOLDER and distill.REMOTE_DIR == "/content/.schu-colab/distill"
+    assert {"prune.py", "train.py", "evaluate.py", "distill_lib.py"} == {path.name for path in FOLDER.glob("*.py")}
+    assert set(lib.PARSERS) == {"prune", "train", "evaluate"}
+    assert distill.folder_of("benchmark") == benchmark.FOLDER
 
 
 def test_prune_arguments_and_defaults() -> None:
@@ -458,13 +458,13 @@ def test_train_arguments_and_defaults() -> None:
 ])
 def test_train_refuses_bad_arguments(bad: list[str], message: str) -> None:
     with pytest.raises(SchuColabError, match=message):
-        distill.check_args("vm1", "train", [*TRAIN_ARGS, *bad])
+        scripts.check_args(distill.FOLDER, "train", [*TRAIN_ARGS, *bad], "help")
 
 
 def test_train_needs_a_budget() -> None:
     no_budget = [word for word in TRAIN_ARGS if word not in ("--minutes", "60")]
     with pytest.raises(SchuColabError, match="give the training budget: --minutes M, --steps N or both") as error:
-        distill.check_args("vm1", "train", no_budget)
+        scripts.check_args(distill.FOLDER, "train", no_budget, distill.help_command("vm1", "train"))
     assert error.value.next_command == "schu-colab distill vm1 train -- --help"
 
 
@@ -661,38 +661,6 @@ def test_a_dataset_recipe_comment_gives_the_data_folder_setup_links(path: Path) 
 
 # -- the command ------------------------------------------------------------------------------------
 
-@pytest.fixture
-def fake_vm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Fake the sync and the job functions; record what they were asked."""
-    calls: dict[str, Any] = {}
-
-    def sync(session: Any, local: Any, remote: str, **kwargs: Any) -> files.Transfer:
-        calls["sync"] = (str(local), remote, kwargs)
-        return files.Transfer("sync", "up", session.name, str(local), remote, "folder")
-
-    def start(session: Any, command: Any, cwd: Any, job_id: str) -> JobStatus:
-        calls["start"] = (command, cwd, job_id)
-        return JobStatus(job_id, "running", pid=7, cmd=" ".join(command))
-
-    def follow(session: Any, job_id: str, offset: int, out: Any) -> None:
-        calls["follow"] = job_id
-        if out:
-            out("log text\n")
-
-    monkeypatch.setattr(files, "sync", sync)
-    monkeypatch.setattr(jobs, "start", start)
-    monkeypatch.setattr(jobs, "follow", follow)
-    monkeypatch.setattr(jobs, "wait", lambda session, job_id: JobStatus(job_id, "done", 3, seconds=9.0))
-    real_check = distill.check_args
-
-    def check_args(name: str, script: str, args: list[str]) -> Any:
-        calls["parses"] = calls.get("parses", 0) + 1
-        return real_check(name, script, args)
-
-    monkeypatch.setattr(distill, "check_args", check_args)
-    return calls
-
-
 def test_distill_syncs_the_scripts_and_starts_a_job(fake_vm: dict[str, Any],
                                                     capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["distill", "vm1", "prune", "--json", "--", *PRUNE_ARGS]) == 0
@@ -728,7 +696,7 @@ def test_distill_wait_json_waits_without_reading_the_log(fake_vm: dict[str, Any]
 def test_script_help_is_printed_here_and_starts_nothing(fake_vm: dict[str, Any],
                                                         capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["distill", "vm1", "prune", "--", "--help"]) == 0
-    assert "usage: prune.py" in capsys.readouterr().out and "--choose {loss,distance}" in distill.script_help("prune")
+    assert "usage: prune.py" in capsys.readouterr().out and "--choose {loss,distance}" in scripts.script_help(distill.FOLDER, "prune")
     assert not fake_vm
 
 
@@ -784,7 +752,8 @@ def test_distill_starts_benchmark_with_its_arguments(fake_vm: dict[str, Any],
     assert cli.main(["distill", "vm1", "benchmark", "--id", "b1", "--json", "--", *BENCHMARK_ARGS]) == 0
     document = json.loads(capsys.readouterr().out)
     assert document["ok"] and document["id"] == "b1" and document["out"] == "/content/b.json"
-    assert fake_vm["start"][0] == ["python3", "-u", f"{distill.REMOTE_DIR}/benchmark.py", *BENCHMARK_ARGS]
+    assert fake_vm["start"][0] == ["python3", "-u", f"{benchmark.REMOTE_DIR}/benchmark.py", *BENCHMARK_ARGS]
+    assert fake_vm["sync"][:2] == (str(benchmark.FOLDER.local()), "/content/.schu-colab/benchmark")
     assert cli.main(["distill", "vm1", "benchmark", "--json", "--", "--model", "m", "--tasks", "a b", "--out", "x"]) == 2
     assert "'a b' is not a task or group name" in json.loads(capsys.readouterr().out)["error"]
     assert cli.main(["distill", "vm1", "benchmark", "--", "--help"]) == 0

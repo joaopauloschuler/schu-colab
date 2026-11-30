@@ -26,7 +26,7 @@
   require a newer huggingface_hub. ``run`` items run after every apt, pip, git and download item of the same
   ``setup``, so these pins win over a recipe's ``pip`` items. The first item stops the preset, before it
   installs any of its packages, on a VM whose ``nvidia-smi -L`` lists no GPU. It downloads no model.
-- **lm-eval**: the lm-evaluation-harness (``lm-eval[hf]``, :data:`LM_EVAL_VERSION`) for ``distill NAME benchmark``,
+- **lm-eval**: the lm-evaluation-harness (``lm-eval[hf]``, :data:`LM_EVAL_VERSION`) for ``schu-colab benchmark NAME``,
   installed under a pip constraints file of every package the image has (:data:`LM_EVAL_WRITER`), so pip fails
   rather than change one; the last item (:data:`LM_EVAL_CHECKER`) checks that ``lm_eval`` imports and that no
   constrained version changed, the :data:`LM_EVAL_PROTECTED` core packages named first.
@@ -200,7 +200,7 @@ LM_EVAL_RUN = (
     "PY",
 )
 LM_EVAL_DESCRIPTION = (f"The lm-evaluation-harness ({LM_EVAL_URL}) with its Hugging Face backend, lm-eval[hf] "
-                       f"{LM_EVAL_VERSION}, for `distill NAME benchmark`. It first writes a pip constraints file "
+                       f"{LM_EVAL_VERSION}, for `schu-colab benchmark NAME`. It first writes a pip constraints file "
                        f"({LM_EVAL_CONSTRAINTS}) pinning every package of the image at its installed version "
                        f"(from pip list --format=freeze), and installs under it, so pip fails rather than change any "
                        f"of them (torch, transformers, datasets and the other core packages among them); then checks "

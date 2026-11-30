@@ -74,7 +74,7 @@ subversion, zip and unzip from Ubuntu's apt packages, with their recommended pac
 official Colab notebooks do (`pip --no-deps`, so Colab's torch stays, then `unsloth install-kernels`). It
 replaces the image's transformers, huggingface_hub and datasets with the versions Unsloth's notebooks
 pin (these win over a recipe's pip items) and downloads no model.
-`schu-colab setup gpu1 --preset lm-eval` installs the lm-evaluation-harness for `distill NAME benchmark`
+`schu-colab setup gpu1 --preset lm-eval` installs the lm-evaluation-harness for `schu-colab benchmark NAME`
 under pip constraints that keep every package of the image (torch, transformers, datasets among them).
 
 (c) Push a project, run a long job detached, follow it, pull the results:
@@ -137,22 +137,6 @@ order, so `--max-rows` takes rows from the first files and the held-out tail com
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data /content/data/cosmopedia-v2-textbook-and-howto --max-rows 100000 --out /content/students/smol-text-pruned
 ```
 
-Benchmarks (lm-evaluation-harness tasks; the first `--model` is the reference, each later one gets its
-difference from it with a paired stderr):
-
-```bash
-schu-colab setup gpu1 --preset lm-eval
-schu-colab distill gpu1 benchmark --id bench1 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --model /content/students/smol-distilled --tasks quick --out /content/students/bench.json
-schu-colab job wait gpu1 bench1 --timeout 540        # repeat until it ends
-```
-
-`--tasks` mixes the groups `quick` (nine zero-shot multiple-choice tasks) and `long` (mmlu, gsm8k,
-five-shot) with any lm-eval task names (`--tasks quick,sciq`); `--num-fewshot N` sets the shots of all.
-Before any model loads, tasks on gated or private datasets and tasks with no Hub dataset repo to check
-(Python-class tasks, file builders) are refused, with the `--tasks` that run the others. Scores use fp32
-and `--batch-size 32` by default; bf16 or `--batch-size auto` make them depend on the batch composition.
-`--limit N` (the first N documents per task) is a quick check only; leave it out for real scores.
-
 `distill` syncs the shipped scripts and starts them as jobs (`job logs|wait|kill` work on them); the
 reports are `OUT/prune.json`, `OUT/train.json` and the `--out` JSON of `evaluate` on the VM (`pull`
 them). `train` writes a checkpoint to `OUT/checkpoints/` every `--save-minutes` (by default a third of `--minutes`, at most 10); after a
@@ -163,6 +147,34 @@ copy them to the local computer:
 ```bash
 schu-colab sync gpu1 smol-checkpoints /content/students/smol-distilled/checkpoints --back
 ```
+
+To score the teacher and its students on lm-evaluation-harness tasks, use (g); `distill NAME benchmark` is
+the same command as `benchmark NAME`.
+
+(g) Benchmark language models on lm-evaluation-harness tasks. `--model` is a folder on the VM or a public
+ungated Hugging Face model repo id (repeat it; every later model gets its difference from the first with a
+paired stderr; one model gets its scores with their stderr):
+
+```bash
+schu-colab setup gpu1 --preset lm-eval
+schu-colab benchmark gpu1 --id bench1 -- --model HuggingFaceTB/SmolLM2-135M --tasks quick --out /content/bench/smollm2.json
+schu-colab job wait gpu1 bench1 --timeout 540        # repeat until it ends
+schu-colab pull gpu1 /content/bench/smollm2.json
+schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-Instruct --model /content/students/smol-pruned --tasks arc_easy,piqa --out /content/students/bench.json
+```
+
+A path that exists on the VM is a folder, read from its files only; anything else is a repo id, checked
+with the Hub API (no token) before anything loads: a gated, private or unknown repo is refused, naming the
+model. A repo loads at the commit the API lists (recorded in the report). A model whose architecture is code
+from its repository needs `--trust-remote-code` (that code then runs on the VM; the refusal names the flag).
+`--tasks` mixes the groups `quick` (nine zero-shot multiple-choice tasks) and `long` (mmlu, gsm8k,
+five-shot) with any lm-eval task names (`--tasks quick,sciq`); `--num-fewshot N` sets the shots of all.
+Before any model loads, tasks on gated or private datasets and tasks with no Hub dataset repo to check
+(Python-class tasks, file builders) are refused, with the `--tasks` that run the others. Scores use fp32
+and `--batch-size 32` by default; a run out of GPU memory is run again at half the batch size and the
+report notes it; bf16 or `--batch-size auto` make scores depend on the batch composition.
+`--limit N` (the first N documents per task) is a quick check only; leave it out for real scores.
+`Session("gpu1").benchmark([...args], id=None)` is the Python form.
 
 ## Python API
 

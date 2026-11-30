@@ -322,10 +322,16 @@ class Session:
         return jobs.kill(self, id)
 
     def distill(self, script: str, args: Sequence[str] = (), id: str | None = None) -> JobStatus:
-        """Sync the shipped distillation scripts and start ``script`` (``prune``, ``train`` or ``evaluate``) with ``args`` as a
-        detached job; see :func:`schu_colab.distill.start`."""
+        """Sync the shipped distillation scripts and start ``script`` (``prune``, ``train``, ``evaluate`` or
+        ``benchmark``) with ``args`` as a detached job; see :func:`schu_colab.distill.start`."""
         from schu_colab import distill
         return distill.start(self, script, list(args), id)
+
+    def benchmark(self, args: Sequence[str], id: str | None = None) -> JobStatus:
+        """Sync the shipped benchmark script and start it with ``args`` (``--model``, ``--tasks``, ``--out`` ...) as
+        a detached job; see :func:`schu_colab.benchmark.start`."""
+        from schu_colab import benchmark
+        return benchmark.start(self, list(args), id)
 
     # -- services and port forwards (see :mod:`schu_colab.services`, :mod:`schu_colab.forwards`) --
 

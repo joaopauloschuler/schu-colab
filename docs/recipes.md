@@ -230,7 +230,7 @@ schu-colab run tune1 -- python3 -c "import unsloth, torch; print(unsloth.__versi
 ### lm-eval
 
 The lm-evaluation-harness (https://github.com/EleutherAI/lm-evaluation-harness) with its Hugging Face
-backend, `lm-eval[hf]` at one pinned release, for `schu-colab distill NAME benchmark`. Three `run`
+backend, `lm-eval[hf]` at one pinned release, for `schu-colab benchmark NAME`. Three `run`
 items: the first saves the image's `pip list --format=freeze` to `/content/.schu-colab/lm-eval/freeze.txt`
 and writes its `NAME==VERSION` lines (lm-eval's own left out) to
 `/content/.schu-colab/lm-eval/constraints.txt`; the second runs

@@ -85,9 +85,13 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 24 — distill: benchmarks.** A benchmark script under `distill` with the lm-evaluation-harness
   as engine, an `lm-eval` preset, task groups quick/long, gated tasks refused, a side-by-side report with
   paired differences.
-- [ ] **Later — distill: held-out rows as a sample.** Draw the held-out rows as a seeded, evenly spaced
-  sample over all rows read instead of the tail.
-- [ ] **Later — distill: `--max-rows` over every file.** In a folder of several files, `--max-rows` takes
-  rows from every file (interleaved or in a seeded file order), deterministically.
-- [ ] **Later — distill: dataset signature in the reports.** Record the dataset's signature or row count in
-  prune.json and train.json and compare it in `run_conflicts`, so a folder whose contents changed is refused.
+- [x] **Step 25 — `schu-colab benchmark`.** A top-level command for lm-evaluation-harness benchmarks of any
+  model (`distill NAME benchmark` stays the same command); `--model` takes a folder on the VM or a public ungated
+  Hugging Face model repo id (checked with the Hub API, loaded at its listed commit); `--trust-remote-code`;
+  a run out of GPU memory runs again at half the batch size; `Session(NAME).benchmark(...)`.
+- [ ] **Step 26 — greedy layer dropping in `prune`.** Each round drops the layer whose removal raises the loss
+  least; it stops at `--max-loss`, `--max-loss-ratio` (relative to the teacher's loss) or `--max-drops`.
+- [ ] **Step 27 — distill: dataset reading.** Held-out rows drawn as a seeded, evenly spaced sample over all rows
+  read instead of the tail; in a folder of several files, `--max-rows` takes rows from every file (interleaved or
+  in a seeded file order), deterministically; the dataset's signature or row count recorded in prune.json and
+  train.json and compared in `run_conflicts`, so a folder whose contents changed is refused.

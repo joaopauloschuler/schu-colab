@@ -100,7 +100,7 @@ def test_the_lm_eval_preset_installs_under_constraints_of_the_image_versions() -
     assert presets.LM_EVAL_CHECKER in check and "import lm_eval, lm_eval.models.huggingface" in check
     assert repr(presets.LM_EVAL_PROTECTED) in check and "assert not core" in check and "assert not others" in check
     for words in ("constraints file", "every package of the image", "fails rather than change", "lm_eval imports",
-                  "distill NAME benchmark", "Downloads no model or dataset"):
+                  "schu-colab benchmark NAME", "Downloads no model or dataset"):
         assert words in presets.LM_EVAL_DESCRIPTION
 
 
