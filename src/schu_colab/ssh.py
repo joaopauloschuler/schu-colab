@@ -165,15 +165,23 @@ class Session:
         """The local port forwards on the current master (see :mod:`schu_colab.forwards`)."""
         return self.socket_dir / f"{short_hash(self.name)}.forwards.json"
 
-    def _proxy(self) -> str:
-        colab = find_program("colab") or "colab"
-        return shlex.join([colab, "ssh", "--proxy-mode", "-s", self.name, "-i", str(self.key)])
+    @property
+    def proxy_errors(self) -> Path:
+        """Where the ``colab ssh`` ProxyCommand of a master being opened writes its stderr: ssh does not pass it on
+        once ``ControlPersist`` puts the master in the background."""
+        return self.socket_dir / f"{short_hash(self.name)}.proxy-errors"
 
-    def ssh_args(self, *extra: str, proxy: bool = False) -> list[str]:
+    def _proxy(self, errors: Path | None = None) -> str:
+        colab = find_program("colab") or "colab"
+        line = shlex.join([colab, "ssh", "--proxy-mode", "-s", self.name, "-i", str(self.key)])
+        return f"{line} 2>{shlex.quote(str(errors))}" if errors is not None else line
+
+    def ssh_args(self, *extra: str, proxy: bool = False, proxy_errors: Path | None = None) -> list[str]:
         """``ssh`` with schu-colab's options, then ``extra``. Only ``proxy=True`` carries the real
-        ``colab ssh`` ProxyCommand; otherwise the call can only go through the master."""
+        ``colab ssh`` ProxyCommand (its stderr to ``proxy_errors`` when given); otherwise the call can only go
+        through the master."""
         options = ["-F", "/dev/null", "-i", str(self.key), "-o", "IdentitiesOnly=yes",
-                   "-o", f"ProxyCommand={self._proxy() if proxy else 'false'}",
+                   "-o", f"ProxyCommand={self._proxy(proxy_errors) if proxy else 'false'}",
                    "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known_hosts}",
                    "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                    "-o", "LogLevel=ERROR", "-o", f"ControlPath={self.control_path}"]
@@ -219,16 +227,17 @@ class Session:
             self.known_hosts.unlink(missing_ok=True)  # a new VM has a new host key
             self.control_path.unlink(missing_ok=True)
             self.forwards_file.unlink(missing_ok=True)  # a new master has no forwards
+            self.proxy_errors.unlink(missing_ok=True)
             result = run_command(self.ssh_args("-o", "ControlMaster=yes", "-o", f"ControlPersist={PERSIST}",
-                                               "-f", "-N", LOGIN, proxy=True), OPEN_SECONDS)
+                                               "-f", "-N", LOGIN, proxy=True, proxy_errors=self.proxy_errors),
+                                 OPEN_SECONDS)
             if not result.ok or not self.master_up():
-                raise SchuColabError(f"cannot open an SSH connection to {self.name}: {last_line(result.output)}",
-                                     f"schu-colab doctor {self.name}")
+                raise open_error(self.name, result.returncode, result.output, _read_text(self.proxy_errors))
             self.opened = True
         probe = self._call(PROBE, CONTROL_SECONDS, echo=False)
         if probe.returncode != 0 or "schu-colab-ssh-ok" not in probe.stdout:
             raise SchuColabError(f"the SSH connection to {self.name} opened but does not run commands: "
-                                 f"{last_line(probe.stderr)}", f"schu-colab doctor {self.name}")
+                                 f"{last_line(probe.stderr) or 'no answer to the probe'}", f"schu-colab status {self.name}")
 
     def close(self) -> None:
         """End the master when this object opened it (safe to repeat)."""
@@ -386,13 +395,42 @@ def end_master(name: str) -> bool:
     return True
 
 
+#: What ``colab ssh`` says when Colab refuses a second SSH connection to a runtime.
+ALREADY_CONNECTED = ("HTTP 429", "Already-active SSH session")
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def open_error(name: str, code: int, ssh_output: str, proxy_output: str) -> SchuColabError:
+    """The error for a master that did not open: the reason from ssh, else from the ``colab ssh`` ProxyCommand,
+    never empty; Colab's refusal of a second connection is explained."""
+    reason = last_line(proxy_output) or last_line(ssh_output)
+    if any(mark in proxy_output + ssh_output for mark in ALREADY_CONNECTED):
+        return SchuColabError(
+            f"cannot open an SSH connection to {name}: Colab refuses it because it counts another SSH connection to "
+            f"this runtime ({reason}). That connection may be open from another computer or another process here, "
+            "or it ended without Colab noticing; schu-colab cannot close it. Close the other connection if you find it, "
+            "or try again later",
+            f'ps -eo pid,etime,args | grep "[c]olab ssh --proxy-mode -s {name}"')
+    if not reason:
+        reason = f"ssh exited with code {code} and printed no reason"
+    return SchuColabError(f"cannot open an SSH connection to {name}: {reason}", f"schu-colab status {name}")
+
+
 def check_connection(name: str) -> doctor.Check:
     """The doctor check for session ``name``: connect and run :data:`PROBE`, timed. Leaves the master up."""
     start = time.monotonic()
     try:
         result = Session(name).run(PROBE, timeout=CONTROL_SECONDS)
     except SchuColabError as error:
-        return doctor.Check(f"ssh to {name}", False, error.message, error.next_command)
+        fix = error.next_command
+        return doctor.Check(f"ssh to {name}", False, error.message,
+                            f"schu-colab status {name}" if fix == f"schu-colab doctor {name}" else fix)
     if not result.ok:
         return doctor.Check(f"ssh to {name}", False, f"exit {result.exit}: {last_line(result.stderr)}",
                             f"schu-colab status {name}")

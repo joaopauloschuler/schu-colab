@@ -285,3 +285,37 @@ def test_end_master_ends_any_running_master(vm: FakeVm) -> None:
     vm.master = True
     assert ssh.end_master("sc3") is True
     assert vm.master is False and vm.commands[-1][-3:] == ["-O", "exit", "root@colab"]
+
+
+def test_a_refused_master_names_the_proxy_reason(vm: FakeVm, monkeypatch: pytest.MonkeyPatch) -> None:
+    refusal = "[colab] Already-active SSH session (HTTP 429): another `colab ssh` is connected to this runtime.\n"
+    session, _ = _quiet()
+
+    def refused(args: list[str], timeout_seconds: float) -> CommandResult:
+        if "ControlMaster=yes" in args:
+            proxy = vm.option(args, "ProxyCommand")
+            assert proxy.endswith(f" 2>{session.proxy_errors}")  # ssh drops the proxy's stderr under ControlPersist
+            session.proxy_errors.write_text(refusal, encoding="utf-8")
+            return CommandResult(255, "")
+        return vm.run_command(args, timeout_seconds)
+
+    monkeypatch.setattr(ssh, "run_command", refused)
+    with pytest.raises(SchuColabError) as error:
+        session.run("true")
+    assert "Colab refuses it because it counts another SSH connection" in error.value.message
+    assert "HTTP 429" in error.value.message
+    assert error.value.next_command == 'ps -eo pid,etime,args | grep "[c]olab ssh --proxy-mode -s sc3"'
+    assert "2>" not in vm.option(session.login_args(), "ProxyCommand")  # the printed line shows errors to a person
+    check = ssh.check_connection("sc3")
+    assert not check.ok and check.fix != "schu-colab doctor sc3"
+
+
+def test_an_open_failure_without_output_still_gives_a_reason(vm: FakeVm, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ssh, "run_command", lambda args, timeout: CommandResult(255, "") if "ControlMaster=yes" in args
+                        else vm.run_command(args, timeout))
+    with pytest.raises(SchuColabError) as error:
+        _quiet()[0].run("true")
+    assert error.value.message.endswith("ssh exited with code 255 and printed no reason")
+    assert error.value.next_command == "schu-colab status sc3"
+    check = ssh.check_connection("sc3")
+    assert check.fix == "schu-colab status sc3"
