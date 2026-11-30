@@ -49,9 +49,9 @@ def parse_time(text: str) -> datetime:
     return moment.astimezone(timezone.utc)
 
 
-def append(event: dict[str, Any], path: Path | None = None) -> None:
-    """Append ``event`` as one line. A ledger that cannot be written gives a warning on stderr, not an error
-    (the command that called this has already done its work)."""
+def append(event: dict[str, Any], path: Path | None = None, what: str = "the cost ledger") -> None:
+    """Append ``event`` as one line to ``path`` (default :data:`LEDGER`). A file that cannot be written gives a
+    warning naming ``what`` on stderr, not an error (the command that called this has already done its work)."""
     path = path or LEDGER
     line = (json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
     try:
@@ -63,7 +63,7 @@ def append(event: dict[str, Any], path: Path | None = None) -> None:
         finally:
             os.close(descriptor)  # closing releases the lock
     except OSError as error:
-        print(f"warning: cannot write the cost ledger {path}: {error}", file=sys.stderr, flush=True)
+        print(f"warning: cannot write {what} {path}: {error}", file=sys.stderr, flush=True)
 
 
 def _parse_lines(lines: Iterable[str]) -> list[dict[str, Any]]:

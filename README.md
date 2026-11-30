@@ -544,3 +544,44 @@ schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-In
   values of the headline metric instead of the full sample records.
 
 In Python: `Session(NAME).benchmark([...args], id=None)` returns the job's `JobStatus`.
+
+## Command log and replay
+
+```bash
+schu-colab log                                     # the session names logged, with their runs
+schu-colab log gpu1 [--run N]                      # the steps of a run (default the latest)
+schu-colab log gpu1 --save exp.yaml                # a replay file (.yaml or .yml); .sh: a shell script
+schu-colab replay exp.yaml gpu2 --dry-run          # the steps and warnings; nothing runs
+schu-colab replay exp.yaml gpu2 [--from N]         # run the steps on gpu2, which must exist
+```
+
+schu-colab logs the commands that change a session, one JSON line each, in
+`~/.local/share/schu-colab/log/NAME.jsonl` beside the ledger: `new`, `setup`, `run`, `job start`, `job kill`,
+`serve`, `push`, `sync` (towards the VM), `distill` and `benchmark` (not their `-- --help`), and `stop`, which
+ends a run. A run is one life of the name: from `new` to `stop` for a session schu-colab created, otherwise
+from the first logged command to a `stop`. Each line holds the time, the argument list as given, whether it
+succeeded, its seconds, and the schu-colab version and git commit. A step that reads local files (recipes,
+`push` and `sync` sources) records their SHA-256 (files and folders up to 256 MiB; larger ones by names and
+sizes); files up to 1 MiB, the compiled setup script and the shipped VM scripts of `distill` and `benchmark`
+are kept by hash in `log/blobs/`. A command that cannot be logged still runs; a warning says so.
+
+`--save` writes the steps that succeeded (`--failed` keeps the others; `job kill` is left out) and refuses an
+existing file unless `--force`. A `distill ... train` with `--minutes M` saves as `--steps N` when its step
+count is known: read from its `train.json` when it ran with `--wait`, or at `--save` while the session's run
+goes on. Command lines may contain secrets: check the file before sharing it. The YAML file holds the format
+number (`schu_colab_replay: 1`), the recorded machine (hardware, shape), the schu-colab commit, and the steps:
+each `command` is the argument list with `{name}` in place of the session name, with `files` (path to digest)
+and `replay_with` (the `--steps` substitution) where they apply. It can be edited by hand. The shell file runs
+the same commands with `bash FILE NAME`, waiting for each job, without any checks.
+
+`replay` never creates a session: a NAME that `colab sessions` does not list is refused, naming the `new`
+command for the recorded machine. Before the first step it checks every step's command, the local files
+(missing: refused; changed: a warning), the hardware (different: a warning) and the job ids given with
+`--id` (one the session already has: refused). The steps run in order through the same commands, so they
+are logged; `distill` and `benchmark` get `--wait` and a `job start` is waited for, so every job ends before
+the next step. The first failing step stops the replay, and its error gives `--from N` to go on from there.
+Relative paths are read from the folder `replay` runs in.
+
+A replay runs the same commands; it does not reproduce the environment. The Colab image and its packages
+can differ from the recorded run; Hugging Face content not pinned to a commit can differ; GPU arithmetic
+differs slightly between runs and machines; files on the VM that the steps did not make are not checked.

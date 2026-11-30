@@ -7,13 +7,13 @@ import json
 import sys
 from typing import Any, NoReturn
 
-from schu_colab import (__version__, benchmark, costs, distill, doctor, files, forwards, guide, jobs, keepalive, machine_setup,
-                        presets_command, services, sessions, ssh)
+from schu_colab import (__version__, benchmark, costs, distill, doctor, files, forwards, guide, jobs, keepalive, logcommand,
+                        machine_setup, presets_command, replay, services, sessions, ssh, steplog)
 from schu_colab.errors import SchuColabError
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
 COMMAND_MODULES = (doctor, guide, sessions, keepalive, costs, ssh, files, jobs, services, forwards, machine_setup,
-                   presets_command, distill, benchmark)
+                   presets_command, distill, benchmark, logcommand, replay)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -53,7 +53,9 @@ def split_command(argv: list[str]) -> tuple[list[str], list[str]]:
     return argv[:index], argv[index + 1:]
 
 
-def _run(argv: list[str]) -> int:
+def parse(argv: list[str]) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """The parser and ``argv`` parsed (``passed``: the words after ``--``); a usage error raises
+    :class:`SchuColabError`."""
     parser = build_parser()
     own, passed = split_command(argv)
     args, extra = parser.parse_known_args(own)
@@ -65,6 +67,24 @@ def _run(argv: list[str]) -> int:
     if passed and not getattr(args, "takes_command", False):
         raise SchuColabError(f"unexpected words after `--`: {' '.join(passed)}", "schu-colab --help")
     args.passed = passed
+    return parser, args
+
+
+def execute(args: argparse.Namespace, argv: list[str]) -> dict[str, Any]:
+    """Run the parsed command ``args`` (from ``argv``) and return its result, logging it in the command log
+    (:mod:`schu_colab.steplog`) when it changed a session."""
+    pending = steplog.begin(args, argv)
+    try:
+        result = args.handler(args)
+    except BaseException as error:
+        steplog.finish(pending, None, error)
+        raise
+    steplog.finish(pending, result, None)
+    return result
+
+
+def _run(argv: list[str]) -> int:
+    parser, args = parse(argv)
     if args.version:
         if args.json:
             _print_json({"ok": True, "version": __version__})
@@ -77,7 +97,7 @@ def _run(argv: list[str]) -> int:
         else:
             parser.print_help()
         return 0
-    result = args.handler(args)
+    result = execute(args, argv)
     if args.json:
         _print_json(result)
     else:

@@ -80,7 +80,7 @@ def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
 @pytest.fixture(autouse=True)
 def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Refuse the guarded programs at every way to start a process and socket binds to LAN addresses; point
-    the SSH key, sockets (and their forward records), cost ledger, keepalive state and colab history folder at
+    the SSH key, sockets (and their forward records), cost ledger, command log, keepalive state and colab history folder at
     ``tmp_path``."""
     real_popen = subprocess.Popen
 
@@ -108,6 +108,7 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr("schu_colab.doctor.KEY", tmp_path / "ssh-key" / "colab_ed25519")
     monkeypatch.setattr("schu_colab.ssh.SOCKET_DIR", tmp_path / "ssh-sockets")
     monkeypatch.setattr("schu_colab.ledger.LEDGER", tmp_path / "ledger" / "ledger.jsonl")
+    monkeypatch.setattr("schu_colab.steplog.LOG_DIR", tmp_path / "ledger" / "log")
     monkeypatch.setattr("schu_colab.keepalive.KEEPALIVE_DIR", tmp_path / "keepalive")
     monkeypatch.setattr("schu_colab.keepalive.HISTORY_DIR", tmp_path / "colab-history")
 

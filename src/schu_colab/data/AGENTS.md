@@ -200,6 +200,24 @@ report notes it; bf16 or `--batch-size auto` make scores depend on the batch com
 `--limit N` (the first N documents per task) is a quick check only; leave it out for real scores.
 `Session("gpu1").benchmark([...args], id=None)` is the Python form.
 
+(h) Save what ran on a session and run it again. schu-colab logs every command that changes a session
+(`new`, `setup`, `run`, `job start|kill`, `serve`, `push`, `sync`, `distill`, `benchmark`; `stop` ends the run):
+
+```bash
+schu-colab log gpu1                                  # the steps of its latest run (--run N for an older one)
+schu-colab log gpu1 --save exp.yaml                  # steps that succeeded; .sh writes a shell script instead
+schu-colab replay exp.yaml gpu2 --dry-run            # the steps and warnings; nothing runs
+schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay never creates a session
+```
+
+Command lines may contain secrets: check a saved file before sharing it. In the YAML file every word
+`{name}` is the session; edit it by hand as needed (a job `--id` the session already has must change, and so
+must a `train` `--out` that holds checkpoints there). A `distill ... train --minutes M` is saved as `--steps N` when its step count is
+known. `replay` checks every step first (local files missing: refused; changed, or other hardware: a
+warning), waits for every job, stops at the first failing step and names `--from N` to go on. It does not
+reproduce the environment: the Colab image and its packages, Hub content not pinned to a commit and GPU
+arithmetic can differ.
+
 ## Python API
 
 ```python

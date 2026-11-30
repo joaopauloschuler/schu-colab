@@ -104,3 +104,17 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   shipped recipe if any); every read pinned to one commit (train and evaluate read the commit their model's report records); the
   commit and the rows taken per file in the dataset record; the rows read kept on the VM per address, commit,
   files and `--max-rows`; the Hub access shared with benchmark through a synced `hub` folder.
+- [x] **Step 29 — command log, `log` and `replay`.** Every command that changes a session appends one JSON line to
+  `log/NAME.jsonl` beside the ledger (`schu_colab.steplog`): argument list, ok, seconds, schu-colab version and commit,
+  the ledger's run; digests of the local files a step reads and small contents, the compiled setup script and the
+  shipped VM scripts kept by hash in `log/blobs/`; the step count of a time-budgeted `distill train`.
+  `schu-colab log [NAME [--run N] [--save FILE.yaml|FILE.sh]]`; `schu-colab replay FILE NAME [--from N] [--dry-run]`
+  (never creates a session; checks first; waits for every job).
+- [ ] **Step 30 — `log NAME --save x.py`.** A self-contained Python script that runs a logged run inside a Colab VM
+  without schu-colab. From each step line: `setup` runs the blob `vm.setup_script`; `distill`/`benchmark` write the
+  blobs of `vm.scripts` (paths under `/content/.schu-colab/`) and run `scripts.command(folder, script, ARGS)` (the
+  words after `--`, `replay_with` applied) in `/content`; `run` and `job start` run `ssh.remote_command(words, cwd)`
+  (one word is a shell line, several are quoted one by one; `job start` in the foreground); `serve` starts its
+  command in the background and waits for the port; `push`/`sync` write the blobs of `contents` (a file or folder
+  with a `None` blob, too large to keep, cannot be embedded: the script must say so and stop or skip).
+
