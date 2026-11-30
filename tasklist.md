@@ -132,3 +132,6 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   Review fixes: a new connection is tried first (opens: nothing ends); the VM payload runs in a namespace of its own
   with a deadline; only the sshd listening on 127.0.0.1:2222; Colab's listing checked before every open; in-flight
   calls end with their master (and reconnect); the 429 error has a kind; a bounded wait for the open lock.
+- [x] **Step 33 — `log NAME --save FILE --steps LIST`.** Save only some log steps (`3,7-9`, numbered as `log NAME`
+  lists them) as .yaml, .sh or .py, such as one model's benchmark job and the setup it needs; the failed-step rule
+  still applies; the saved file numbers them from 1; only the chosen steps' jobs are asked about on the session.

@@ -42,7 +42,7 @@ DOC_PAGES = {
     "distill.md": ["setup", "distill", "distill", "job", "distill", "job", "pull", "distill", "distill", "sync", "sync",
                    "distill"],
     "benchmarks.md": ["setup", "benchmark", "job", "pull", "benchmark"],
-    "replay.md": ["log", "log", "log", "log", "replay", "replay"],
+    "replay.md": ["log", "log", "log", "log", "log", "replay", "replay"],
 }
 
 

@@ -223,12 +223,13 @@ def _comment(text: str) -> str:
     return text.replace("\r", "\\r").replace("\n", "\\n")
 
 
-def build(name: str, run: steplog.LogRun, retry: str, failed: bool = False, skip_missing: bool = False
-          ) -> tuple[str, list[str], list[str], int, int]:
-    """The script of ``run`` of session ``name``, what was left out, notes, the number of steps and of ``--minutes``
-    substitutions; ``retry``: the ``log`` command that wrote it, suggested with ``--skip-missing-files`` when a step's
-    files are not all in the log. A ``job kill`` is kept only when it stops a server the script starts."""
-    lines, left_out, notes = replayfile.select(run, failed, kills=True)
+def build(name: str, run: steplog.LogRun, retry: str, failed: bool = False, skip_missing: bool = False,
+          numbers: set[int] | None = None) -> tuple[str, list[str], list[str], int, int]:
+    """The script of ``run`` of session ``name`` (only the log steps ``numbers`` when given), what was left out,
+    notes, the number of steps and of ``--minutes`` substitutions; ``retry``: the ``log`` command that wrote it,
+    suggested with ``--skip-missing-files`` when a step's files are not all in the log. A ``job kill`` is kept only
+    when it stops a server the script starts."""
+    lines, left_out, notes = replayfile.select(run, failed, kills=True, numbers=numbers)
     export = _Export(name, skip_missing)
     entries, chosen = [], []
     for line in lines:
@@ -257,7 +258,9 @@ def build(name: str, run: steplog.LogRun, retry: str, failed: bool = False, skip
     runner = RUNNER.read_text(encoding="utf-8")
     body, entry = runner.split(ENTRY)
     head = (f"Experiment recorded by schu-colab on session {name}, run {run.number} ({run.key}), "
-            f"{replayfile.machine_text(run.machine)}, schu-colab {built_with}. Run it inside a Colab VM, without "
+            f"{replayfile.machine_text(run.machine)}, schu-colab {built_with}"
+            + ("" if numbers is None else f"; only log steps {', '.join(str(line['log_step']) for line in chosen)}")
+            + ". Run it inside a Colab VM, without "
             "schu-colab: `python FILE [--from N] [--content DIR]`, or paste it into a notebook cell (set FROM and "
             "CONTENT below). It runs the steps below in order: push/sync steps write the embedded files, every job "
             "except a serve server runs to its end before the next step, and the first failing step stops the run, "

@@ -473,6 +473,51 @@ def test_interrupted_steps_and_resumed_training_are_noted() -> None:
     assert len(document.steps) == 2
 
 
+def test_a_step_selection_keeps_only_those_steps_and_their_rules() -> None:
+    lines = [_line(["distill", "s1", "train", "--", "--out", "p"], 1, command="distill train"),
+             _line(["run", "s1", "--", "a"], 1),
+             _line(["run", "s1", "--", "b"], 1, ok=False),
+             _line(["distill", "s1", "train", "--", "--out", "p", "--resume"], 1, command="distill train"),
+             _line(["run", "s1", "--", "c"], 1)]
+    run = steplog.LogRun(1, "k", "k", None, None, lines)
+    document, left_out, notes = replayfile.from_run("s1", run, numbers={2, 3, 4})
+    assert [step.command[-1] for step in document.steps] == ["a", "--resume"]
+    assert left_out == ["log step 3 (run): it failed"]
+    assert notes == ["log step 4 (distill train) resumes the checkpoints of log step 1, which is left out"]
+    assert len(replayfile.from_run("s1", run, failed=True, numbers={3, 5})[0].steps) == 2
+
+
+def test_log_save_steps_saves_the_chosen_steps_and_refuses_bad_lists(remote: list[Any], tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch,
+                                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    for word in ("a", "b", "c", "d"):
+        assert cli.main(["run", "s1", "--", "echo", word]) == 0
+    target = tmp_path / "part.yaml"
+    capsys.readouterr()
+    assert cli.main(["log", "s1", "--save", str(target), "--steps", "1,3-4", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["steps_saved"] == 3
+    assert [step.command[-1] for step in replayfile.load(target).steps] == ["a", "c", "d"]
+    shell = tmp_path / "part.sh"
+    assert cli.main(["log", "s1", "--save", str(shell), "--steps", " 2 "]) == 0
+    assert "echo b" in shell.read_text(encoding="utf-8") and "echo a" not in shell.read_text(encoding="utf-8")
+    for bad, message in (("0", "has steps 1 to 4"), ("2-5", "has steps 1 to 4"), ("3-1", "runs backwards"),
+                         ("1,,2", "is not a step number"), ("x", "is not a step number"), ("1-2-3", "a range")):
+        assert cli.main(["log", "s1", "--save", str(tmp_path / "bad.yaml"), "--steps", bad]) == 2
+        err = capsys.readouterr().err
+        assert message in err and "next: schu-colab log s1 --run 1" in err
+    assert not (tmp_path / "bad.yaml").exists()
+    assert cli.main(["log", "s1", "--steps", "1"]) == 2
+    assert "--steps chooses the steps --save writes" in capsys.readouterr().err
+    assert cli.main(["log", "--steps", "1"]) == 2
+
+    def no_listing(session: Any) -> list[Any]:
+        raise AssertionError("the session was asked about a step that was not chosen")
+
+    monkeypatch.setattr("schu_colab.jobs.jobs", no_listing)
+    assert cli.main(["job", "start", "s1", "--id", "j1", "--", "sleep", "1"]) == 0
+    assert cli.main(["log", "s1", "--save", str(tmp_path / "one.yaml"), "--steps", "1"]) == 0
+
+
 @pytest.mark.parametrize("text, message", [
     ("steps:\n- {command: [run, '{name}'], bogus: 1}\n", "unknown keys bogus"),
     ("machine: L4\nsteps:\n- {command: [run, '{name}']}\n", "machine must be"),

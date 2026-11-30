@@ -166,6 +166,8 @@ schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay n
 - The first failing step stops the replay, which names `--from N` to go on.
 - `log gpu1 --save exp.py` writes a Python script that runs the steps inside any Colab VM without schu-colab
   (`python exp.py [--from N]` there, or a notebook cell); see docs/replay.md for what it cannot carry.
+- `--steps 3,7-9` saves only those steps, numbered as `log gpu1` lists them (such as one benchmark job and the
+  setup it needs).
 - A replay runs the same commands; the Colab image, Hub content not pinned to a commit and GPU arithmetic can differ.
 
 docs/replay.md in the schu-colab checkout is the full guide.

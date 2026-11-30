@@ -325,6 +325,23 @@ def test_benchmark_and_evaluate_steps_run_their_shipped_scripts(tmp_path: Path) 
     assert "benchmark ['--model', 'm', '--tasks', 'piqa', '--limit', '5', '--out', 'b.json']" in done.stdout
 
 
+def test_a_step_selection_writes_only_those_steps_and_names_them(tmp_path: Path) -> None:
+    lines = [_line(["run", "s1", "--", "x"], "run", vm_line=_order("one")),
+             _line(["run", "s1", "--", "x"], "run", vm_line=_order("two")),
+             _job(_order("three"), "j3")]
+    text, left_out, _, count, _ = pyexport.build("s1", _run(lines), RETRY, numbers={1, 3})
+    assert count == 2 and left_out == [] and "only log steps 1, 3." in text
+    assert "# step 2 (log step 3)" in text and "two" not in text
+    script = tmp_path / "part.py"
+    script.write_text(text, encoding="utf-8")
+    root = tmp_path / "vm"
+    root.mkdir()
+    done = _execute(script, root)
+    assert done.returncode == 0, done.stderr
+    assert (root / "order").read_text(encoding="utf-8") == "one\nthree\n"
+    assert "only log steps" not in pyexport.build("s1", _run(lines), RETRY)[0]
+
+
 def test_an_old_push_of_one_large_file_checks_that_file(tmp_path: Path) -> None:
     old = _line(["push", "s1", "big.bin"], "push", files={"big.bin": "sha256:" + "0" * 64}, contents={"big.bin": {}},
                 contents_skipped={"big.bin": 1})

@@ -130,18 +130,21 @@ def saved_command(line: dict[str, Any]) -> list[str]:
     return [word for word in argv[:end] if word != "--json"] + argv[end:]
 
 
-def select(run: LogRun, failed: bool = False, kills: bool = False) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+def select(run: LogRun, failed: bool = False, kills: bool = False, numbers: set[int] | None = None
+           ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """The merged lines of ``run`` a saved file keeps, what was left out and notes, numbered as ``log NAME`` numbers
-    the steps: failed steps (a detached job that ended with another exit code too) and steps interrupted before they
-    started a job are left out unless ``failed``; ``job kill`` unless ``kills`` (a replay waits for every job). A step
-    interrupted after it started its job is kept, and so is a ``train --resume`` whose earlier run was left out
-    (noted)."""
+    the steps: only the step ``numbers`` when given (the others are not listed as left out); failed steps (a detached
+    job that ended with another exit code too) and steps interrupted before they started a job are left out unless
+    ``failed``; ``job kill`` unless ``kills`` (a replay waits for every job). A step interrupted after it started its
+    job is kept, and so is a ``train --resume`` whose earlier run was left out or not chosen (noted)."""
     left_out, notes, chosen = [], [], []
     dropped_outs: dict[str, int] = {}
     for number, line in enumerate(run.steps, 1):
         what = f"log step {number} ({line.get('command')})"
         found = state(line)
-        if line.get("command") == "job kill" and not kills:
+        if numbers is not None and number not in numbers:
+            pass  # not listed as left out, but a chosen `train --resume` of its --out names it
+        elif line.get("command") == "job kill" and not kills:
             left_out.append(f"{what}: a replay waits for every job to end")
         elif found == "failed" and not failed:
             exit_text = f", job exit {line['job_exit']}" if line.get("job_exit") is not None else ""
@@ -172,9 +175,11 @@ def step_of(line: dict[str, Any]) -> Step:
     return step
 
 
-def from_run(name: str, run: LogRun, failed: bool = False) -> tuple[ReplayFile, list[str], list[str]]:
-    """The replay file of ``run``, what was left out and notes (:func:`select`)."""
-    chosen, left_out, notes = select(run, failed)
+def from_run(name: str, run: LogRun, failed: bool = False, numbers: set[int] | None = None
+             ) -> tuple[ReplayFile, list[str], list[str]]:
+    """The replay file of ``run`` (only the log steps ``numbers`` when given), what was left out and notes
+    (:func:`select`)."""
+    chosen, left_out, notes = select(run, failed, numbers=numbers)
     top = source_of(chosen[-1]) if chosen else source_of(run.lines[-1]) if run.lines else {}
     steps = []
     for line in chosen:

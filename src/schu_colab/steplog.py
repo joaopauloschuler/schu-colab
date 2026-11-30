@@ -534,16 +534,18 @@ def fetch_train_steps(name: str, out: str, started: float | None, ended: float |
     return steps if started - 2 <= mtime <= ended + 2 else None
 
 
-def refresh(name: str, run: LogRun) -> None:
+def refresh(name: str, run: LogRun, numbers: set[int] | None = None) -> None:
     """Before a save, while ``run`` is the session's current run: read the states of its detached jobs whose end is
     not logged (one call lists them) and the step counts of its time-budgeted ``distill train`` jobs that ended
-    well; log what is found (``result`` lines) and fold it into ``run``. Nothing is asked when nothing is missing
-    or when the run has ended; a session that does not answer leaves things as they are."""
+    well, of the log steps ``numbers`` only when given; log what is found (``result`` lines) and fold it into
+    ``run``. Nothing is asked when nothing is missing or when the run has ended; a session that does not answer
+    leaves things as they are."""
     from schu_colab import jobs
     from schu_colab.ssh import Session
-    open_jobs = [step for step in run.steps if step.get("job") and step["command"] in JOB_COMMANDS
+    chosen = [step for number, step in enumerate(run.steps, 1) if numbers is None or number in numbers]
+    open_jobs = [step for step in chosen if step.get("job") and step["command"] in JOB_COMMANDS
                  and "exit" not in step and step.get("job_state") not in ("done", "lost")]
-    trains = [step for step in run.steps if step["command"] == "distill train" and step.get("job")
+    trains = [step for step in chosen if step["command"] == "distill train" and step.get("job")
               and step.get("train_steps") is None and minutes_words(step["argv"])]
     if not (open_jobs or trains) or current_run(name) != run.key:
         return

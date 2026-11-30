@@ -8,6 +8,7 @@ schu-colab log                                     # the session names logged, w
 schu-colab log gpu1 --run 2                        # the steps of a run (default the latest)
 schu-colab log gpu1 --save exp.yaml                # a replay file; a .sh name writes a shell script
 schu-colab log gpu1 --save exp.py                  # a Python script that runs the steps inside a Colab VM
+schu-colab log gpu1 --save b.py --steps 2,9         # only log steps 2 and 9 (numbered as `log gpu1` lists them)
 schu-colab replay exp.yaml gpu2 --dry-run          # the steps, the local files they read, the warnings
 schu-colab replay exp.yaml gpu2 --from 3           # run from step 3 on gpu2, which must exist
 ```
@@ -31,6 +32,7 @@ schu-colab replay exp.yaml gpu2 --from 3           # run from step 3 on gpu2, wh
 ## Saved files
 
 - `--save` leaves out failed steps, failed jobs and steps interrupted before they started a job; `--failed` keeps them.
+- `--steps 3,7-9` saves only those log steps; the rule for failed steps still applies to them, and the file numbers them from 1.
 - `job kill` is always left out.
 - An existing file is refused unless `--force`.
 - A `distill ... train --minutes M` is saved as `--steps N` when its step count is known.
