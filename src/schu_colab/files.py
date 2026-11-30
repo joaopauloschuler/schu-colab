@@ -482,7 +482,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                              help="neither send nor delete these paths (repeatable)")
     sync_parser.add_argument("--back", action="store_true",
                              help="copy REMOTE_DIR to LOCAL_DIR instead (--update: newer local files are kept)")
-    sync_parser.add_argument("--sha256", action="store_true", help="compare the files moved by SHA-256 afterwards")
+    sync_parser.add_argument("--sha256", action="store_true", help="compare the files moved by SHA-256 afterwards; a mismatch exits 1")
     sync_parser.set_defaults(handler=_run_sync, render=render)
 
 

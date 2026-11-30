@@ -78,7 +78,7 @@ The forward listens on an address of the local computer that the other computer 
    - The keepalive does not keep the forward: it uses `colab exec`, not SSH. The SSH master, with
      its forwards, ends 20 minutes after the last ssh call and the last connection through the
      forward close; a listening forward with no open connection does not keep it up.
-   - Then step 6 no longer loads, `schu-colab forward comfy1 --list` shows `no forwards` and step 8
+   - Then the page of step 6 does not load, `schu-colab forward comfy1 --list` shows `no forwards` and step 8
      says the port is not forwarded. This makes the forward again, on a new master:
 
    ```bash
@@ -106,6 +106,7 @@ The forward listens on an address of the local computer that the other computer 
 ## The `--bind` reference
 
 - `--bind` takes an IPv4 address of the local computer or `0.0.0.0`, which stands for all of them.
+- Use it only on a network you trust and only while needed: the port has no login.
 - A host name, an IPv6 address, a multicast, broadcast or reserved address, or an address the local computer does not have is refused.
 - `serve --bind` refuses a bad address before the job starts.
 - A local port below 1024 needs root on the local computer; give `--local` 1024 or more.

@@ -9,12 +9,15 @@ short recipes for each kind of work.
 
 ## Rules
 
-- A session bills from `new` until `schu-colab stop NAME`; nothing stops it automatically.
+- A session bills from `new` until `schu-colab stop NAME`; schu-colab never stops it by itself.
 - Every command that touches a session takes an explicit NAME; only `new` creates a session.
-- `colab ssh` creates a missing session, which bills; schu-colab checks that `colab sessions` lists NAME first.
-- Colab can end a session used only over SSH; `schu-colab keepalive NAME` prevents that and keeps it billing.
-- No Hugging Face token is used; only ungated files are downloaded.
-- Commands that change a session are recorded in a local log in a private folder.
+- `colab ssh` creates a missing session, which bills. schu-colab's own commands check that `colab sessions` lists
+  NAME first; the line `schu-colab ssh NAME` prints does not, so run it only while `schu-colab list` shows NAME.
+- Colab can end a session used only over SSH. `schu-colab keepalive NAME` keeps the kernel active for up to
+  `--hours`, and the session bills meanwhile; `keepalive NAME --stop` or `stop NAME` ends it.
+- No Hugging Face token is used; only ungated Hugging Face files are downloaded.
+- Commands that change a session are recorded in a local log in a private folder. Command lines may hold
+  secrets: check a saved file before sharing it.
 - A replay file is code: replay only files you trust.
 
 ## Install and check
@@ -57,7 +60,7 @@ schu-colab cost gpu1
 | `job start\|status\|list\|logs\|wait\|kill NAME` | detached jobs that survive a dropped connection |
 | `serve NAME --port PORT -- COMMAND` | starts a server as a job and waits until its port answers |
 | `services NAME` | lists the servers started with `serve` |
-| `forward NAME PORT` | forwards a VM port to the local computer; `--cancel`, `--list` |
+| `forward NAME PORT` | forwards a VM port to the local computer; `--cancel`; `forward NAME --list` |
 | `setup NAME [RECIPE.yaml ...] [--preset P]` | installs a machine from recipes and presets |
 | `presets [PRESET]` | describes the shipped presets |
 | `distill NAME SCRIPT -- ARGS` | prunes, trains and evaluates small language models |
@@ -78,7 +81,8 @@ schu-colab forward gpu1 8188 --cancel              # closes the port again
 ```
 
 **The port is then unprotected.** ComfyUI has no login, so anyone who reaches it can run code on the VM and
-spend your compute units. `serve ... --bind ADDRESS` does the same once the service answers.
+spend your compute units: use `--bind` only on a network you trust and only while needed. `serve ... --bind
+ADDRESS` does the same once the service answers.
 [docs/comfyui-from-another-computer.md](docs/comfyui-from-another-computer.md) walks through it.
 
 ## Setup recipes
@@ -99,9 +103,7 @@ Presets: `comfyui`, `gpu-webgl`, `lazarus`, `unsloth` and `lm-eval`; `schu-colab
 
 ## Distilling, benchmarks, log and replay
 
-- `distill` prunes layers from a language model below 1B parameters, trains the shorter model to reproduce it, and evaluates both: [docs/distill.md](docs/distill.md).
-- `benchmark` scores language models on lm-evaluation-harness tasks: [docs/benchmarks.md](docs/benchmarks.md).
-- `log NAME --save FILE` writes a run as a replay file or a shell script, and `replay` runs it again: [docs/replay.md](docs/replay.md).
+[docs/distill.md](docs/distill.md), [docs/benchmarks.md](docs/benchmarks.md), [docs/replay.md](docs/replay.md).
 
 ## Files on the local computer
 

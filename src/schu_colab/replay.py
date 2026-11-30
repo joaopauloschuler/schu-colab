@@ -9,8 +9,8 @@ job that has ended (refused) or still runs (a warning). ``--new-ids`` drops the 
 jobs get fresh ids; words inside remote commands that name a job id are not changed.
 
 Then the steps run in order through :func:`schu_colab.cli.execute`, so the command log records them as usual; a
-``distill`` or ``benchmark`` gets ``--wait`` and a ``job start`` is waited for, so every job ends before the next
-step. The first failing step stops the replay (``ok: false``, with the results so far and ``--from N`` to go on);
+``distill`` or ``benchmark`` gets ``--wait`` and a ``job start`` is waited for, so each of those jobs ends before
+the next step; a ``serve`` step's server goes on running. The first failing step stops the replay (``ok: false``, with the results so far and ``--from N`` to go on);
 Ctrl-C stops it naming the job that goes on running.
 """
 
@@ -284,8 +284,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "NAME, which must exist: a replay never creates a session. A replay file is code: it runs every "
                     "command in it, and push/sync read local files; replay only files you trust. Checked first: every "
                     "step's command, recipes, the local files the steps read (missing: refused; changed: a warning), "
-                    "the hardware (different: a warning), job ids, training folders and service names on NAME. Every "
-                    "job runs to its end before the next step. The first failing step stops the replay; --from N goes "
+                    "the hardware (different: a warning), job ids, training folders and service names on NAME. Each "
+                    "job start, distill and benchmark job ends before the next step; a serve step's server goes on "
+                    "running. The first failing step stops the replay; --from N goes "
                     "on from step N. --dry-run lists the steps, the local files they read and the warnings, and runs "
                     "nothing.")
     parser.add_argument("file", metavar="FILE")

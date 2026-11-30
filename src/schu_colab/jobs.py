@@ -483,6 +483,8 @@ def _run_logs(args: argparse.Namespace) -> dict[str, Any]:
     chunk = logs(session, args.id, args.offset)
     if not args.json:
         _write(chunk.text)
+        if chunk.next_offset < chunk.size:
+            print(f"next: schu-colab job logs {args.name} {args.id} --from {chunk.next_offset}", file=sys.stderr)
     return {"command": "job logs", "ok": True, "session": args.name, **chunk.as_dict()}
 
 
@@ -541,8 +543,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     list_parser = verb("list", "every job on a session", "List every job on the session NAME, oldest first.")
     list_parser.set_defaults(handler=_run_list, render=_render_list)
     logs_parser = verb("logs", "print a job's log (from a byte offset; --follow)",
-                       "Print the log of job ID from byte --from (default 0). --json gives next_offset: pass it "
-                       "as --from next time to read only what is new. --follow streams until the job ends.")
+                       f"Print the log of job ID from byte --from (default 0), at most {LOG_CHUNK // (1024 * 1024)} MiB "
+                       "per call; when more remains, the next offset is printed on stderr (--json: next_offset), and "
+                       "--from NEXT_OFFSET reads on from there. --follow reads everything and streams until the job "
+                       "ends.")
     logs_parser.add_argument("id", metavar="ID")
     logs_parser.add_argument("--from", dest="offset", type=int, default=0, metavar="OFFSET",
                              help="the byte offset to start at")

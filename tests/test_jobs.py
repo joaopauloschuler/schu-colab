@@ -252,7 +252,8 @@ def test_cli_logs_from_offset_json(monkeypatch: pytest.MonkeyPatch, capsys: pyte
     out = json.loads(capsys.readouterr().out)
     assert (out["text"], out["offset"], out["next_offset"], out["complete"]) == ("x\n", 5, 7, False)
     assert cli.main(["job", "logs", "sc5", "j"]) == 0
-    assert capsys.readouterr().out == "x\n"
+    captured = capsys.readouterr()
+    assert captured.out == "x\n" and captured.err == "next: schu-colab job logs sc5 j --from 2\n"
 
 
 def test_cli_job_needs_a_verb_and_only_start_takes_a_command(capsys: pytest.CaptureFixture[str]) -> None:

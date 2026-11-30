@@ -429,3 +429,11 @@ def test_a_failed_sessions_call_is_logged_and_the_loop_goes_on(fake: FakeColab, 
     results = [line.split(" ", 3)[3] for line in lines[1:]]
     assert results[0].startswith("sessions-failed: `colab sessions` failed: Error: 503")
     assert results[1] == "ok rtt=0.0s"
+
+
+def test_status_text_shows_the_last_log_line_of_a_running_keepalive() -> None:
+    status = {"session": "ltx", "running": True, "pid": 7, "every_seconds": 420.0, "ends": None, "log": "/k.log",
+              "last": "2026-11-30 08:05:07 ltx ok rtt=4.1s"}
+    text = keepalive._render({"action": "status", "keepalive": status})
+    assert text.splitlines()[-1] == "last: 2026-11-30 08:05:07 ltx ok rtt=4.1s"
+    assert "last:" not in keepalive._render({"action": "status", "keepalive": {**status, "last": ""}})

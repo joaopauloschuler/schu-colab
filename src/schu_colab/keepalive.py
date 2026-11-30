@@ -347,6 +347,8 @@ def _render(result: dict[str, Any]) -> str:
         return f"no keepalive running for {status['session']}{last}"
     line = (f"keepalive for {status['session']} running (pid {status['pid']}): one colab exec every "
             f"{status['every_seconds']:g} s when idle{_ends_text(status)}; log {status['log']}")
+    if action == "status" and status["last"]:
+        line += f"\nlast: {status['last']}"
     if action == "start":
         rate = result["units_per_hour"]
         cost = "" if rate is None else f" at {rate:g} units/h (up to {result['max_units']:g} units)"

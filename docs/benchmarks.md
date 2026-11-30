@@ -37,7 +37,7 @@ schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-In
 
 - `--out` holds per task the shots, the headline metric, the dataset, the documents scored and the chance level.
 - Per model it holds the source, the commit, the batch sizes, the attention and each score with its stderr.
-- With several models, each later model gets its difference from the first, with a paired stderr where the documents match.
+- With several models, each later model gets its difference from the first, with a paired stderr where the comparison allows one; the report gives the reason otherwise.
 - lm-eval's own results of each model sit next to it as `OUT.N-LABEL.lm-eval.json`.
 - A run out of GPU memory is run again at half the batch size; the report notes the smaller batch.
 

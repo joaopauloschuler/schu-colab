@@ -10,7 +10,8 @@ scripts make a smaller student from a causal language model below 1B parameters:
 They use the Colab image's PyTorch, transformers and datasets. Models come from folders on the VM; data
 comes from a folder on the VM or straight from the Hugging Face Hub.
 `schu-colab distill NAME SCRIPT -- --help` prints a script's arguments and their defaults and starts nothing.
-[benchmarks.md](benchmarks.md) scores the teacher and its students on lm-evaluation-harness tasks.
+[benchmarks.md](benchmarks.md) scores the teacher and its students on lm-evaluation-harness tasks
+(`distill NAME benchmark` is the same as `benchmark NAME`).
 
 ## A run
 

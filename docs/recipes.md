@@ -203,21 +203,15 @@ libraries Lazarus recommends come too.
 Unsloth (https://github.com/unslothai/unsloth, LLM fine-tuning) in Colab's Python, with the commands
 of the install cell of Unsloth's official Colab notebooks (github.com/unslothai/notebooks), one `run`
 item each. The first item checks that `nvidia-smi -L` lists a GPU; when it lists none the preset
-fails there, before installing any package. The other six items run, in order:
-
-```bash
-pip install -q sentencepiece protobuf 'datasets==4.3.0' 'huggingface_hub>=0.34.0' hf_transfer
-pip install -q --no-deps unsloth_zoo bitsandbytes accelerate peft trl triton unsloth
-unsloth install-kernels
-pip install -q --no-deps --upgrade 'torchao>=0.16.0'
-pip install -q transformers==4.57.6
-pip install -q --no-deps trl==0.22.2
-```
+fails there, before installing any package. The other six items install, in order: datasets, sentencepiece,
+protobuf and the Hugging Face hub tools; unsloth, unsloth_zoo and their libraries with `--no-deps`; Unsloth's
+kernels (`unsloth install-kernels`); torchao with `--no-deps`; transformers; trl with `--no-deps`. Several of
+them are pinned; `schu-colab presets unsloth` prints the pins.
 
 `--no-deps` keeps pip from replacing the Colab image's torch and its CUDA build. `unsloth
 install-kernels` installs prebuilt kernel wheels (xformers among them) that match the installed
 torch. The image's torch, torchvision and torchaudio stay; its transformers, huggingface_hub and
-datasets are replaced with the versions these commands install. `run` items come after every apt, pip, git and download
+datasets are replaced with the pinned versions. `run` items come after every apt, pip, git and download
 item of the same `setup`, so these pins win over a recipe's `pip` items. It needs a GPU session and
 downloads no model.
 
@@ -234,7 +228,7 @@ backend, `lm-eval[hf]` at one pinned release, for `schu-colab benchmark NAME`. T
 items: the first saves the image's `pip list --format=freeze` to `/content/.schu-colab/lm-eval/freeze.txt`
 and writes its `NAME==VERSION` lines (lm-eval's own left out) to
 `/content/.schu-colab/lm-eval/constraints.txt`; the second runs
-`pip install -q -c /content/.schu-colab/lm-eval/constraints.txt 'lm-eval[hf]==...'`, so pip fails
+`pip install -q -c /content/.schu-colab/lm-eval/constraints.txt` of the pinned `lm-eval[hf]`, so pip fails
 rather than change any of them; the third checks that `lm_eval` imports and that no constrained version
 changed, naming torch, torchvision, torchaudio, transformers, tokenizers, safetensors, datasets,
 accelerate, peft, numpy and huggingface_hub first. It downloads no model or dataset (lm-eval downloads a task's dataset when it runs).

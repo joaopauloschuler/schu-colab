@@ -21,8 +21,8 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
 
 - **Name every session yourself** (`new NAME`); every command takes NAME. Nothing picks one for you.
 - **Nothing stops by itself. You stop what you start** (`schu-colab stop NAME`), also after an error.
-- **GPU sessions bill** (`schu-colab list` shows each session's rate). A CPU High-RAM session is cheap;
-  use it for any work that needs no GPU.
+- **GPU sessions bill** (`schu-colab list` shows each session's rate). Use a CPU High-RAM session
+  for any work that needs no GPU.
 - **An L4 is not always free.** On HTTP 503 `new` tries up to 4 times (pauses of 30, 60 and 120 s),
   then fails; try later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
@@ -93,7 +93,7 @@ A job survives a dropped connection; `job status`, `job list`, `job kill` work o
 
 ```bash
 schu-colab keepalive gpu1 --hours 4                  # background; prints the rate and the most units it can cost
-schu-colab keepalive gpu1 --status                   # last line: ok rtt=..., skip-recent, gone, ...
+schu-colab keepalive gpu1 --status                   # running or not, and its last log line (ok rtt=..., gone, ...)
 schu-colab keepalive gpu1 --stop                     # the session keeps running until `stop gpu1`
 ```
 
@@ -118,7 +118,7 @@ schu-colab distill gpu1 evaluate --wait -- --model /content/models/SmolLM2-135M-
 schu-colab distill gpu1 prune --wait -- --model /content/models/SmolLM2-135M-Instruct --data hf:HuggingFaceTB/smol-smoltalk --max-rows 20000 --out /content/students/smol-hub-pruned
 ```
 
-- Give all three scripts the same `--data`, layout and `--max-rows N`: they hold out the same rows, and `train` and `evaluate` refuse a model whose report records another dataset or none: prune it again.
+- Give all three scripts the same `--data`, layout and `--max-rows N`, so they hold out the same rows. `train` and `evaluate` refuse a model whose report records another dataset or none; prune it again.
 - `--choose greedy` drops one layer per round and needs a stop rule: `--max-drops N`, `--max-loss X` or `--max-loss-ratio R`.
 - Qwen3, from `recipes/distill-qwen3-0.6b.yaml`, takes `--template-arg enable_thinking=false` in all three scripts.
 - `recipes/dataset-*.yaml` each download one dataset to `/content/data/`; docs/distill.md lists them and their layouts.

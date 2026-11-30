@@ -145,3 +145,9 @@ def test_every_relative_link_resolves(page: Path) -> None:
         assert linked.exists(), f"{page.name}: {target}"
         if anchor:
             assert anchor in heading_anchors(linked.read_text(encoding="utf-8")), f"{page.name}: {target}"
+
+
+def test_every_command_line_of_the_recipes_page_parses() -> None:
+    lines = command_lines((ROOT / "docs" / "recipes.md").read_text(encoding="utf-8"))
+    assert lines
+    assert_parses(lines)

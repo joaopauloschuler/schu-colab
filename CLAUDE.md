@@ -90,6 +90,8 @@ python3 -m venv .venv
   `tests/test_guide.py`). Each kind of detail has one home: flags and defaults in the command's
   `--help`; agent recipes in `AGENTS.md`; topic guides in `docs/`. A new command adds one row to the
   README's command table; its detail goes to those homes.
+- The README has enforced size limits (`tests/test_guide.py`): do not raise them; move detail to `--help`,
+  `AGENTS.md` or `docs/` instead. `AGENTS.md` repeats only what an agent must act on.
 - Docs describe only what exists. Plans go to `tasklist.md`, history to commit messages. No
   "untested" or "not run" notes, no "it used to be".
 - Write to the user in plain technical language: lead with the result, name the thing (module,
