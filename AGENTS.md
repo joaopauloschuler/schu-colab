@@ -210,9 +210,11 @@ schu-colab replay exp.yaml gpu2 --dry-run            # the steps and warnings; n
 schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay never creates a session
 ```
 
-Command lines may contain secrets: check a saved file before sharing it. In the YAML file every word
-`{name}` is the session; edit it by hand as needed (a job `--id` the session already has must change, and so
-must a `train` `--out` that holds checkpoints there). A `distill ... train --minutes M` is saved as `--steps N` when its step count is
+Command lines may contain secrets: check a saved file before sharing it. A replay file is code: `replay` runs
+every command in it and `push`/`sync` read local files, so replay only files you trust (`--dry-run` lists the
+commands and the local paths they read). In the YAML file the word `{name}` is the session; edit it by hand as
+needed (`replay` refuses a job `--id` the session already has, unless `--new-ids`, and a `train` `--out` that
+holds checkpoints there). `log/blobs` beside the log holds copies of small pushed and synced files and recipes. A `distill ... train --minutes M` is saved as `--steps N` when its step count is
 known. `replay` checks every step first (local files missing: refused; changed, or other hardware: a
 warning), waits for every job, stops at the first failing step and names `--from N` to go on. It does not
 reproduce the environment: the Colab image and its packages, Hub content not pinned to a commit and GPU

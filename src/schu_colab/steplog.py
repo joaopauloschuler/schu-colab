@@ -1,24 +1,25 @@
 """The command log: the schu-colab commands that changed each session, so an experiment can be saved and run again.
 
-One JSON line per command in ``LOG_DIR/<NAME>.jsonl``, appended like the ledger (:func:`schu_colab.ledger.append`:
-one ``write`` under ``flock`` on an ``O_APPEND`` file). Line kinds (``kind``):
+One JSON line per event in ``LOG_DIR/<NAME>.jsonl`` (folder 0700, files 0600), append-only: each line is one
+``write`` on an ``O_APPEND`` file under ``flock``. A command writes a line when it begins and another when it ends,
+so a command that was killed still has its first line. Line kinds (``kind``):
 
-- ``new``: ``schu-colab new`` (``machine``: the ``gpu`` and ``high_mem`` asked for);
-- ``step``: a command that started or changed something on the session (:func:`kind_of`);
-- ``stop``: ``schu-colab stop`` (it ends the run);
-- ``result``: the optimizer steps a ``distill train`` job took, found after the step was written (``of``: its ``id``).
+- ``new``, ``step``, ``stop`` (begin): ``id``, ``time``, ``command`` (such as ``distill train``), ``argv`` (as given),
+  ``name_at`` (the index of the session name in it), ``cwd``, ``run``, ``endpoint`` (the VM last seen under the
+  name), the schu-colab ``version``, ``commit`` and ``dirty``; a ``step`` also what it read here (:func:`inputs`);
+- ``job`` (``of``: a step's id): the job the step started, with the exact command line it runs on the VM
+  (``vm_line``), written as soon as the job is started;
+- ``end`` (``of``): ``ok`` (null: interrupted, with ``interrupted`` saying how), ``seconds``, ``error``, ``exit``,
+  ``job``, ``out``, ``vm_line`` (``run``: the remote line), ``train_steps``; for ``new``, its ``run`` and ``machine``;
+- ``result`` (``of``): what ``log --save`` found later: ``job_state`` and ``job_exit`` of a detached job,
+  ``train_steps``.
 
-``new``, ``step`` and ``stop`` lines hold ``argv`` (the argument list as given), ``name_at`` (the index of the
-session name in it), ``ok``, ``seconds``, ``error``, ``exit`` (``run``), ``command`` (such as ``distill train``),
-``cwd``, and the schu-colab ``version``, ``commit`` and ``dirty`` (when it runs from a git checkout). A ``step`` also
-holds what it read here and what Step 30's export needs (:func:`inputs`): ``files`` (argument word to digest, see
-:mod:`schu_colab.snapshots`), ``contents`` (argument word to relative path to blob), ``vm`` (``setup_script``: the
-blob of the compiled setup script; ``scripts``: the blobs of the shipped VM scripts by path under
-``schu_colab/data/``), ``job`` and ``out`` (a started job and its ``--out``), ``train_steps``.
+:func:`merged` folds the later lines into their begin line. A ``step`` begun without an ``end`` was interrupted.
 
 Runs: a session name can be created more than once. A line's ``run`` is the start time of the ledger's run
-(:func:`schu_colab.ledger.runs`) open for that name when schu-colab created the session; for a session created
-elsewhere, the time of its first logged command, kept until a ``stop`` (in this log or in the ledger).
+(:func:`schu_colab.ledger.runs`) open for the name, unless the VM last seen under the name is another one; for a
+session created elsewhere, the time of its first logged command, kept until a ``stop`` or another VM. The key is
+chosen under the log's lock, so commands that begin at once on a new session share one run.
 
 Recording never makes a command fail: an error while recording is a warning on stderr.
 """
@@ -26,12 +27,15 @@ Recording never makes a command fail: an error while recording is a warning on s
 from __future__ import annotations
 
 import argparse
+import fcntl
 import functools
 import json
+import os
 import posixpath
 import secrets
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +51,10 @@ LOG_DIR = ledger.LEDGER.parent / "log"
 PLACEHOLDER = "{name}"
 #: The commands recorded as steps (``sync`` only towards the VM; ``job`` only ``start`` and ``kill``).
 STEP_COMMANDS = ("setup", "run", "job", "serve", "push", "sync", "distill", "benchmark")
+#: The steps that start a detached job a replay waits for.
+JOB_COMMANDS = ("job start", "distill prune", "distill train", "distill evaluate", "distill benchmark", "benchmark")
+#: How much of a log's end is read to choose a run.
+TAIL_BYTES = 256 * 1024
 #: Prints a train.json's ``steps`` and its modification time.
 TRAIN_STEPS = ("import json, os, sys\np = sys.argv[1]\n"
                "print(json.dumps({'steps': json.load(open(p))['steps'], 'mtime': os.path.getmtime(p)}))")
@@ -105,20 +113,32 @@ def source() -> dict[str, Any]:
     return found
 
 
-def name_index(argv: list[str], name: str) -> int | None:
-    """The index of the session name in ``argv`` (the word the parser takes as NAME)."""
+def name_index(argv: list[str], name: str, parser: argparse.ArgumentParser | None = None) -> int | None:
+    """The index of the session name in ``argv`` (the word the parser takes as NAME); ``argv`` is parsed again only
+    when the name occurs more than once before ``--``."""
     from schu_colab import cli
     own, _ = cli.split_command(argv)
-    for index, word in enumerate(own):
-        if word != name:
-            continue
+    found = [index for index, word in enumerate(own) if word == name]
+    if len(found) == 1:
+        return found[0]
+    for index in found:
         trial = list(argv)
         trial[index] = PLACEHOLDER
         try:
-            if getattr(cli.parse(trial)[1], "name", None) == PLACEHOLDER:
+            if getattr(cli.parse(trial, parser)[1], "name", None) == PLACEHOLDER:
                 return index
         except SchuColabError:
             continue
+    return None
+
+
+def _option(words: list[str], option: str) -> list[str] | None:
+    """The words ``OPTION VALUE`` (or ``OPTION=VALUE``) in ``words``, or None."""
+    for index, word in enumerate(words):
+        if word.startswith(option + "="):
+            return [word]
+        if word == option and index + 1 < len(words):
+            return words[index:index + 2]
     return None
 
 
@@ -128,15 +148,19 @@ def minutes_words(argv: list[str]) -> list[str] | None:
     passed = split_command(argv)[1]
     if any(word == "--steps" or word.startswith("--steps=") for word in passed):
         return None
-    for index, word in enumerate(passed):
-        if word.startswith("--minutes="):
-            return [word]
-        if word == "--minutes" and index + 1 < len(passed):
-            return passed[index:index + 2]
-    return None
+    return _option(passed, "--minutes")
 
 
-# -- runs -------------------------------------------------------------------------------------------
+def out_of(argv: list[str]) -> str | None:
+    """The ``--out`` value after ``--`` (``distill``, ``benchmark``), or None."""
+    from schu_colab.cli import split_command
+    words = _option(split_command(argv)[1], "--out")
+    if words is None:
+        return None
+    return words[1] if len(words) == 2 else words[0].split("=", 1)[1]
+
+
+# -- reading ----------------------------------------------------------------------------------------
 
 def read_lines(name: str) -> list[dict[str, Any]]:
     """Every line of ``name``'s log, oldest first."""
@@ -148,26 +172,80 @@ def names() -> list[str]:
     return sorted(path.stem for path in LOG_DIR.glob("*.jsonl")) if LOG_DIR.is_dir() else []
 
 
+def merged(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The begin lines (``new``, ``step``, ``stop``) with their ``job``, ``end`` and ``result`` lines folded in."""
+    begun: dict[str, dict[str, Any]] = {}
+    order = []
+    for line in lines:
+        kind = line.get("kind")
+        if kind in ("new", "step", "stop") and line.get("id"):
+            begun[line["id"]] = dict(line)
+            order.append(line["id"])
+            if "ok" in line:  # a line written in one piece when the command ended
+                begun[line["id"]]["ended"] = line["time"]
+        elif kind in ("job", "end", "result") and line.get("of") in begun:
+            target = begun[line["of"]]
+            for key, value in line.items():
+                if key not in ("kind", "of", "name", "time"):
+                    target[key] = value
+            if kind == "end":
+                target["ended"] = line.get("time")
+                target.setdefault("ok", None)
+    return [begun[key] for key in order]
+
+
+def state(step: dict[str, Any]) -> str:
+    """``ok``, ``failed``, ``interrupted`` or ``running``: a step whose detached job has ended takes the job's
+    outcome (``ok`` for exit 0, else ``failed``; a lost job ``failed``), even when the command was interrupted after
+    starting it; otherwise the command's own, ``running`` while its job runs."""
+    job_state = step.get("job_state")
+    if job_state == "done":
+        return "ok" if step.get("job_exit") == 0 else "failed"
+    if job_state == "lost":
+        return "failed"
+    if "ended" not in step or step.get("ok") is None:
+        return "interrupted"
+    if not step.get("ok"):
+        return "failed"
+    return "running" if job_state == "running" else "ok"
+
+
+def _endpoint(name: str, events: list[dict[str, Any]]) -> str:
+    """The VM last seen under ``name`` in the ledger (``""`` when unknown)."""
+    return next((str(event["endpoint"]) for event in reversed(events)
+                 if event["name"] == name and event.get("event") in ("new", "seen") and event.get("endpoint")), "")
+
+
 def run_key(name: str, lines: list[dict[str, Any]], events: list[dict[str, Any]], now: datetime) -> str:
-    """The run a command on ``name`` at ``now`` belongs to (see the module docstring)."""
+    """The run a command on ``name`` at ``now`` belongs to (see the module docstring); ``lines``: the log's merged
+    lines (its end is enough)."""
+    endpoint = _endpoint(name, events)
     found = [run for run in ledger.runs(events) if run.name == name]
-    if found and found[-1].stop is None:
+    if found and found[-1].stop is None and found[-1].same_vm(endpoint):
         return ledger.stamp(found[-1].start)
     known = {ledger.stamp(run.start) for run in found}
-    logged = [line for line in lines if line.get("kind") in ("new", "step", "stop") and line.get("run")]
+    logged = [line for line in lines if line.get("run")]
     if logged:
         last = logged[-1]
-        stopped = any(event.get("event") == "stop" and event["name"] == name
-                      and ledger.parse_time(event["time"]) >= ledger.parse_time(last["time"]) for event in events)
-        if last["run"] not in known and last["kind"] != "stop" and not stopped:
+        stopped = last.get("kind") == "stop" or any(
+            event.get("event") == "stop" and event["name"] == name
+            and ledger.parse_time(event["time"]) >= ledger.parse_time(last["time"]) for event in events)
+        same_vm = not endpoint or not last.get("endpoint") or last["endpoint"] == endpoint
+        if last["run"] not in known and not stopped and same_vm:
             return str(last["run"])
     return now.astimezone(timezone.utc).isoformat()  # microseconds: a new run right after a stop gets its own key
 
 
+def current_run(name: str) -> str:
+    """The run a command on ``name`` would join now."""
+    return run_key(name, merged(ledger.recent(log_file(name), TAIL_BYTES)), ledger.read(), ledger.utc_now())
+
+
 @dataclass
 class LogRun:
-    """One run of a session name in the log: its number (1 = oldest), key, created and ended times (ISO; ended None
-    while it may still run), the machine (``hardware``, ``shape``; None when unknown) and its lines."""
+    """One run of a session name in the log: its number (1 = oldest run with a step), key, created and ended times
+    (ISO; ended None while it may still run), the machine (``hardware``, ``shape``; None when unknown) and its
+    merged lines."""
 
     number: int
     key: str
@@ -181,9 +259,10 @@ class LogRun:
         return [line for line in self.lines if line.get("kind") == "step"]
 
     def summary(self) -> dict[str, Any]:
+        states = [state(step) for step in self.steps]
         return {"run": self.number, "key": self.key, "created": self.created, "ended": self.ended,
-                "machine": self.machine, "steps": len(self.steps),
-                "failed": sum(not step.get("ok") for step in self.steps)}
+                "machine": self.machine, "steps": len(states), "failed": states.count("failed"),
+                "interrupted": states.count("interrupted")}
 
 
 def _machine_of_new(line: dict[str, Any]) -> dict[str, str] | None:
@@ -196,22 +275,20 @@ def _machine_of_new(line: dict[str, Any]) -> dict[str, str] | None:
 
 
 def runs(name: str, events: list[dict[str, Any]] | None = None) -> list[LogRun]:
-    """The runs of ``name`` in its log, oldest first, each with its lines (``result`` lines merged into their steps)."""
+    """The runs of ``name`` that hold at least one step, oldest first (a run without steps, such as a session
+    created and stopped, is left out and takes no number)."""
     events = ledger.read() if events is None else events
-    lines = read_lines(name)
-    by_id = {line["id"]: line for line in lines if line.get("kind") == "step" and line.get("id")}
-    for line in lines:
-        if line.get("kind") == "result" and line.get("of") in by_id and line.get("train_steps") is not None:
-            by_id[line["of"]]["train_steps"] = line["train_steps"]
     ledger_runs = {ledger.stamp(run.start): run for run in ledger.runs(events) if run.name == name}
     stops = sorted(ledger.parse_time(event["time"]) for event in events
                    if event.get("event") == "stop" and event["name"] == name)
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for line in lines:
-        if line.get("kind") in ("new", "step", "stop") and line.get("run"):
+    for line in merged(read_lines(name)):
+        if line.get("run"):
             grouped.setdefault(str(line["run"]), []).append(line)
     found = []
     for key, group in grouped.items():
+        if not any(line["kind"] == "step" for line in group):
+            continue
         known = ledger_runs.get(key)
         if known is not None:
             created, machine = ledger.stamp(known.start), {"hardware": known.hardware, "shape": known.shape}
@@ -233,7 +310,7 @@ def pick_run(name: str, number: int | None = None) -> LogRun:
     """Run ``number`` of ``name`` (default the latest); :class:`SchuColabError` when there is none."""
     found = runs(name)
     if not found:
-        raise SchuColabError(f"no commands are logged for {name!r}", "schu-colab log")
+        raise SchuColabError(f"no steps are logged for {name!r}", "schu-colab log")
     if number is None:
         return found[-1]
     if not 1 <= number <= len(found):
@@ -241,23 +318,53 @@ def pick_run(name: str, number: int | None = None) -> LogRun:
     return found[number - 1]
 
 
-# -- recording --------------------------------------------------------------------------------------
+# -- writing ----------------------------------------------------------------------------------------
+
+@functools.lru_cache(maxsize=None)
+def _private_log_folder(folder: Path) -> None:
+    """Make the log folder and give it, its files and ``blobs`` private modes (once per process and folder)."""
+    snapshots.private_folder(folder)
+    snapshots.tighten(folder)
+
+
+def _append(name: str, line: dict[str, Any] | None = None,
+            build: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None) -> None:
+    """Append ``line`` (or ``build(merged end of the log)``, made under the lock) to ``name``'s log as one write."""
+    _private_log_folder(LOG_DIR)
+    path = log_file(name)
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, snapshots.PRIVATE_FILE)
+    try:
+        if os.fstat(descriptor).st_mode & 0o777 != snapshots.PRIVATE_FILE:
+            os.fchmod(descriptor, snapshots.PRIVATE_FILE)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if build is not None:
+            line = build(merged(ledger.recent(path, TAIL_BYTES)))
+        os.write(descriptor, (json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+    finally:
+        os.close(descriptor)  # closing releases the lock
+
+
+def _now() -> str:
+    return ledger.stamp(ledger.utc_now())
+
 
 @dataclass
 class Pending:
-    """A line begun before its command ran."""
+    """A command that began (its begin line is written)."""
 
     line: dict[str, Any]
     args: argparse.Namespace
     began: float
 
 
+#: The logged command running now (set by :func:`begin`, cleared by :func:`finish`).
+ACTIVE: Pending | None = None
+#: The last job a command of this process started (so an interrupted replay can name it).
+LAST_JOB: str | None = None
+
+
 def _warn(error: BaseException) -> None:
     print(f"warning: cannot write the command log: {error}", file=sys.stderr, flush=True)
-
-
-def _current_run(name: str) -> str:
-    return run_key(name, read_lines(name), ledger.read(), ledger.utc_now())
 
 
 def _script_folders(args: argparse.Namespace) -> tuple[str, ...]:
@@ -268,21 +375,25 @@ def _script_folders(args: argparse.Namespace) -> tuple[str, ...]:
 
 def inputs(args: argparse.Namespace) -> dict[str, Any]:
     """What a step reads here: the digests and small contents of its local files and folders (recipes, ``push`` and
-    ``sync`` sources) and the VM-side form that a later export cannot rebuild from the argument list (the compiled
-    setup script, the shipped VM scripts)."""
-    from schu_colab import files, machine_setup, scripts, setupscript
+    ``sync`` sources, without what ``sync`` excludes) and the VM-side form that a later export cannot rebuild from
+    the argument list (the compiled setup script, the shipped VM scripts)."""
+    from schu_colab import files, machine_setup, scripts
     words = {"setup": lambda: args.recipes, "push": lambda: [args.local], "sync": lambda: [args.local_dir]}
+    exclude = [*args.exclude, *args.protect] if args.command == "sync" else []
+    exact = all(snapshots.faithful(pattern) for pattern in exclude)
     found: dict[str, Any] = {}
     budget = [snapshots.STEP_BLOBS]
     for word in words.get(args.command, lambda: [])():
-        digest, kept = snapshots.snapshot(word, blobs_dir(), budget)
+        digest, kept, skipped = snapshots.snapshot(word, blobs_dir() if exact else None, budget, exclude)
         found.setdefault("files", {})[word] = digest
         found.setdefault("contents", {})[word] = kept
+        if skipped:
+            found.setdefault("contents_skipped", {})[word] = skipped
+    if not exact:
+        found["contents_note"] = "no contents kept: an exclude pattern uses escapes or [[:class:]] not followed here"
     if args.command == "setup":
-        nodes = [word for group in args.nodes or [] for word in group.split(",") if word]
         try:
-            recipes = machine_setup.gather(args.recipes, args.preset or [], nodes)
-            script = setupscript.setup_script(recipes, args.only or (), args.force)
+            script = machine_setup.compile_args(args)[1]
         except (OSError, SchuColabError) as error:  # the command itself reports a bad recipe
             found["inputs_error"] = str(getattr(error, "message", error))
         else:
@@ -298,60 +409,110 @@ def inputs(args: argparse.Namespace) -> dict[str, Any]:
     return found
 
 
-def begin(args: argparse.Namespace, argv: list[str]) -> Pending | None:
-    """The line of a command about to run, or None when it is not logged (or cannot be)."""
+def begin(args: argparse.Namespace, argv: list[str], parser: argparse.ArgumentParser | None = None) -> Pending | None:
+    """Write the begin line of a command about to run; None when it is not logged (or cannot be)."""
+    global ACTIVE
+    from schu_colab.sessions import check_name
+    kind = kind_of(args)
+    if kind is None:
+        return None
     try:
-        kind = kind_of(args)
-        if kind is None:
-            return None
-        from schu_colab.sessions import check_name
         check_name(args.name)
-        line: dict[str, Any] = {"kind": kind, "name": args.name, "time": ledger.stamp(ledger.utc_now()),
-                                "id": secrets.token_hex(6), "command": label(args), "argv": list(argv),
-                                "name_at": name_index(list(argv), args.name), "cwd": str(Path.cwd()), **source()}
-        if kind != "new":
-            line["run"] = _current_run(args.name)
+    except SchuColabError:
+        return None  # the command itself refuses the name
+    try:
+        line: dict[str, Any] = {"kind": kind, "name": args.name, "time": _now(), "id": secrets.token_hex(6),
+                                "command": label(args), "argv": list(argv),
+                                "name_at": name_index(list(argv), args.name, parser), "cwd": str(Path.cwd()),
+                                **source()}
         if kind == "step":
             line.update(inputs(args))
-        return Pending(line, args, time.monotonic())
+
+        def build(tail: list[dict[str, Any]]) -> dict[str, Any]:
+            events = ledger.read()
+            endpoint = _endpoint(args.name, events)
+            if endpoint:
+                line["endpoint"] = endpoint
+            if kind != "new":
+                line["run"] = run_key(args.name, tail, events, ledger.utc_now())
+            return line
+
+        _append(args.name, build=build)
     except Exception as error:  # noqa: BLE001 - recording must never fail the command
         _warn(error)
         return None
+    ACTIVE = Pending(line, args, time.monotonic())
+    return ACTIVE
+
+
+def job_started(job_id: str, vm_line: str) -> None:
+    """Note that the running command started job ``job_id`` with ``vm_line`` (called by :func:`schu_colab.jobs.start`
+    as soon as the job runs)."""
+    global LAST_JOB
+    LAST_JOB = job_id
+    pending = ACTIVE
+    if pending is None or pending.line["kind"] != "step" or pending.line["command"] == "setup":
+        return  # setup keeps its compiled script as a blob
+    try:
+        _append(pending.line["name"], {"kind": "job", "name": pending.line["name"], "time": _now(),
+                                       "of": pending.line["id"], "job": job_id, "vm_line": vm_line})
+    except Exception as error:  # noqa: BLE001 - recording must never fail the command
+        _warn(error)
+
+
+def _interruption(error: BaseException) -> str | None:
+    if isinstance(error, KeyboardInterrupt):
+        return "Ctrl-C"
+    return str(error) if type(error).__name__ == "Terminated" else None
 
 
 def finish(pending: Pending | None, result: dict[str, Any] | None, error: BaseException | None) -> None:
-    """Complete and append the line of ``pending`` with the command's ``result`` or ``error``."""
+    """Write the end line of ``pending`` with the command's ``result`` or ``error``."""
+    global ACTIVE
     if pending is None:
         return
+    ACTIVE = None
     try:
         line, args = pending.line, pending.args
-        line["ok"] = error is None and bool(result and result.get("ok"))
-        line["seconds"] = round(time.monotonic() - pending.began, 1)
-        if error is not None:
-            line["error"] = getattr(error, "message", None) or f"{type(error).__name__}: {error}"
         result = result or {}
+        end: dict[str, Any] = {"kind": "end", "name": line["name"], "time": _now(), "of": line["id"],
+                               "ok": error is None and bool(result.get("ok")),
+                               "seconds": round(time.monotonic() - pending.began, 1)}
+        if error is not None:
+            reason = _interruption(error)
+            if reason is not None:
+                end.update(ok=None, interrupted=reason)
+            else:
+                end["error"] = getattr(error, "message", None) or f"{type(error).__name__}: {error}"
         if "exit" in result:
-            line["exit"] = result["exit"]
-        if line["kind"] == "new":
-            line["run"] = _current_run(args.name)
-            line["machine"] = {"gpu": args.gpu, "high_mem": bool(args.high_mem)}
-        if line["kind"] == "step" and args.command in ("job", "distill", "benchmark") and result.get("id"):
-            line["job"] = result["id"]
+            end["exit"] = result["exit"]
+        if line["kind"] == "new" and end["ok"]:
+            end["run"] = current_run(line["name"])
+            end["machine"] = {"gpu": args.gpu, "high_mem": bool(args.high_mem)}
+        if line["command"] in JOB_COMMANDS and result.get("id"):
+            end["job"] = result["id"]
             if "out" in result:
-                line["out"] = result["out"]
-        if (line["ok"] and line["command"] == "distill train" and getattr(args, "wait", False)
+                end["out"] = result["out"]
+        if line["command"] == "run":
+            from schu_colab.ssh import remote_command
+            words = args.passed
+            end["vm_line"] = remote_command(words[0] if len(words) == 1 else words, args.cwd)
+        if (end["ok"] and line["command"] == "distill train" and getattr(args, "wait", False)
                 and minutes_words(line["argv"]) and result.get("out")):
-            steps = fetch_train_steps(args.name, result["out"], result.get("started"), result.get("ended"))
+            steps = fetch_train_steps(line["name"], result["out"], result.get("started"), result.get("ended"))
             if steps is not None:
-                line["train_steps"] = steps
-        ledger.append(line, log_file(args.name), "the command log")
+                end["train_steps"] = steps
+        _append(line["name"], end)
     except Exception as failure:  # noqa: BLE001 - recording must never fail the command
         _warn(failure)
 
 
 def fetch_train_steps(name: str, out: str, started: float | None, ended: float | None) -> int | None:
     """The ``steps`` of ``OUT/train.json`` on the session, when the file was written between ``started`` and
-    ``ended`` (VM epoch seconds, a 2 s margin) — that is, by that job; None otherwise or when it cannot be read."""
+    ``ended`` (VM epoch seconds, a 2 s margin) — that is, by that job; None when either time is unknown, the file
+    is from another time, or it cannot be read."""
+    if started is None or ended is None:
+        return None
     from schu_colab.ssh import Session
     result = Session(name).run(["python3", "-c", TRAIN_STEPS, posixpath.join(out, "train.json")],
                                timeout=FETCH_SECONDS)
@@ -362,35 +523,38 @@ def fetch_train_steps(name: str, out: str, started: float | None, ended: float |
         mtime, steps = float(data["mtime"]), int(data["steps"])
     except (ValueError, KeyError, TypeError):
         return None
-    if started is not None and ended is not None and not started - 2 <= mtime <= ended + 2:
-        return None
-    return steps
+    return steps if started - 2 <= mtime <= ended + 2 else None
 
 
-def find_train_steps(name: str, run: LogRun) -> list[dict[str, Any]]:
-    """For the time-budgeted ``distill train`` steps of ``run`` whose step count is not logged: when ``run`` is the
-    session's current run and the job ended well, read the count from its train.json and log it (a ``result``
-    line). Returns the steps it found a count for. Nothing is read when no step needs it."""
+def refresh(name: str, run: LogRun) -> None:
+    """Before a save, while ``run`` is the session's current run: read the states of its detached jobs whose end is
+    not logged (one call lists them) and the step counts of its time-budgeted ``distill train`` jobs that ended
+    well; log what is found (``result`` lines) and fold it into ``run``. Nothing is asked when nothing is missing
+    or when the run has ended; a session that does not answer leaves things as they are."""
     from schu_colab import jobs
     from schu_colab.ssh import Session
-    wanted = [step for step in run.steps if step.get("ok") and step.get("command") == "distill train"
-              and step.get("train_steps") is None and step.get("job") and step.get("out")
-              and minutes_words(step["argv"])]
-    if not wanted or _current_run(name) != run.key:
-        return []
-    found = []
-    for step in wanted:
-        try:
-            job = jobs.status(Session(name), step["job"])
-            if job.state != "done" or job.exit_code != 0:
-                continue
-            steps = fetch_train_steps(name, step["out"], job.started, job.ended)
-        except SchuColabError:
-            return found  # the session is gone or does not answer: keep --minutes
-        if steps is None:
-            continue
-        step["train_steps"] = steps
-        ledger.append({"kind": "result", "name": name, "time": ledger.stamp(ledger.utc_now()), "run": run.key,
-                       "of": step["id"], "train_steps": steps}, log_file(name), "the command log")
-        found.append(step)
-    return found
+    open_jobs = [step for step in run.steps if step.get("job") and step["command"] in JOB_COMMANDS
+                 and "exit" not in step and step.get("job_state") not in ("done", "lost")]
+    trains = [step for step in run.steps if step["command"] == "distill train" and step.get("job")
+              and step.get("train_steps") is None and minutes_words(step["argv"])]
+    if not (open_jobs or trains) or current_run(name) != run.key:
+        return
+    try:
+        listed = {job.id: job for job in jobs.jobs(Session(name))}
+        for step in {step["id"]: step for step in [*open_jobs, *trains]}.values():
+            job = listed.get(step["job"])
+            found: dict[str, Any] = {}
+            if job is not None and job.state in ("done", "lost") and step.get("job_state") != job.state:
+                found.update(job_state=job.state, job_exit=job.exit_code)
+            if step in trains and job is not None and job.state == "done" and job.exit_code == 0:
+                out = step.get("out") or out_of(step["argv"])
+                steps = fetch_train_steps(name, out, job.started, job.ended) if out else None
+                if steps is not None:
+                    found["train_steps"] = steps
+            if job is not None and job.state == "running":
+                step["job_state"] = "running"
+            if found:
+                step.update(found)
+                _append(name, {"kind": "result", "name": name, "time": _now(), "of": step["id"], **found})
+    except SchuColabError:
+        return  # the session is gone or does not answer: keep what is logged

@@ -86,17 +86,40 @@ def setup(session: Session, recipes: Sequence[Recipe], only: Sequence[str] = (),
           out: Callable[[str], None] | None = None, clock: Callable[[], float] = time.monotonic) -> SetupReport:
     """Apply ``recipes`` (the sections in ``only``, or all) on ``session`` as one detached job, give each
     ``###`` log line to ``out`` as it comes, and return the :class:`SetupReport` when the job has ended."""
+    return run_setup_script(session, recipes, compile_script(recipes, only, force, session.name), out, clock)
+
+
+def compile_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
+                   name: str = "NAME") -> str:
+    """The setup script for ``recipes`` (the sections in ``only``, or all); nothing to set up, an unknown section
+    or a script over :data:`SCRIPT_MAX` bytes raises :class:`SchuColabError` (``name``: the session, for the fix)."""
     if not recipes:
         raise SchuColabError("nothing to set up: give a recipe file or --preset",
-                             f"schu-colab setup {session.name} recipes/example.yaml")
+                             f"schu-colab setup {name} recipes/example.yaml")
     unknown = sorted(set(only) - set(SECTIONS))
     if unknown:
         raise SchuColabError(f"--only {unknown[0]!r} is not a section ({', '.join(SECTIONS)})",
-                             f"schu-colab setup {session.name} RECIPE --only hf")
+                             f"schu-colab setup {name} RECIPE --only hf")
     script = setupscript.setup_script(recipes, only, force)
     if len(script.encode("utf-8")) > SCRIPT_MAX:
         raise SchuColabError(f"the setup script is over {SCRIPT_MAX} bytes; split the recipe",
-                             f"schu-colab setup {session.name} RECIPE --only apt")
+                             f"schu-colab setup {name} RECIPE --only apt")
+    return script
+
+
+def compile_args(args: argparse.Namespace) -> tuple[list[Recipe], str]:
+    """The recipes and the compiled setup script of a parsed ``schu-colab setup`` command (the command, the command
+    log and ``replay``'s checks all use this)."""
+    nodes = [word for group in args.nodes or [] for word in group.split(",") if word]
+    recipes = gather(args.recipes, args.preset or [], nodes)
+    return recipes, compile_script(recipes, args.only or (), args.force, args.name)
+
+
+def run_setup_script(session: Session, recipes: Sequence[Recipe], script: str,
+                     out: Callable[[str], None] | None = None,
+                     clock: Callable[[], float] = time.monotonic) -> SetupReport:
+    """Run the compiled setup ``script`` of ``recipes`` as the job :func:`job_id` (an ended job of that id is removed
+    first) and return the :class:`SetupReport` when it has ended."""
     began = clock()
     name = job_id(recipes)
     jobs.remove(session, name)
@@ -151,10 +174,9 @@ def _print_now(line: str) -> None:
 
 def _run_setup(args: argparse.Namespace) -> dict[str, Any]:
     from schu_colab.ssh import Session
-    recipes = gather(args.recipes, args.preset or [], [word for group in args.nodes or [] for word in group.split(",")
-                                                       if word])
+    recipes, script = compile_args(args)
     session = Session(args.name)
-    report = setup(session, recipes, args.only or (), args.force, session.say if args.json else _print_now)
+    report = run_setup_script(session, recipes, script, session.say if args.json else _print_now)
     return {"command": "setup", "ok": report.ok, **report.as_dict()}
 
 

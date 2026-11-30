@@ -555,31 +555,45 @@ schu-colab replay exp.yaml gpu2 --dry-run          # the steps and warnings; not
 schu-colab replay exp.yaml gpu2 [--from N]         # run the steps on gpu2, which must exist
 ```
 
-schu-colab logs the commands that change a session, one JSON line each, in
-`~/.local/share/schu-colab/log/NAME.jsonl` beside the ledger: `new`, `setup`, `run`, `job start`, `job kill`,
-`serve`, `push`, `sync` (towards the VM), `distill` and `benchmark` (not their `-- --help`), and `stop`, which
-ends a run. A run is one life of the name: from `new` to `stop` for a session schu-colab created, otherwise
-from the first logged command to a `stop`. Each line holds the time, the argument list as given, whether it
-succeeded, its seconds, and the schu-colab version and git commit. A step that reads local files (recipes,
-`push` and `sync` sources) records their SHA-256 (files and folders up to 256 MiB; larger ones by names and
-sizes); files up to 1 MiB, the compiled setup script and the shipped VM scripts of `distill` and `benchmark`
-are kept by hash in `log/blobs/`. A command that cannot be logged still runs; a warning says so.
+schu-colab logs the commands that change a session in `~/.local/share/schu-colab/log/NAME.jsonl` beside the
+ledger (folder mode 0700, files 0600): `new`, `setup`, `run`, `job start`, `job kill`, `serve`, `push`, `sync`
+(towards the VM), `distill` and `benchmark` (not their `-- --help`), and `stop`, which ends a run. A run is one
+life of the name: from `new` to `stop` for a session schu-colab created, otherwise from the first logged
+command to a `stop` or to another VM under the name; runs without steps are not listed or numbered. A command
+writes a line when it begins (time, the argument list as given, `cwd`, the schu-colab version and git commit,
+the local files it reads) and one when it ends (ok, seconds, the job it started and the command line it ran on
+the VM); one with no end line, or ended by Ctrl-C, SIGTERM or SIGHUP, is interrupted. Local files a step reads
+(recipes, `push` and `sync` sources without the `--exclude` and `--protect` paths) are recorded by SHA-256
+(up to 256 MiB; larger ones by names and sizes). `log/blobs/` holds copies of the small pushed and synced
+files and recipes (up to 1 MiB each), the compiled setup scripts and the shipped VM scripts of `distill` and
+`benchmark`. The log folder only grows; it may be deleted. A command that cannot be logged still runs; a
+warning says so.
 
-`--save` writes the steps that succeeded (`--failed` keeps the others; `job kill` is left out) and refuses an
-existing file unless `--force`. A `distill ... train` with `--minutes M` saves as `--steps N` when its step
-count is known: read from its `train.json` when it ran with `--wait`, or at `--save` while the session's run
-goes on. Command lines may contain secrets: check the file before sharing it. The YAML file holds the format
+`log NAME` numbers the steps of a run ("log step N"); a saved file numbers its own steps from 1, which is what
+`replay --from N` takes. `--save` (mode 0600; a `.sh` file 0700) leaves out failed steps, a detached job that
+ended with another exit code, and steps interrupted before they started a job (`--failed` keeps them; `job
+kill` is always left out), and refuses an existing file unless `--force`. While the run goes on, `--save` asks
+the session for the jobs whose end is not logged. A `distill ... train` with `--minutes M` saves as `--steps N`
+when its step count is known: read from its `train.json` when it ran with `--wait`, or at `--save` while the
+run goes on. Command lines may contain secrets: check the file before sharing it. The YAML file holds the format
 number (`schu_colab_replay: 1`), the recorded machine (hardware, shape), the schu-colab commit, and the steps:
-each `command` is the argument list with `{name}` in place of the session name, with `files` (path to digest)
-and `replay_with` (the `--steps` substitution) where they apply. It can be edited by hand. The shell file runs
-the same commands with `bash FILE NAME`, waiting for each job, without any checks.
+each `command` is the argument list with `{name}` in place of the session name (a literal `{name}` is saved as
+`{{name}}`), with `files` (path to digest) and `replay_with` (the `--steps` substitution) where they apply. It
+can be edited by hand. The shell file runs the same commands with `bash FILE NAME`, waiting for each job,
+without any checks.
+
+A replay file is code: `replay` runs every command in it, and `push` and `sync` read local files. Replay only
+files you trust; `--dry-run` lists what would run and the local paths each step reads.
 
 `replay` never creates a session: a NAME that `colab sessions` does not list is refused, naming the `new`
-command for the recorded machine. Before the first step it checks every step's command, the local files
-(missing: refused; changed: a warning), the hardware (different: a warning) and the job ids given with
-`--id` (one the session already has: refused). The steps run in order through the same commands, so they
-are logged; `distill` and `benchmark` get `--wait` and a `job start` is waited for, so every job ends before
-the next step. The first failing step stops the replay, and its error gives `--from N` to go on from there.
+command for the recorded machine. Before the first step it checks every step's command and recipes, the local
+files (missing: refused; changed: a warning), the hardware (different: a warning), job ids given twice, and in
+one call to the session: job ids it already has, `distill train --out` folders holding checkpoints (without
+`--resume`) and `serve` names of ended jobs (refused; a running one is a warning). `--new-ids` drops the `--id`
+of every job step (words inside remote commands that name a job id stay as they are). The steps run in order
+through the same commands, so they are logged; `distill` and `benchmark` get `--wait` and a `job start` is
+waited for, so every job ends before the next step. The first failing step stops the replay (`ok: false`, with
+the results so far) and gives `--from N` to go on from there; Ctrl-C names the job that goes on running.
 Relative paths are read from the folder `replay` runs in.
 
 A replay runs the same commands; it does not reproduce the environment. The Colab image and its packages

@@ -339,9 +339,11 @@ def start(session: Session, command: str | Sequence[str], cwd: str | None = None
     an id whose job still runs returns that job (so a retried start is safe); another command under
     a taken id raises :class:`SchuColabError`.
     """
+    from schu_colab import steplog  # the command log notes the job as soon as it runs
     job_id = check_id(job_id) if job_id else new_id()
-    run_script(session, start_script(job_id, command_line(command), JOBS_DIR, files), f"starting job {job_id}",
-               cwd or DEFAULT_CWD)
+    line = command_line(command)
+    run_script(session, start_script(job_id, line, JOBS_DIR, files), f"starting job {job_id}", cwd or DEFAULT_CWD)
+    steplog.job_started(job_id, line)
     return status(session, job_id)
 
 
