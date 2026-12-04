@@ -54,8 +54,8 @@ schu-colab cost gpu1
 | `cost [NAME]` | hours and compute units per session, the total and the balance |
 | `run NAME -- COMMAND` | runs a command over SSH (or `colab exec` when SSH is refused) and exits with its exit code |
 | `ssh NAME` | prints the ssh command line for NAME; `--reset` ends stuck SSH connections |
-| `push NAME LOCAL [REMOTE]` | copies a file or folder to the VM |
-| `pull NAME REMOTE [LOCAL]` | copies a file or folder from the VM |
+| `push NAME LOCAL [REMOTE]` | copies a file or folder to the VM (rsync, or `colab upload` when SSH is refused) |
+| `pull NAME REMOTE [LOCAL]` | copies a file or folder from the VM (rsync, or `colab download`) |
 | `sync NAME LOCAL_DIR REMOTE_DIR` | sends what changed, or copies back with `--back` |
 | `job start\|status\|list\|logs\|wait\|kill NAME` | detached jobs that survive a dropped connection |
 | `serve NAME --port PORT -- COMMAND` | starts a server as a job and waits until its port answers |

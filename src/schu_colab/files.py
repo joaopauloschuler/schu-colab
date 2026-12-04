@@ -1,5 +1,8 @@
 """Files to and from a Colab VM: ``push``, ``pull`` and ``sync``, all ``rsync`` over the session's SSH master.
 
+The commands choose the route as ``run`` does (:mod:`schu_colab.routes`); over the kernel route
+:mod:`schu_colab.kernel_files` copies instead, keeping what this module promises where it can.
+
 - **Transport**: rsync's ``-e`` is :meth:`schu_colab.ssh.Session.ssh_args` with ``ControlMaster=no``
   (so it only goes through the master, never opening a ``colab ssh`` of its own). ``-s``
   (``--protect-args``) sends the paths inside rsync's protocol, so a remote path with spaces or
@@ -28,6 +31,7 @@ import json
 import posixpath
 import re
 import shlex
+import sys
 import time
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -103,7 +107,8 @@ class Checksum:
 @dataclass
 class Transfer:
     """One ``push``/``pull``/``sync``: ``direction`` (``up`` to the VM, ``down`` from it), what moved
-    (path -> bytes), what was deleted there, how long, and the SHA-256 check (None when not asked)."""
+    (path -> bytes), what was deleted there, how long, the SHA-256 check (None when not asked) and the ``route``
+    (``ssh``: rsync here; ``kernel``: :mod:`schu_colab.kernel_files`)."""
 
     command: str
     direction: str
@@ -115,6 +120,7 @@ class Transfer:
     deleted: list[str] = field(default_factory=list)
     seconds: float = 0.0
     checksum: Checksum | None = None
+    route: str = "ssh"
 
     @property
     def bytes(self) -> int:
@@ -132,7 +138,8 @@ class Transfer:
         return {"command": self.command, "ok": self.ok, "direction": self.direction, "session": self.session,
                 "source": self.source, "target": self.target, "kind": self.kind, "files": len(self.files),
                 "bytes": self.bytes, "seconds": self.seconds, "mb_per_s": self.mb_per_s, "moved": sorted(self.files),
-                "deleted": self.deleted, "sha256": self.checksum.as_dict() if self.checksum else None}
+                "deleted": self.deleted, "sha256": self.checksum.as_dict() if self.checksum else None,
+                "route": self.route}
 
 
 # -- command lines ----------------------------------------------------------------------------------
@@ -368,6 +375,16 @@ def pull(session: Session, remote: str, local: str | Path | None = None, sha256:
     return transfer
 
 
+def refuse_sync_options(back: bool, delete: bool, protect: Sequence[str]) -> None:
+    """Raise :class:`SchuColabError` for ``--back`` with ``--delete`` or ``--protect`` (on every route)."""
+    if back and delete:
+        raise SchuColabError("--delete works only towards the VM; --back never deletes here",
+                             "schu-colab sync NAME LOCAL_DIR REMOTE_DIR --back")
+    if back and protect:
+        raise SchuColabError("--protect guards files on the VM; --back writes only here (use --exclude)",
+                             "schu-colab sync NAME LOCAL_DIR REMOTE_DIR --back --exclude PATTERN")
+
+
 def sync(session: Session, local_dir: str | Path, remote_dir: str, delete: bool = False,
          protect: Sequence[str] = (), exclude: Sequence[str] = (), back: bool = False,
          sha256: bool = False) -> Transfer:
@@ -379,12 +396,7 @@ def sync(session: Session, local_dir: str | Path, remote_dir: str, delete: bool 
     deletes nothing here; it takes neither ``delete`` nor ``protect``. ``sha256`` compares the files
     moved by SHA-256 afterwards.
     """
-    if back and delete:
-        raise SchuColabError("--delete works only towards the VM; --back never deletes here",
-                             "schu-colab sync NAME LOCAL_DIR REMOTE_DIR --back")
-    if back and protect:
-        raise SchuColabError("--protect guards files on the VM; --back writes only here (use --exclude)",
-                             "schu-colab sync NAME LOCAL_DIR REMOTE_DIR --back --exclude PATTERN")
+    refuse_sync_options(back, delete, protect)
     local = Path(local_dir).expanduser().absolute()
     remote = remote_path(remote_dir).rstrip("/") or "/"
     if not back and not local.is_dir():
@@ -417,7 +429,8 @@ def render(result: dict[str, Any]) -> str:
     source, target = (result["source"], vm + result["target"]) if result["direction"] == "up" else \
         (vm + result["source"], result["target"])
     line = (f"{verb} {result['files']} file(s), {result['bytes'] / 1e6:.1f} MB in {result['seconds']:.1f} s "
-            f"({result['mb_per_s']:.2f} MB/s): {source} -> {target}")
+            f"({result['mb_per_s']:.2f} MB/s): {source} -> {target}"
+            + (" (kernel route)" if result.get("route") == "kernel" else ""))
     if result["deleted"]:
         line += f"; deleted {len(result['deleted'])}: {', '.join(result['deleted'][:5])}"
     check = result["sha256"]
@@ -428,40 +441,63 @@ def render(result: dict[str, Any]) -> str:
     return line
 
 
+def _route(args: argparse.Namespace) -> tuple[Any, Any]:
+    """The session over the chosen route and the module that copies over it: this one (rsync over SSH) or
+    :mod:`schu_colab.kernel_files`."""
+    from schu_colab import kernel_files  # it imports this module
+    from schu_colab.routes import open_session  # routes imports ssh, which imports this module
+    session = open_session(args.name, args.route)
+    return session, kernel_files if session.route == "kernel" else sys.modules[__name__]
+
+
 def _run_push(args: argparse.Namespace) -> dict[str, Any]:
-    return push(Session(args.name), args.local, args.remote, args.sha256).as_dict()
+    session, way = _route(args)
+    return way.push(session, args.local, args.remote, args.sha256).as_dict()
 
 
 def _run_pull(args: argparse.Namespace) -> dict[str, Any]:
-    return pull(Session(args.name), args.remote, args.local, args.sha256).as_dict()
+    session, way = _route(args)
+    return way.pull(session, args.remote, args.local, args.sha256).as_dict()
 
 
 def _run_sync(args: argparse.Namespace) -> dict[str, Any]:
-    return sync(Session(args.name), args.local_dir, args.remote_dir, args.delete, args.protect, args.exclude,
-                args.back, args.sha256).as_dict()
+    session, way = _route(args)
+    return way.sync(session, args.local_dir, args.remote_dir, args.delete, args.protect, args.exclude, args.back,
+                    args.sha256).as_dict()
 
 
 _SHA_HELP = "compare every file by SHA-256 after the copy (default: on for a file, off for a folder); a mismatch exits 1"
 
 
+_KERNEL_HELP = (" When Colab refuses SSH with HTTP 403 (or with --route kernel), the copy goes through colab exec, "
+                "colab upload and colab download instead (the kernel route, said on stderr; --json: route): files are "
+                "compared by SHA-256 computed on both computers, and the new and changed ones travel in one "
+                "gzip-compressed tar archive in parts of 32 MiB, checked by SHA-256 and unpacked by a detached "
+                "command; no archive is left on either computer.")
+
+
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab push``, ``pull`` and ``sync``."""
+    from schu_colab.routes import add_route_option  # routes imports ssh, which imports this module
     push_parser = subparsers.add_parser(
-        "push", parents=[parent], help="copy a local file or folder to a session (rsync over SSH)",
+        "push", parents=[parent], help="copy a local file or folder to a session (rsync over SSH, or colab upload)",
         description="Copy LOCAL (a file or a folder) to REMOTE on the session NAME (default /content/<basename>; "
                     "a relative REMOTE is under /content). A folder's contents land in REMOTE; a file lands at "
-                    "REMOTE, or inside it when REMOTE is a folder. Unchanged files are not sent again.")
+                    "REMOTE, or inside it when REMOTE is a folder. Unchanged files are not sent again." + _KERNEL_HELP)
     push_parser.add_argument("name", metavar="NAME")
+    add_route_option(push_parser)
     push_parser.add_argument("local", metavar="LOCAL")
     push_parser.add_argument("remote", metavar="REMOTE", nargs="?")
     push_parser.add_argument("--sha256", action=argparse.BooleanOptionalAction, default=None, help=_SHA_HELP)
     push_parser.set_defaults(handler=_run_push, render=render)
     pull_parser = subparsers.add_parser(
-        "pull", parents=[parent], help="copy a file or folder from a session here (rsync over SSH)",
+        "pull", parents=[parent], help="copy a file or folder from a session here (rsync over SSH, or colab download)",
         description="Copy REMOTE (a file or a folder on the session NAME; relative to /content) to LOCAL "
                     "(default ./<basename>). A folder's contents land in LOCAL; a file lands at LOCAL, or inside "
-                    "it when LOCAL is a folder.")
+                    "it when LOCAL is a folder." + _KERNEL_HELP + " There a symlink that points outside REMOTE is "
+                    "refused and nothing is unpacked.")
     pull_parser.add_argument("name", metavar="NAME")
+    add_route_option(pull_parser)
     pull_parser.add_argument("remote", metavar="REMOTE")
     pull_parser.add_argument("local", metavar="LOCAL", nargs="?")
     pull_parser.add_argument("--sha256", action=argparse.BooleanOptionalAction, default=None, help=_SHA_HELP)
@@ -471,8 +507,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
         description="Make REMOTE_DIR on the session NAME match LOCAL_DIR: new and changed files are sent; "
                     "nothing is deleted there unless --delete. --protect PATTERN files are never deleted or "
                     "overwritten there. --back copies REMOTE_DIR here instead, keeping newer local files. "
-                    "Patterns are rsync patterns ('keep/**', '*.ckpt', '/top-only').")
+                    "Patterns are rsync patterns ('keep/**', '*.ckpt', '/top-only')." + _KERNEL_HELP +
+                    " There patterns with escapes (\\) or character classes ([[:digit:]]) are refused.")
     sync_parser.add_argument("name", metavar="NAME")
+    add_route_option(sync_parser)
     sync_parser.add_argument("local_dir", metavar="LOCAL_DIR")
     sync_parser.add_argument("remote_dir", metavar="REMOTE_DIR")
     sync_parser.add_argument("--delete", action="store_true", help="delete there what is gone here")

@@ -14,6 +14,10 @@ purpose (:mod:`schu_colab.routes`). The API, from the bottom up:
   the call hung and was killed at its limit) the cell is sent again after a pause here, up to :data:`CELL_TRIES`
   calls. The kernel runs cells one after another, so a repeat runs after the first try ended: every cell must be
   safe to run twice. The cell runs in a namespace of its own (it binds no name in the notebook).
+- :func:`copy_file` -- one ``colab upload`` or ``colab download`` call (the Jupyter contents API over HTTP, not a
+  cell), under the same lock and a local time limit, repeated like a cell when it fails. The colab CLI 0.8.0 reads
+  the whole file into memory and sends it base64-encoded in one request, so callers send large data in parts
+  (:mod:`schu_colab.kernel_files`); each call appends one short line (no content) to the history file below.
 - :func:`run_snippet` -- a shell line that is safe to run twice, in one cell (``bash -c`` in a process group of its
   own, killed at its time limit); returns its exit code, stdout and stderr (as JSON text, not base64: the colab CLI
   appends every cell's code and output to its history file on this computer, ``~/.config/colab-cli/history/NAME.jsonl``,
@@ -68,6 +72,9 @@ IDLE_SLACK = 30.0
 STARTUP_SECONDS = 90.0
 #: The time limit of the shell line of one snippet cell (start, status, log read, kill).
 SNIPPET_SECONDS = 60.0
+#: The local time limit of one ``colab upload`` or ``colab download`` call (one part of an archive: at least
+#: 37 KB/s for a part of :data:`schu_colab.kernel_files.PART_BYTES`).
+COPY_SECONDS = 900.0
 #: The pauses between log reads of :func:`follow`: the first, the growth factor while nothing new arrives, the most.
 FOLLOW_PAUSE = 1.0
 FOLLOW_GROWTH = 1.5
@@ -218,6 +225,39 @@ def exec_cell(name: str, code: str, seconds: float, say: Say = _say_on_stderr,
                 say(f"a colab exec cell on {name} did not complete ({reason}); trying again in {pause:g} s")
                 sleep(pause)
     raise SchuColabError(f"the kernel of {name} did not complete a cell in {CELL_TRIES} colab exec calls "
+                         f"(last: {reason})", f"schu-colab status {name}")
+
+
+# -- whole files --------------------------------------------------------------------------------------
+
+def copy_file(name: str, verb: str, source: str, target: str, seconds: float = COPY_SECONDS,
+              say: Say = _say_on_stderr, sleep: Callable[[float], None] = time.sleep) -> None:
+    """Copy one file with ``colab upload -s NAME SOURCE TARGET`` (``verb`` ``upload``: a local file to the VM) or
+    ``colab download -s NAME SOURCE TARGET`` (``download``: a VM file here). Each try holds :func:`session_lock` and is
+    cut after ``seconds``; a try that fails is repeated after a pause, up to :data:`CELL_TRIES` tries (a copy writes
+    the whole target again). Raises :class:`SchuColabError` when the session is gone (kind :data:`GONE`), the VM file
+    is missing, or no try completed."""
+    colab = sessions.colab_program()
+    done = {"upload": "[colab] Uploaded", "download": "[colab] Downloaded"}[verb]
+    reason = ""
+    for attempt in range(CELL_TRIES):
+        with session_lock(name, say=say):
+            result = run_command([colab, verb, "-s", name, source, target], seconds)
+        if result.returncode == 0 and done in result.output:
+            ledger.record_seen({name: ""})
+            return
+        if f"Session '{name}' not found" in result.output:
+            raise SchuColabError(f"colab {verb} says there is no session {name}: {last_line(result.output)}",
+                                 "schu-colab list", kind=GONE)
+        if "File or directory not found" in result.output:
+            raise SchuColabError(f"colab {verb} of {source} to {target} on {name} found no such file or folder on "
+                                 f"the VM: {last_line(result.output)}", f"schu-colab doctor {name}")
+        reason = f"exit {result.returncode}: {last_line(result.output) or 'no output'}"
+        if attempt + 1 < CELL_TRIES:
+            pause = RETRY_PAUSES[min(attempt, len(RETRY_PAUSES) - 1)]
+            say(f"colab {verb} of {source} on {name} did not complete ({reason}); trying again in {pause:g} s")
+            sleep(pause)
+    raise SchuColabError(f"colab {verb} of {source} to {target} on {name} failed {CELL_TRIES} times "
                          f"(last: {reason})", f"schu-colab status {name}")
 
 

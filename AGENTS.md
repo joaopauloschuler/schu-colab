@@ -38,8 +38,9 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   the leftovers on the local computer, then reconnects. A `run`, `push`, `pull` or `sync` in flight starts its
   call again from the start; port forwards end; detached jobs and services keep running.
 - **SSH refused with "Forbidden (HTTP 403)"** (seen on new L4 and CPU sessions since 2026-12-03; cause
-  unknown): `ssh NAME --reset` does not help. `run` and `job` then go through `colab exec` by themselves (the
-  kernel route; stderr says `route: kernel`, `--json` has `route`); `--route kernel` (or
+  unknown): `ssh NAME --reset` does not help. `run`, `job`, `push`, `pull` and `sync` then go through
+  `colab exec`, `colab upload` and `colab download` by themselves (the kernel route; stderr says `route: kernel`,
+  `--json` has `route`); `--route kernel` (or
   `SCHU_COLAB_ROUTE=kernel`) picks it on purpose. A `run` there starts detached on the VM and its output
   (stdout and stderr together) arrives in pieces; after `--timeout` or Ctrl-C it goes on running there, and the
   note on stderr names its id: `schu-colab job kill NAME RUN_ID` stops it, `job logs NAME RUN_ID` reads it. A new
@@ -49,8 +50,10 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   the lock. The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
   this computer, with no limit and no switch to turn it off: each cell adds 2 to 4 KB, and a log read adds about
   1.3 times its gzip-compressed size (a 1 MB training log about 0.3 MB). schu-colab never deletes that file.
-  `push`, `pull`, `sync`, `setup`, `serve`, `forward` and `replay` still need SSH;
-  `colab upload -s NAME LOCAL REMOTE` and `colab download -s NAME REMOTE LOCAL` copy single files.
+  `push`, `pull` and `sync` there compare SHA-256 computed on both computers and copy only new and changed files,
+  in one archive sent in parts of 32 MiB, checked by SHA-256 and deleted on both computers afterwards; `pull`
+  refuses a symlink that points outside the folder it copies, and `sync` refuses patterns with `\` or
+  `[[:class:]]` (each an error with its `next:`). `setup`, `serve`, `forward` and `replay` still need SSH.
 
 ## Recipes
 

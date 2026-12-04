@@ -18,15 +18,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import secrets
 import stat
 from collections.abc import Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
 from schu_colab.files import SINGLE, local_hashes
+from schu_colab.packing import excluded
 
 #: Files and folders larger than this are digested by sizes only.
 HASH_CAP = 256 * 1024 * 1024
@@ -45,63 +44,6 @@ def _sha(data: bytes) -> str:
 
 def _map_digest(kind: str, table: dict[str, object]) -> str:
     return f"{kind}:{_sha(json.dumps(table, sort_keys=True, separators=(',', ':')).encode('utf-8'))}"
-
-
-def faithful(pattern: str) -> bool:
-    """Whether :func:`excluded` matches ``pattern`` as rsync does (escapes and character classes such as
-    ``[[:digit:]]`` are not followed)."""
-    return "\\" not in pattern and "[[:" not in pattern
-
-
-@lru_cache(maxsize=256)
-def _rule(pattern: str) -> tuple[re.Pattern[str], bool, bool, bool]:
-    """``pattern`` as (regex, directories only, anchored at the top, matched against the whole path)."""
-    if pattern.endswith("/***"):
-        pattern = pattern[:-4]  # the folder and everything in it: leaving the folder out does that
-    dir_only = pattern.endswith("/")
-    pattern = pattern.rstrip("/") or "/"
-    anchored = pattern.startswith("/")
-    pattern = pattern.lstrip("/")
-    whole = "/" in pattern or "**" in pattern
-    regex, index = "", 0
-    while index < len(pattern):
-        char = pattern[index]
-        if pattern.startswith("**", index):
-            regex, index = regex + ".*", index + 2
-        elif char == "*":
-            regex, index = regex + "[^/]*", index + 1
-        elif char == "?":
-            regex, index = regex + "[^/]", index + 1
-        elif char == "[" and "]" in pattern[index + 2:]:
-            end = pattern.index("]", index + 2)
-            body = pattern[index + 1:end].replace("[", "\\[")
-            regex, index = regex + "[" + ("^" + body[1:] if body.startswith("!") else body) + "]", end + 1
-        else:
-            regex, index = regex + re.escape(char), index + 1
-    return re.compile(regex), dir_only, anchored, whole
-
-
-def _matches(pattern: str, path: str, is_dir: bool) -> bool:
-    regex, dir_only, anchored, whole = _rule(pattern)
-    if dir_only and not is_dir:
-        return False
-    if anchored:
-        return regex.fullmatch(path) is not None
-    if not whole:
-        return regex.fullmatch(path.rsplit("/", 1)[-1]) is not None
-    parts = path.split("/")
-    return any(regex.fullmatch("/".join(parts[start:])) for start in range(len(parts)))
-
-
-def excluded(rel: str, patterns: Sequence[str]) -> bool:
-    """Whether the file ``rel`` (a path relative to the folder sent) is left out by the rsync exclude ``patterns``:
-    the file itself or one of its folders matches."""
-    parts = rel.split("/")
-    for depth in range(1, len(parts) + 1):
-        path = "/".join(parts[:depth])
-        if any(_matches(pattern, path, depth < len(parts)) for pattern in patterns):
-            return True
-    return False
 
 
 def _files(path: Path, exclude: Sequence[str]) -> dict[str, int]:

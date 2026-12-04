@@ -1,17 +1,15 @@
 """The kernel route: cells, the lock, repeats, detached commands, ``run`` and ``job`` through ``colab exec``, and
-the route choice. A fake ``colab exec`` runs each cell with this computer's Python (so the VM-side scripts run for
-real, against ``tmp_path``)."""
+the route choice. The fake ``colab exec`` of ``tests/conftest.py`` (fixture ``local``) runs each cell with this computer's Python
+(so the VM-side scripts run for real, against ``tmp_path``)."""
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -19,52 +17,8 @@ from schu_colab import cli, jobs, kernel, routes, ssh
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult
 
-
-class LocalKernel:
-    """A fake ``colab exec``: runs the cell file with this Python. ``drop`` lists tries (counted from 0) whose
-    answer is lost after the cell ran; ``calls`` counts calls, ``overlaps`` calls that ran while another did."""
-
-    def __init__(self) -> None:
-        self.calls = 0
-        self.drop: set[int] = set()
-        self.running = 0
-        self.overlaps = 0
-        self.args: list[list[str]] = []
-        self.printed: list[int] = []
-        self.guard = threading.Lock()
-
-    def run_command(self, args: list[str], timeout_seconds: float) -> CommandResult:
-        assert args[1:3] == ["exec", "-s"] and "--timeout" in args
-        self.args.append(args)
-        with self.guard:
-            call = self.calls
-            self.calls += 1
-            self.running += 1
-            self.overlaps += self.running > 1
-        try:
-            done = subprocess.run([sys.executable, args[args.index("-f") + 1]], capture_output=True, text=True,
-                                  timeout=timeout_seconds, check=False)
-        finally:
-            with self.guard:
-                self.running -= 1
-        if call in self.drop:
-            return CommandResult(1, "RuntimeError: Connection was lost\n")
-        self.printed.append(len(done.stdout + done.stderr))  # what the colab CLI would copy into its history file
-        return CommandResult(done.returncode, done.stdout + done.stderr)
-
-
-@pytest.fixture
-def local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalKernel:
-    fake = LocalKernel()
-    monkeypatch.setattr(kernel, "run_command", fake.run_command)
-    monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
-    monkeypatch.setattr(kernel.sessions, "session_status", lambda name: None)
-    monkeypatch.setattr(jobs, "RUNS_DIR", str(tmp_path / "runs"))
-    monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
-    monkeypatch.setattr(kernel, "DEFAULT_CWD", str(tmp_path))
-    monkeypatch.setattr(jobs, "DEFAULT_CWD", str(tmp_path))
-    monkeypatch.setattr(kernel, "FOLLOW_MAX_PAUSE", 0.2)
-    return fake
+if TYPE_CHECKING:
+    from conftest import LocalKernel
 
 
 def _no_pause(seconds: float) -> None:

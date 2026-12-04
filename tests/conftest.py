@@ -16,13 +16,18 @@ from __future__ import annotations
 import ipaddress
 import os
 import shlex
+import shutil
 import socket
 import subprocess
+import sys
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from schu_colab.process import CommandResult
 
 #: The programs no test may start.
 GUARDED_PROGRAMS = frozenset({"colab", "ssh", "scp", "rsync", "ssh-keygen"})
@@ -172,3 +177,73 @@ def fake_vm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(scripts, "check_args", check_args)
     return calls
+
+
+class LocalKernel:
+    """A fake ``colab exec``, ``colab upload`` and ``colab download``: runs the cell file with this Python, and copies
+    a file as a local copy (the VM's paths are paths on this computer). ``drop`` lists calls (counted from 0) whose
+    answer is lost after the cell ran or the copy failed; ``calls`` counts calls, ``overlaps`` calls that ran while
+    another did, ``copies`` the upload and download calls, ``code_sizes`` the bytes of each cell's code."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.drop: set[int] = set()
+        self.running = 0
+        self.overlaps = 0
+        self.args: list[list[str]] = []
+        self.printed: list[int] = []
+        self.copies: list[list[str]] = []
+        self.code_sizes: list[int] = []
+        self.guard = threading.Lock()
+
+    def _copy(self, args: list[str]) -> CommandResult:
+        verb, source, target = args[1], args[4], args[5]
+        word = "Upload" if verb == "upload" else "Download"
+        self.copies.append(args)
+        if not Path(source).is_file() or not Path(target).parent.is_dir():
+            return CommandResult(1, f"[colab] {word} failed: File or directory not found: {source}\n")
+        shutil.copyfile(source, target)
+        return CommandResult(0, f"[colab] {word}ed '{source}' to '{target}'\n")
+
+    def run_command(self, args: list[str], timeout_seconds: float) -> CommandResult:
+        assert args[1] in ("upload", "download") or (args[1:3] == ["exec", "-s"] and "--timeout" in args)
+        self.args.append(args)
+        with self.guard:
+            call = self.calls
+            self.calls += 1
+            self.running += 1
+            self.overlaps += self.running > 1
+        try:
+            if args[1] != "exec":
+                copied = self._copy(args)
+                return CommandResult(1, "[colab] Upload failed: Connection reset\n") if call in self.drop else copied
+            self.code_sizes.append(Path(args[args.index("-f") + 1]).stat().st_size)  # also copied into the history file
+            done = subprocess.run([sys.executable, args[args.index("-f") + 1]], capture_output=True, text=True,
+                                  timeout=timeout_seconds, check=False)
+        finally:
+            with self.guard:
+                self.running -= 1
+        if call in self.drop:
+            return CommandResult(1, "RuntimeError: Connection was lost\n")
+        self.printed.append(len(done.stdout + done.stderr))  # what the colab CLI would copy into its history file
+        return CommandResult(done.returncode, done.stdout + done.stderr)
+
+
+@pytest.fixture
+def local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalKernel:
+    """The kernel route against :class:`LocalKernel`: jobs, runs and transfers keep their VM folders in ``tmp_path``."""
+    from schu_colab import jobs, kernel, kernel_files
+
+    fake = LocalKernel()
+    monkeypatch.setattr(kernel, "run_command", fake.run_command)
+    monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
+    monkeypatch.setattr(kernel.sessions, "session_status", lambda name: None)
+    monkeypatch.setattr(jobs, "RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setattr(kernel, "DEFAULT_CWD", str(tmp_path))
+    monkeypatch.setattr(jobs, "DEFAULT_CWD", str(tmp_path))
+    monkeypatch.setattr(kernel, "FOLLOW_MAX_PAUSE", 0.2)
+    monkeypatch.setattr(kernel_files, "XFER_DIR", str(tmp_path / "vm-xfer"))
+    monkeypatch.setattr(kernel_files, "MANIFESTS_DIR", str(tmp_path / "vm-manifests"))
+    monkeypatch.setattr(kernel_files, "BIN_DIR", str(tmp_path / "vm-bin"))
+    return fake

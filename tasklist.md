@@ -208,6 +208,44 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      `run --timeout 5 -- 'echo begin; sleep 60; echo end'` printed `begin` and the note and exited 124 (14 s), then
      `job kill sc-dev run-200039-f0f12831` recorded exit 143 `killed`; `job logs --follow` of a job whose runner
      was killed with `kill -9` printed its log and ended in 9.5 s with exit 2 and the lost-job message.
+     Done 2026-12-04 20:38 (-03), Part B (`push`, `pull`, `sync`; = Step 35 item 2): the three commands take
+     `--route auto|ssh|kernel` and `SCHU_COLAB_ROUTE` as `run` does (`files._route`); over SSH they call rsync as
+     before; `--json` has `route` on both routes (`files.Transfer.route`), and the text line ends `(kernel route)`.
+     `src/schu_colab/kernel_files.py` copies over the kernel route: one survey cell on the VM writes the manifest of
+     the VM path (SHA-256, size, mtime, owner execute bit, symlink target per path) to
+     `/content/.schu-colab/manifests/` on the VM (it reuses the SHA-256 of a file whose size and mtime did not
+     change: a cache on the VM, not a record on the local computer, so a changed VM or a new session is seen as it
+     is), `colab download` brings it, the local computer compares; the new and changed paths go in one tar.gz cut
+     into 32 MiB parts with a SHA-256 each. Push: each part is uploaded as soon as it is written and deleted on the
+     local computer (the local disk holds one part, not the archive), then the plan; a detached command on the VM
+     (`kernel.start_detached` + `follow`) checks every part and the whole archive, checks every member before it
+     writes, unpacks, deletes (`sync --delete`), re-hashes the files asked and deletes the parts. Pull: a detached
+     pack on the VM, `colab download` per part, SHA-256 check, a cell deletes the parts on the VM, unpack on the
+     local computer after checking every member (no path that escapes, no folder on the way that is a symlink, no
+     symlink that points outside the destination). Free space checked on both computers before anything is written
+     (64 MB to spare); every survey cell deletes transfer files on the VM older than 24 h. `src/schu_colab/packing.py`
+     is the code both computers run (written once per VM and version to `/content/.schu-colab/bin/`, so no cell
+     carries it again); the rsync pattern matcher moved there from `snapshots.py`. `kernel.copy_file` runs
+     `colab upload`/`colab download` under the per-session lock with a 900 s limit per call and up to 4 tries.
+     colab CLI 0.8.0 (`commands/files.py`, `contents.py`): upload reads the whole file into memory and sends it
+     base64-encoded in one PUT to the Jupyter contents API (no request timeout); download gets it in one JSON
+     reply; each call appends one line without content to `~/.config/colab-cli/history/NAME.jsonl`; neither runs a
+     cell, so by the code they could run beside a `colab exec` (not tried; they take the lock anyway). Kept from
+     `files.py`: paths and defaults, file or folder, unchanged files not sent, links as links (push), modes and file
+     mtimes, `--sha256` defaults, sync's delete/protect/exclude/`--back --update` and its refusals. Errors instead of
+     a silent difference: a folder on one side and a file or symlink on the other; a pulled symlink that points
+     outside; sync patterns with `\` or `[[:class:]]`. Differences: compared by SHA-256 (a touched-only file keeps
+     its old mtime on the VM); folder mtimes not kept. 403 text (`ssh.open_error`), `AGENTS.md`, `README.md`
+     updated. Tests: `tests/test_kernel_files.py` (11 tests, 6.5 s; the fake `colab exec` of `tests/test_kernel.py`
+     moved to `tests/conftest.py` and copies files for `colab upload`/`colab download`); whole run 828 passed in
+     53 s, against 817 in 49 s for `c81509d` measured at the same hour (load 0.5). Live on `sc-dev`
+     (`--route kernel`): push of a folder (nested folders, a file with spaces, a 1.5 MB binary, a symlink, an
+     executable) 16 s, `--sha256` ok on 4 files; after one change only that file travelled (14 bytes, 12.6 s); an
+     unchanged push 5 s; pull into a new local folder 15 s, `diff -r` identical; sync up with `--delete
+     --protect 'keep/**' --exclude '*.tmp'` deleted 2 and kept the protected and excluded files; sync `--back` kept
+     a newer local file; `--exclude '[[:digit:]]*'` and a pulled symlink to `/etc/hostname` ended in their errors;
+     nothing was left in `/content/.schu-colab/xfer` or the local temporary folder; the colab CLI history file grew
+     109 KB over the whole check (first push 21.9 KB, second 8.9 KB, unchanged 2.3 KB).
   2. **The 403 in the SSH error.** `ssh.py` reports the 403 with the colab CLI's text. Give it a kind as the 429
      has, say that `ssh NAME --reset` does not help (that is the 429 case), and name the fallback of item 1 as the
      next command; `doctor NAME` names it too.
@@ -226,7 +264,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      `keepalive --stop` one call still needed a second try, so the ping may not be the only cause. Weaker than first thought: the `colab exec` process of the first hung call stayed alive on the local computer for 50 minutes, connected to the kernel, and one more cell hung while it lived; a `colab exec` that hangs must be killed (a timeout on every call). The owner recalls (2026-12-03, from memory) that two concurrent `colab exec` calls can break each other, because both run as cells of the same Jupyter kernel. Reproduce it
      first; if it holds, the keepalive skips its ping while another exec of the same session runs (a lock both
      sides take), and "skip-recent" counts the activity of the fallback of item 1.
-- [ ] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Gaps of schu-colab that the neural-api
+- [~] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Item 2 done (Part B); items 1, 3, 4
+  open. Gaps of schu-colab that the neural-api
   conversation of 2026-12-03 and 2026-12-04 worked around on the Colab sessions `qg-l4b` and `qg-l4c`; none is
   built. Four items:
   1. **`setup` over the kernel route.** `setup` runs its recipe steps over SSH, so with the 403 of Step 34 it
@@ -240,6 +279,10 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      files with `colab upload`, unpacks it on the VM and removes there the files that left the list. A new session
      gets a full upload because the manifest is per session name. Decide what replaces `git ls-files` for a
      folder that is not a git repository.
+     Done 2026-12-04 (Part B, with Step 34 item 1): nothing replaces `git ls-files`; the folder given is walked as
+     rsync walks it (`sync --exclude` and `--protect` patterns apply), and the manifest is made on the VM each time
+     (with a SHA-256 cache kept there), so a new session gets a full upload because the VM is empty, not because a
+     record was lost. See Step 34 item 1 for the rest.
   3. **`replay` over the kernel route.** After Colab ended `qg-l4b`, creating `qg-l4c`, the setup and the push
      were repeated by hand (about 20 minutes). `replay` runs a saved run over SSH today.
   4. **A leftover `colab exec` process on the local computer.** One hung `colab exec` call stayed alive for about

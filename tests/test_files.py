@@ -126,6 +126,7 @@ def test_cli_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
                               files.Checksum(1, [], 0.1))
 
     monkeypatch.setattr(files, "sync", fake_sync)
+    monkeypatch.setattr(Session, "connect", lambda self: None)  # SSH opens: the route stays ssh
     code = cli.main(["sync", "sc4", "/l", "r", "--delete", "--protect", "keep/**", "--protect", "x",
                      "--exclude", "*.tmp", "--sha256", "--json"])
     document = json.loads(capsys.readouterr().out)
@@ -133,13 +134,14 @@ def test_cli_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
     assert document == {"command": "sync", "ok": True, "direction": "up", "session": "sc4", "source": "/l",
                         "target": "/content/r", "kind": "folder", "files": 1, "bytes": 5, "seconds": 2.0,
                         "mb_per_s": 0.0, "moved": ["a"], "deleted": ["b"],
-                        "sha256": {"ok": True, "checked": 1, "mismatched": [], "seconds": 0.1}}
+                        "sha256": {"ok": True, "checked": 1, "mismatched": [], "seconds": 0.1}, "route": "ssh"}
 
 
 def test_a_checksum_mismatch_fails_the_command(monkeypatch: pytest.MonkeyPatch,
                                                 capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(files, "push", lambda session, *args: files.Transfer(
         "push", "up", "sc4", "/l/x", "/content/x", "file", {".": 1}, [], 1.0, files.Checksum(1, ["."], 0.0)))
+    monkeypatch.setattr(Session, "connect", lambda self: None)
     assert cli.main(["push", "sc4", "/l/x"]) == 1
     assert "sha256 MISMATCH in 1 of 1" in capsys.readouterr().out
 

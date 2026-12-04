@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from schu_colab import __version__, ledger, snapshots
+from schu_colab import __version__, ledger, packing, snapshots
 from schu_colab.errors import SchuColabError
 from schu_colab.process import run_command
 
@@ -383,7 +383,7 @@ def inputs(args: argparse.Namespace) -> dict[str, Any]:
     from schu_colab import files, machine_setup, scripts
     words = {"setup": lambda: args.recipes, "push": lambda: [args.local], "sync": lambda: [args.local_dir]}
     exclude = [*args.exclude, *args.protect] if args.command == "sync" else []
-    exact = all(snapshots.faithful(pattern) for pattern in exclude)
+    exact = all(packing.faithful(pattern) for pattern in exclude)
     found: dict[str, Any] = {}
     budget = [snapshots.STEP_BLOBS]
     for word in words.get(args.command, lambda: [])():
