@@ -15,15 +15,19 @@
   signals only the job's group, so the runner survives to record the exit code (143 or 137).
 - **States**: ``running`` (runner alive, no ``exit``), ``done`` (``exit`` written), ``starting``
   (folder made, runner not yet up), ``lost`` (runner gone without an ``exit``, e.g. killed by the
-  OOM killer) and ``gone`` (no folder).
-- **Logs**: read from a byte offset, base64 over the wire, at most :data:`LOG_CHUNK` bytes per call;
-  a UTF-8 character split at the end is held back for the next call.
+  OOM killer) and ``gone`` (no folder). ``logs --follow`` and ``wait`` end with an error on a ``lost`` job
+  and on one ``starting`` for :data:`NEVER_STARTED_SECONDS`.
+- **Logs**: read from a byte offset, base64 over the wire (gzip-compressed first over the kernel route), at most
+  :data:`LOG_CHUNK` bytes per call; a UTF-8 character split at the end is held back for the next call.
+- **Runs**: ``run`` over the kernel route keeps its commands in :data:`RUNS_DIR` under ids of the form
+  :data:`RUN_ID_PATTERN`; every job verb given such an id works on that folder (``job kill NAME RUN_ID`` stops one).
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import re
 import secrets
 import shlex
@@ -44,12 +48,24 @@ if TYPE_CHECKING:
 
 #: Where job folders live on the VM.
 JOBS_DIR = "/content/.schu-colab/jobs"
+#: Where ``run`` over the kernel route keeps its detached commands on the VM (the job layout, not in ``job list``).
+RUNS_DIR = "/content/.schu-colab/runs"
+#: The id ``run`` gives such a command; job verbs given an id of this form use :data:`RUNS_DIR`.
+RUN_ID_PATTERN = re.compile(r"run-[0-9]{6}-[0-9a-f]{8}")
+#: A new ``run`` over the kernel route deletes the folders in :data:`RUNS_DIR` that ended this long ago.
+RUN_KEEP_HOURS = 24
 #: A job id: letters, digits, ``.``, ``_`` and ``-``; starts with a letter or digit.
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-#: The most log bytes one :func:`logs` call returns, over SSH and over the kernel route (where a cell's answer
-#: passes through base64 twice).
+#: The most log bytes one :func:`logs` call returns, over SSH and over the kernel route (where the colab CLI copies
+#: each cell's output into its history file on this computer, so the bytes go gzip-compressed).
 LOG_CHUNK = 4 * 1024 * 1024
 KERNEL_LOG_CHUNK = 256 * 1024
+#: The pause between two log reads over the kernel route while more is waiting, so that another caller waiting for
+#: the session's ``colab exec`` lock (:func:`schu_colab.kernel.session_lock`) gets its turn.
+KERNEL_BACKLOG_PAUSE = 0.5
+#: How long (local seconds) a job may stay ``starting`` (a folder, no runner) before ``logs --follow`` and ``wait``
+#: give up on it: a start writes the runner's pid within 10 s or fails.
+NEVER_STARTED_SECONDS = 30.0
 #: Exit code of ``job wait`` when its ``--timeout`` passes first.
 WAIT_TIMED_OUT = 124
 #: Seconds between polls of ``wait`` (growing from the first to the last) and of ``logs --follow``.
@@ -59,6 +75,11 @@ FOLLOW_POLL = 1.0
 ID_TAKEN = 5
 #: Exit code of a snippet that cannot make the jobs folder or write in it.
 NO_FOLDER = 4
+#: Exit code of the start snippet when the runner wrote no pid within 10 s.
+NOT_STARTED = 6
+#: The :class:`SchuColabError` kinds of a job that cannot end any more (see :func:`stuck`).
+LOST = "job-lost"
+NEVER_STARTED = "job-never-started"
 #: The time limit of one snippet call (``kill`` waits up to 7 s on the VM).
 CALL_SECONDS = 60.0
 
@@ -79,6 +100,12 @@ mv "$d/exit.tmp" "$d/exit"
 def job_dir(job_id: str, root: str = JOBS_DIR) -> str:
     """The folder of job ``job_id`` on the VM."""
     return f"{root}/{job_id}"
+
+
+def root_of(job_id: str) -> str:
+    """The folder that holds job ``job_id``: :data:`RUNS_DIR` for an id of ``run`` (:data:`RUN_ID_PATTERN`), else
+    :data:`JOBS_DIR`."""
+    return RUNS_DIR if RUN_ID_PATTERN.fullmatch(job_id) else JOBS_DIR
 
 
 def new_id() -> str:
@@ -108,35 +135,61 @@ def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping
     detached and print the job's ``pid``.
 
     Every fd of the detached runner is redirected and the ``&`` follows a plain line, so the ssh
-    channel closes as soon as these lines end (they wait up to 2 s for the runner's ``pid``). When
-    the folder exists and its ``once`` file holds ``once`` (these same lines ran before), or it holds the same
-    ``cmd`` and its runner is alive, the lines print that job's ``pid`` and succeed (a start retried after a
-    dropped connection starts nothing); otherwise they exit :data:`ID_TAKEN`.
+    channel closes as soon as these lines end (they wait up to 10 s for the runner's ``pid`` and exit
+    :data:`NOT_STARTED` without one). When the folder exists:
+
+    - its ``once`` file holds ``once`` (these same lines ran before): with a ``pid`` they print it and succeed (a start
+      repeated after a lost answer starts nothing); when the earlier lines ended before they started the runner (no
+      ``pid``, ``started`` or ``runner``, also after 1 s) they start it now; a runner without a ``pid`` exits
+      :data:`NOT_STARTED`;
+    - it holds the same ``cmd`` and its runner is alive: they print that job's ``pid`` and succeed;
+    - otherwise they exit :data:`ID_TAKEN`.
     """
     write_cmd = f"printf '%s\\n' {shlex.quote(command)}"
-    wait_pid = 'i=0; while [ ! -s "$d/pid" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done'
+    wait_pid = 'i=0; while [ ! -s "$d/pid" ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done'
+    not_started = f"echo 'job {job_id}: its runner wrote no pid within 10 s' >&2; exit {NOT_STARTED}"
     mark = shlex.quote(once)
+    ran = '[ -e "$d/started" ] || [ -e "$d/runner" ] || [ -s "$d/pid" ]'
+    mine = [f'  if [ "$(cat "$d/once" 2>/dev/null)" = {mark} ]; then',
+            f"    {ran} || sleep 1",
+            f"    if {ran}; then",
+            f"      {wait_pid}",
+            '      if [ -s "$d/pid" ]; then cat "$d/pid"; exit 0; fi',
+            f"      {not_started}",
+            "    fi",
+            "  else"] if once else []
+    indent = "  " if once else ""
     return "\n".join([
         f"mkdir -p {shlex.quote(root)} || exit {NO_FOLDER}",
         f"d={shlex.quote(job_dir(job_id, root))}",
-        'if ! mkdir "$d" 2>/dev/null; then',
-        f"  {wait_pid}",
-        *([f'  if [ "$(cat "$d/once" 2>/dev/null)" = {mark} ]; then cat "$d/pid" 2>/dev/null; exit 0; fi']
-          if once else []),
-        '  r=$(cat "$d/runner" 2>/dev/null)',
-        f'  if {write_cmd} | cmp -s - "$d/cmd" && [ ! -e "$d/exit" ] && [ -n "$r" ] && kill -0 "$r" 2>/dev/null; then',
-        '    cat "$d/pid"; exit 0',
-        "  fi",
-        f"  echo 'job {job_id} already exists' >&2; exit {ID_TAKEN}",
+        'if mkdir "$d" 2>/dev/null; then',
+        f'  printf \'%s\' {mark} > "$d/once" || exit {NO_FOLDER}' if once else "  :",
+        "else",
+        *mine,
+        f"{indent}  {wait_pid}",
+        f'{indent}  r=$(cat "$d/runner" 2>/dev/null)',
+        f'{indent}  if {write_cmd} | cmp -s - "$d/cmd" && [ ! -e "$d/exit" ] && [ -n "$r" ] '
+        '&& kill -0 "$r" 2>/dev/null; then',
+        f'{indent}    cat "$d/pid"; exit 0',
+        f"{indent}  fi",
+        f"{indent}  echo 'job {job_id} already exists' >&2; exit {ID_TAKEN}",
+        *(["  fi"] if once else []),
         "fi",
-        *([f'printf \'%s\' {mark} > "$d/once" || exit {NO_FOLDER}'] if once else []),
         *[f"printf '%s' {shlex.quote(text)} > \"$d/{name}\" || exit {NO_FOLDER}"
           for name, text in (files or {}).items()],
         f'{write_cmd} > "$d/cmd" || exit {NO_FOLDER}',
         f"setsid nohup bash -c {shlex.quote(RUNNER)} schu-colab-job \"$d\" > /dev/null 2>&1 < /dev/null &",
         wait_pid,
-        'cat "$d/pid" 2>/dev/null',
+        f'[ -s "$d/pid" ] || {{ {not_started}; }}',
+        'cat "$d/pid"',
     ])
+
+
+def prune_script(root: str = RUNS_DIR, hours: int = RUN_KEEP_HOURS) -> str:
+    """The shell line that deletes the folders in ``root`` whose ``exit`` was written more than ``hours`` ago (ended
+    ones only: a running or starting folder has no ``exit``); it never fails."""
+    return (f"find {shlex.quote(root)} -mindepth 2 -maxdepth 2 -name exit -mmin +{hours * 60} -printf '%h\\0' "
+            "2>/dev/null | xargs -0 -r rm -rf -- 2>/dev/null; true")
 
 
 def status_script(job_ids: Sequence[str] = (), root: str = JOBS_DIR) -> str:
@@ -158,19 +211,24 @@ def status_script(job_ids: Sequence[str] = (), root: str = JOBS_DIR) -> str:
     ])
 
 
-def logs_script(job_id: str, offset: int, limit: int = LOG_CHUNK, root: str = JOBS_DIR) -> str:
-    """The shell lines that print ``gone``, or ``SIZE EXIT`` (``-`` while running) and then the log bytes
-    from ``offset`` (at most ``limit``) as base64. ``exit`` is read before the size, so a size seen
-    with an exit code is the whole log."""
+def logs_script(job_id: str, offset: int, limit: int = LOG_CHUNK, root: str = JOBS_DIR, packed: bool = False) -> str:
+    """The shell lines that print ``gone``, or ``SIZE EXIT RUNNER PACKING`` and then the log bytes from ``offset``
+    (at most ``limit``) as base64, gzip-compressed first when ``packed`` (PACKING ``gz``, else ``b64``). EXIT is
+    ``-`` while running; RUNNER is ``running``, ``starting`` (none yet) or ``lost`` (gone without an exit code). The
+    runner is checked before ``exit`` is read (it writes ``exit`` before it ends) and ``exit`` before the size, so a
+    size seen with an exit code is the whole log."""
     folder = shlex.quote(job_dir(job_id, root))
+    encode = "gzip -c | base64 -w0" if packed else "base64 -w0"
     return "\n".join([
         f"d={folder}",
         '[ -d "$d" ] || { echo gone; exit 0; }',
+        'r=$(cat "$d/runner" 2>/dev/null); a=starting',
+        'if [ -n "$r" ]; then if kill -0 "$r" 2>/dev/null; then a=running; else a=lost; fi; fi',
         'e=$(cat "$d/exit" 2>/dev/null)',
         's=$(stat -c %s "$d/log" 2>/dev/null || echo 0)',
-        'echo "$s ${e:--}"',
+        f'echo "$s ${{e:--}} $a {"gz" if packed else "b64"}"',
         f"n=$((s - {offset})); [ $n -gt {limit} ] && n={limit}",
-        f'[ $n -gt 0 ] && tail -c +{offset + 1} "$d/log" | head -c $n | base64 -w0',
+        f'[ $n -gt 0 ] && tail -c +{offset + 1} "$d/log" | head -c $n | {encode}',
         "echo",
     ])
 
@@ -234,7 +292,7 @@ class JobStatus:
 class LogChunk:
     """Log text of one job from byte ``offset`` to ``next_offset``; ``size`` is the log's size then and
     ``done`` whether the job had ended (then ``next_offset == size`` means the whole log was read, and
-    ``exit_code`` is the job's)."""
+    ``exit_code`` is the job's); ``runner`` is ``running``, ``starting`` or ``lost`` (see :func:`logs_script`)."""
 
     id: str
     text: str
@@ -243,6 +301,7 @@ class LogChunk:
     size: int
     done: bool
     exit_code: int | None = None
+    runner: str = "running"
 
     @property
     def complete(self) -> bool:
@@ -315,15 +374,36 @@ def parse_logs(job_id: str, offset: int, output: str) -> LogChunk | None:
     head = lines[0].split()
     if head == ["gone"]:
         return None
-    if len(head) != 2 or _integer(head[0]) is None:
+    if len(head) != 4 or _integer(head[0]) is None or head[3] not in ("gz", "b64"):
         raise SchuColabError(f"unexpected log answer for job {job_id}: {last_line(output)!r}",
                              f"schu-colab job status NAME {job_id}")
-    size, exit_text = int(head[0]), head[1]
+    size, exit_text, runner, packing = int(head[0]), head[1], head[2], head[3]
     data = base64.b64decode("".join(lines[1].split())) if len(lines) > 1 else b""
+    if packing == "gz" and data:
+        data = gzip.decompress(data)
     done = exit_text != "-"
     keep = len(data) if done and offset + len(data) >= size else _complete_utf8(data)
     return LogChunk(job_id, data[:keep].decode("utf-8", "replace"), offset, offset + keep, size, done,
-                    _integer(exit_text) if done else None)
+                    _integer(exit_text) if done else None, runner)
+
+
+def stuck(chunk: LogChunk, name: str, root: str, starting_since: float | None, now: float) -> SchuColabError | None:
+    """The error that ends a reader of ``chunk`` (the last read of job ``chunk.id`` in ``root`` on session ``name``)
+    when the job cannot end any more: its runner is ``lost`` and the whole log is read, or it has been ``starting``
+    since ``starting_since`` for :data:`NEVER_STARTED_SECONDS` (``now`` on the same clock); else None."""
+    folder = job_dir(chunk.id, root)
+    if chunk.done or chunk.next_offset < chunk.size:
+        return None
+    if chunk.runner == "lost":
+        return SchuColabError(f"the command {folder} on {name} ended without an exit code (its runner was killed, "
+                              f"for example by the out-of-memory killer); its log is {folder}/log",
+                              f"schu-colab job status {name} {chunk.id}", kind=LOST)
+    if chunk.runner == "starting" and starting_since is not None and now - starting_since >= NEVER_STARTED_SECONDS:
+        return SchuColabError(f"the command {folder} on {name} has had no runner for {NEVER_STARTED_SECONDS:g} s: "
+                              "its start did not complete, and it will not run",
+                              f"schu-colab job status {name} {chunk.id}",
+                              kind=NEVER_STARTED)
+    return None
 
 
 # -- the operations (each one Session.run call, except wait and follow) ----------------------------
@@ -341,6 +421,9 @@ def run_script(session: VmSession, script: str, what: str, cwd: str | None = Non
                              f"schu-colab run {session.name} -- mkdir -p {shlex.quote(cwd)}")
     if result.exit == ID_TAKEN:
         raise SchuColabError(last_line(result.stderr) or "that job id is taken", f"schu-colab job list {session.name}")
+    if result.exit == NOT_STARTED:
+        raise SchuColabError(f"{what} on {session.name} failed: {last_line(result.stderr)}",
+                             f"schu-colab job list {session.name}")
     if not result.ok:
         raise SchuColabError(f"{what} on {session.name} failed (exit {result.exit}): {last_line(result.stderr)}",
                              f"schu-colab doctor {session.name}")
@@ -361,6 +444,9 @@ def start(session: VmSession, command: str | Sequence[str], cwd: str | None = No
     """
     from schu_colab import steplog  # the command log notes the job as soon as it runs
     job_id = check_id(job_id) if job_id else new_id()
+    if RUN_ID_PATTERN.fullmatch(job_id):
+        raise SchuColabError(f"job ids of the form run-HHMMSS-xxxxxxxx ({job_id}) belong to `run`; choose another",
+                             f"schu-colab job start {session.name} --id my-job -- COMMAND...")
     line = command_line(command)
     run_script(session, start_script(job_id, line, JOBS_DIR, files, once=secrets.token_hex(8)), f"starting job {job_id}",
                cwd or DEFAULT_CWD)
@@ -370,7 +456,7 @@ def start(session: VmSession, command: str | Sequence[str], cwd: str | None = No
 
 def status(session: VmSession, job_id: str) -> JobStatus:
     """The status of job ``job_id`` (state ``gone`` when its folder does not exist)."""
-    found = _recorded(session, parse_status(run_script(session, status_script([check_id(job_id)], JOBS_DIR),
+    found = _recorded(session, parse_status(run_script(session, status_script([check_id(job_id)], root_of(job_id)),
                                                         f"job status {job_id}")))
     return found[0] if found else JobStatus(job_id, "gone")
 
@@ -391,8 +477,10 @@ def logs(session: VmSession, job_id: str, offset: int = 0, limit: int | None = N
     kernel route :data:`KERNEL_LOG_CHUNK`): pass ``next_offset`` back to read only what is new."""
     if offset < 0:
         raise SchuColabError("the log offset must be 0 or more", f"schu-colab job logs {session.name} {job_id}")
-    limit = limit or (KERNEL_LOG_CHUNK if session.route == "kernel" else LOG_CHUNK)
-    output = run_script(session, logs_script(check_id(job_id), offset, limit, JOBS_DIR), f"reading the log of {job_id}")
+    kernel = session.route == "kernel"
+    limit = limit or (KERNEL_LOG_CHUNK if kernel else LOG_CHUNK)
+    output = run_script(session, logs_script(check_id(job_id), offset, limit, root_of(job_id), packed=kernel),
+                        f"reading the log of {job_id}")
     chunk = parse_logs(job_id, offset, output)
     if chunk is None:
         raise _gone(session, job_id)
@@ -400,33 +488,48 @@ def logs(session: VmSession, job_id: str, offset: int = 0, limit: int | None = N
 
 
 def follow(session: VmSession, job_id: str, offset: int = 0, out: Callable[[str], None] | None = None,
-           sleep: Callable[[float], None] = time.sleep) -> LogChunk:
+           sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> LogChunk:
     """Read the log from ``offset`` until the job has ended and the whole log is read, giving each piece
-    to ``out``; return the last chunk (its ``next_offset`` is the end of the log)."""
+    to ``out``; return the last chunk (its ``next_offset`` is the end of the log). A job that cannot end any more
+    (:func:`stuck`: lost, or never started) raises :class:`SchuColabError` once its log is read."""
+    starting_since: float | None = None
     while True:
         chunk = logs(session, job_id, offset)
         if chunk.text and out is not None:
             out(chunk.text)
         if chunk.complete:
             return chunk
+        now = clock()
+        starting_since = (starting_since or now) if chunk.runner == "starting" else None
+        error = stuck(chunk, session.name, root_of(job_id), starting_since, now)
+        if error is not None:
+            raise error
         if chunk.next_offset == offset or chunk.next_offset >= chunk.size:
             sleep(FOLLOW_POLL)
+        elif session.route == "kernel":
+            sleep(KERNEL_BACKLOG_PAUSE)
         offset = chunk.next_offset
 
 
 def wait(session: VmSession, job_id: str, timeout: float | None = None, sleep: Callable[[float], None] = time.sleep,
          clock: Callable[[], float] = time.monotonic) -> JobStatus:
     """Poll job ``job_id`` until it is done (or ``timeout`` seconds pass: then it is still running).
-    A job that is gone or lost raises :class:`SchuColabError`."""
+    A job that is gone, lost or starting for :data:`NEVER_STARTED_SECONDS` raises :class:`SchuColabError`."""
     deadline = None if timeout is None else clock() + timeout
     polls = 0
+    starting_since: float | None = None
     while True:
         job = status(session, job_id)
         if job.state == "gone":
             raise _gone(session, job_id)
         if job.state == "lost":
             raise SchuColabError(f"job {job_id} on {session.name} ended without an exit code (its watcher was killed)",
-                                 f"schu-colab job logs {session.name} {job_id}")
+                                 f"schu-colab job logs {session.name} {job_id}", kind=LOST)
+        starting_since = (starting_since or clock()) if job.state == "starting" else None
+        if starting_since is not None and clock() - starting_since >= NEVER_STARTED_SECONDS:
+            raise SchuColabError(f"job {job_id} on {session.name} has had no runner for {NEVER_STARTED_SECONDS:g} s: "
+                                 "its start did not complete, and it will not run",
+                                 f"schu-colab job status {session.name} {job_id}", kind=NEVER_STARTED)
         if not job.running:
             return job
         pause = WAIT_POLLS[min(polls, len(WAIT_POLLS) - 1)]
@@ -441,7 +544,7 @@ def wait(session: VmSession, job_id: str, timeout: float | None = None, sleep: C
 
 def kill(session: VmSession, job_id: str) -> JobStatus:
     """Kill job ``job_id``'s whole process group (TERM, then KILL after 5 s) and return its status."""
-    answer = run_script(session, kill_script(check_id(job_id), JOBS_DIR), f"killing job {job_id}").strip()
+    answer = run_script(session, kill_script(check_id(job_id), root_of(job_id)), f"killing job {job_id}").strip()
     if answer == "gone":
         raise _gone(session, job_id)
     if answer == "starting":
@@ -452,7 +555,7 @@ def kill(session: VmSession, job_id: str) -> JobStatus:
 def remove(session: VmSession, job_id: str) -> str:
     """Delete the folder of job ``job_id`` when it has ended, so its id can be used again; return
     ``removed``, ``gone`` (there was none) or ``running`` (left alone)."""
-    return run_script(session, remove_script(check_id(job_id), JOBS_DIR), f"removing job {job_id}").strip()
+    return run_script(session, remove_script(check_id(job_id), root_of(job_id)), f"removing job {job_id}").strip()
 
 
 # -- commands ---------------------------------------------------------------------------------------
@@ -596,6 +699,8 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     wait_parser.add_argument("--timeout", type=float, metavar="SECONDS", help="stop waiting after this long")
     wait_parser.set_defaults(handler=_run_wait, render=_render_wait)
     kill_parser = verb("kill", "kill a job's whole process group",
-                       "Send TERM to job ID's process group, KILL after 5 s; the exit code is recorded (143 or 137).")
+                       "Send TERM to job ID's process group, KILL after 5 s; the exit code is recorded (143 or 137). "
+                       "ID may be the run-HHMMSS-xxxxxxxx id of a `run` over the kernel route (its timeout and Ctrl-C "
+                       "notes print it); status, logs and wait take such ids too.")
     kill_parser.add_argument("id", metavar="ID")
     kill_parser.set_defaults(handler=_run_kill, render=_render_job)

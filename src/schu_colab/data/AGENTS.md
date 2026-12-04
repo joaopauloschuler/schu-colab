@@ -41,8 +41,15 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   unknown): `ssh NAME --reset` does not help. `run` and `job` then go through `colab exec` by themselves (the
   kernel route; stderr says `route: kernel`, `--json` has `route`); `--route kernel` (or
   `SCHU_COLAB_ROUTE=kernel`) picks it on purpose. A `run` there starts detached on the VM and its output
-  (stdout and stderr together) arrives in pieces; after `--timeout` or Ctrl-C it goes on running there. Jobs keep
-  one layout on both routes. `push`, `pull`, `sync`, `setup`, `serve`, `forward` and `replay` still need SSH;
+  (stdout and stderr together) arrives in pieces; after `--timeout` or Ctrl-C it goes on running there, and the
+  note on stderr names its id: `schu-colab job kill NAME RUN_ID` stops it, `job logs NAME RUN_ID` reads it. A new
+  `run` there deletes the run folders that ended 24 h ago. Jobs keep one layout on both routes; `job logs
+  --follow` and `job wait` end with exit 2 on a job whose runner died or that never started. One `colab exec` per
+  session runs at a time from this computer; a caller that waits more than 5 s says on stderr which pid holds
+  the lock. The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
+  this computer, with no limit and no switch to turn it off: each cell adds 2 to 4 KB, and a log read adds about
+  1.3 times its gzip-compressed size (a 1 MB training log about 0.3 MB). schu-colab never deletes that file.
+  `push`, `pull`, `sync`, `setup`, `serve`, `forward` and `replay` still need SSH;
   `colab upload -s NAME LOCAL REMOTE` and `colab download -s NAME REMOTE LOCAL` copy single files.
 
 ## Recipes

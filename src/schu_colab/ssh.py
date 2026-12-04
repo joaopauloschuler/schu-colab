@@ -518,7 +518,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "with HTTP 403 (or with --route kernel), COMMAND runs through `colab exec` instead (the kernel "
                     "route, said on stderr; --json: route): it starts detached on the VM, once, with its log in "
                     "/content/.schu-colab/runs/<id>/, and its output (stdout and stderr together) arrives in pieces, "
-                    "one short colab exec call each; after --timeout or Ctrl-C it goes on running there.")
+                    "one short colab exec call each; after --timeout or Ctrl-C it goes on running there, and the "
+                    "note on stderr names the `job kill NAME RUN_ID` that stops it. Each new run there deletes the "
+                    "run folders that ended 24 h ago.")
     run.add_argument("name", metavar="NAME")
     add_route_option(run)
     run.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")

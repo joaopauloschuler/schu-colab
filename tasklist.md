@@ -183,6 +183,31 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      SSH checked on 2026-12-04 19:26 (-03): `schu-colab run sc-dev --route ssh -- true` on the new CPU session
      `sc-dev` was refused with HTTP 403, so the 403 still happens, at least on CPU sessions (L4 sessions were not
      checked that day).
+     Review fixes done 2026-12-04 20:02 (-03), Part A: (a) `jobs.start_script` no longer counts a start whose runner
+     never started: a repeated start cell that finds its own `once` mark and no `pid`, `started` or `runner` (also
+     after 1 s) starts the runner now; a start whose runner wrote no `pid` within 10 s exits 6
+     (`jobs.NOT_STARTED`), which `job start` and `run` report as an error. (b) The colab CLI 0.8.0
+     (`colab_cli/history.py`, `commands/execution.py`) appends every cell's code and full output to
+     `~/.config/colab-cli/history/NAME.jsonl` on the local computer, with no option or environment variable to
+     turn it off. Measured on `sc-dev`: one full read of a 968,890-byte job log over the kernel route added
+     1,730,046 bytes to that file before; now a snippet's answer is JSON text (not base64) and log bytes over the
+     kernel route go gzip-compressed, and the same read added 313,622 bytes (same text). Each cell still adds 2 to
+     4 KB; `AGENTS.md` says so. (c) `job logs --follow` and `job wait` end with exit 2 on a job whose runner died
+     (`lost`, kind `job-lost`) or that stayed `starting` for 30 s (kind `job-never-started`), on both routes; the
+     log header now carries the runner state (`jobs.stuck`). (d) `kernel.session_lock` writes the holder's pid and
+     command line into the lock file, says once on stderr when a wait passes 5 s, and on `kernel-busy` names
+     `ps -o pid,etime,args -p PID` (`fuser -v LOCKFILE` when no holder is recorded); `kernel.follow` and
+     `jobs.follow` pause 0.5 s between backlog reads over the kernel route so a waiting caller gets its turn.
+     (e) Ids of the form `run-HHMMSS-xxxxxxxx` belong to `run`: every `job` verb takes them (`jobs.root_of`),
+     `job start --id` refuses them, and the `--timeout` and Ctrl-C notes of `run` over the kernel route name
+     `schu-colab job kill NAME RUN_ID`; the start cell of each new `run` there deletes the folders in
+     `/content/.schu-colab/runs` whose `exit` is older than 24 h (`jobs.prune_script`; running and lost ones stay).
+     Tests: 10 new in `tests/test_jobs.py` and `tests/test_kernel.py` (the lost-job follow hung and the cut-start
+     test failed on `221a368`); whole run 817 passed in 78 to 91 s, against 807 in 124 s for `221a368` on the same
+     loaded computer at the same hour. Live on `sc-dev` (`--route kernel`): the history measurement above;
+     `run --timeout 5 -- 'echo begin; sleep 60; echo end'` printed `begin` and the note and exited 124 (14 s), then
+     `job kill sc-dev run-200039-f0f12831` recorded exit 143 `killed`; `job logs --follow` of a job whose runner
+     was killed with `kill -9` printed its log and ended in 9.5 s with exit 2 and the lost-job message.
   2. **The 403 in the SSH error.** `ssh.py` reports the 403 with the colab CLI's text. Give it a kind as the 429
      has, say that `ssh NAME --reset` does not help (that is the 429 case), and name the fallback of item 1 as the
      next command; `doctor NAME` names it too.

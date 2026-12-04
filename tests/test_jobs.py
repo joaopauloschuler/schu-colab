@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import shlex
 import subprocess
@@ -106,11 +107,11 @@ def test_parse_status_states_and_run_times() -> None:
 
 def test_parse_logs_holds_back_a_split_character() -> None:
     data = "aé".encode("utf-8")[:2]  # 'a' and the first byte of 'é'
-    chunk = jobs.parse_logs("j", 10, f"20 -\n{base64.b64encode(data).decode()}\n")
+    chunk = jobs.parse_logs("j", 10, f"20 - running b64\n{base64.b64encode(data).decode()}\n")
     assert chunk is not None
     assert (chunk.text, chunk.next_offset, chunk.done, chunk.complete) == ("a", 11, False, False)
-    ended = jobs.parse_logs("j", 10, f"12 0\n{base64.b64encode(data).decode()}\n")
-    assert ended is not None and ended.next_offset == 12 and ended.complete
+    ended = jobs.parse_logs("j", 10, f"12 0 lost gz\n{base64.b64encode(gzip.compress(data)).decode()}\n")
+    assert ended is not None and ended.next_offset == 12 and ended.complete and ended.runner == "lost"
     assert jobs.parse_logs("j", 0, "gone\n") is None
 
 
@@ -182,6 +183,86 @@ def test_a_retried_start_of_the_running_job_succeeds(vm: LocalVm) -> None:
     assert (Path(jobs.JOBS_DIR) / "svc" / "port").read_text(encoding="utf-8") == "8765"
     with pytest.raises(SchuColabError, match="already exists"):
         jobs.start(vm, "sleep 6", job_id="svc")  # another command under a taken id
+
+
+def _bash(script: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, check=False)
+
+
+def test_a_start_cut_before_its_runner_is_completed_by_its_repeat(tmp_path: Path) -> None:
+    root = tmp_path / "jobs"
+    folder = root / "cut"
+    folder.mkdir(parents=True)
+    (folder / "once").write_text("m1", encoding="utf-8")  # the first try ended right after its mark
+    script = jobs.start_script("cut", f"echo ran >> {tmp_path}/runs", str(root), once="m1")
+    again = _bash(script)
+    assert again.returncode == 0 and again.stdout.strip().isdigit()  # a pid: the runner really started
+    for _ in range(250):
+        if (folder / "exit").exists():
+            break
+        time.sleep(0.02)
+    assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
+    third = _bash(script)  # one more repeat finds the pid and starts nothing
+    assert third.returncode == 0 and third.stdout == again.stdout
+    assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
+
+
+def test_a_runner_without_a_pid_is_a_failed_start(tmp_path: Path) -> None:
+    folder = tmp_path / "jobs" / "slow"
+    folder.mkdir(parents=True)
+    (folder / "once").write_text("m1", encoding="utf-8")
+    (folder / "started").write_text("1.0\n", encoding="utf-8")
+    script = jobs.start_script("slow", "true", str(tmp_path / "jobs"), once="m1").replace("-lt 500", "-lt 5")
+    done = _bash(script)
+    assert done.returncode == jobs.NOT_STARTED and "wrote no pid" in done.stderr
+
+
+def test_run_ids_are_kept_for_run_and_job_verbs_find_them(vm: LocalVm, monkeypatch: pytest.MonkeyPatch,
+                                                         tmp_path: Path) -> None:
+    with pytest.raises(SchuColabError, match="belong to `run`"):
+        jobs.start(vm, "true", job_id="run-120000-0123abcd")
+    monkeypatch.setattr(jobs, "RUNS_DIR", str(tmp_path / "runs"))
+    assert jobs.root_of("run-120000-0123abcd") == str(tmp_path / "runs") and jobs.root_of("run-1") == jobs.JOBS_DIR
+    _bash(jobs.start_script("run-120000-0123abcd", "sleep 30", str(tmp_path / "runs"), once="m"))
+    killed = jobs.kill(vm, "run-120000-0123abcd")
+    assert killed.state == "done" and killed.killed
+
+
+def _ended_pid() -> int:
+    child = subprocess.Popen(["true"])
+    child.wait()
+    return child.pid
+
+
+def test_follow_ends_on_a_lost_job_after_its_log(vm: LocalVm) -> None:
+    folder = Path(jobs.JOBS_DIR) / "gone-runner"
+    folder.mkdir(parents=True)
+    (folder / "runner").write_text(f"{_ended_pid()}\n", encoding="utf-8")
+    (folder / "log").write_text("last words\n", encoding="utf-8")
+    pieces: list[str] = []
+    with pytest.raises(SchuColabError) as error:
+        jobs.follow(vm, "gone-runner", 0, pieces.append, sleep=_quick_sleep)
+    assert pieces == ["last words\n"] and error.value.kind == jobs.LOST
+    assert error.value.next_command == "schu-colab job status sc5 gone-runner"
+
+
+def test_follow_and_wait_end_on_a_job_that_never_started(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setattr(jobs, "DEFAULT_CWD", str(tmp_path))
+    vm = LocalVm()
+    (Path(jobs.JOBS_DIR) / "never").mkdir(parents=True)
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    with pytest.raises(SchuColabError) as error:
+        jobs.follow(vm, "never", sleep=sleep, clock=lambda: now[0])
+    assert error.value.kind == jobs.NEVER_STARTED and jobs.NEVER_STARTED_SECONDS <= now[0] < 40
+    now[0] = 0.0
+    monkeypatch.setattr(jobs, "status", lambda session, job_id: JobStatus(job_id, "starting"))
+    with pytest.raises(SchuColabError, match="no runner for 30 s"):
+        jobs.wait(vm, "never", sleep=sleep, clock=lambda: now[0])
 
 
 def test_gone_jobs(vm: LocalVm) -> None:

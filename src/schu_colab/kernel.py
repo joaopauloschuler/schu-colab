@@ -4,20 +4,25 @@ For days when Colab refuses SSH (HTTP 403, :data:`schu_colab.ssh.REFUSED_403`) o
 purpose (:mod:`schu_colab.routes`). The API, from the bottom up:
 
 - :func:`session_lock` -- one ``colab exec`` per session at a time from this computer: ``flock`` on
-  :func:`lock_file` (``LOCK_DIR/<hash of NAME>.lock``), held for one call and never across a pause. Every
-  schu-colab ``colab exec`` of a session is meant to take it (the keepalive too: ``wait=0`` tries once and raises
-  :data:`BUSY`); it does not cover callers that bypass it (another computer, a ``colab exec`` typed by hand).
+  :func:`lock_file` (``LOCK_DIR/<hash of NAME>.lock``), held for one call and never across a pause; the holder
+  writes its pid and command line into the file (:func:`lock_holder`), and a caller that waits longer than
+  :data:`LOCK_NOTICE` says so once, naming the holder. Every schu-colab ``colab exec`` of a session is meant to take
+  it (the keepalive too: ``wait=0`` tries once and raises :data:`BUSY`); it does not cover callers that bypass it
+  (another computer, a ``colab exec`` typed by hand).
 - :func:`exec_cell` -- one Python cell, sent with ``colab exec -s NAME -f FILE --timeout IDLE`` under a local time
   limit. The cell prints a begin and an end mark around its answer; when a mark is missing (the connection dropped,
   the call hung and was killed at its limit) the cell is sent again after a pause here, up to :data:`CELL_TRIES`
   calls. The kernel runs cells one after another, so a repeat runs after the first try ended: every cell must be
   safe to run twice. The cell runs in a namespace of its own (it binds no name in the notebook).
 - :func:`run_snippet` -- a shell line that is safe to run twice, in one cell (``bash -c`` in a process group of its
-  own, killed at its time limit); returns its exit code, stdout and stderr.
+  own, killed at its time limit); returns its exit code, stdout and stderr (as JSON text, not base64: the colab CLI
+  appends every cell's code and output to its history file on this computer, ``~/.config/colab-cli/history/NAME.jsonl``,
+  and it has no switch to stop that, so every byte a cell prints is also written there).
 - :func:`start_detached` -- start a shell line detached, exactly once, in the job layout of :mod:`schu_colab.jobs`
   (a folder with ``cmd``, ``log``, ``exit`` and the one-time mark ``once``): a repeated start cell starts nothing.
-- :func:`follow` -- read a detached command's log as it grows (short cells, the pause between them on this
-  computer) and return its exit code.
+  The same cell deletes the folders of commands that ended :data:`schu_colab.jobs.RUN_KEEP_HOURS` ago.
+- :func:`follow` -- read a detached command's log as it grows (short cells, gzip-compressed, the pause between them
+  on this computer, :data:`schu_colab.jobs.KERNEL_BACKLOG_PAUSE` while a backlog is read) and return its exit code.
 - :class:`KernelSession` -- the face :mod:`schu_colab.jobs` and ``run`` use, like :class:`schu_colab.ssh.Session`.
 
 Commands run with the kernel's environment (not an SSH login's). ``colab exec`` does not create a session, but
@@ -26,10 +31,9 @@ nothing here runs before Colab lists NAME (:meth:`KernelSession.prepare`), the r
 
 from __future__ import annotations
 
-import base64
-import binascii
 import fcntl
 import json
+import os
 import secrets
 import sys
 import tempfile
@@ -42,12 +46,15 @@ from pathlib import Path
 from schu_colab import jobs, ledger, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line, run_command
-from schu_colab.ssh import DEFAULT_CWD, RUN_SECONDS, Result, Say, remote_command, short_hash
+from schu_colab.ssh import DEFAULT_CWD, NO_CWD, RUN_SECONDS, Result, Say, remote_command, short_hash
 
 #: Where the per-session lock files live on this computer.
 LOCK_DIR = Path.home() / ".cache" / "schu-colab" / "kernel"
 #: How long a call waits for the session's lock by default (a holder's call ends within its own time limit).
 LOCK_WAIT = 600.0
+#: How often a waiting caller tries the lock, and after how long it says once on stderr that it waits.
+LOCK_POLL = 0.2
+LOCK_NOTICE = 5.0
 #: The :class:`SchuColabError` kind raised when the lock is not free in time.
 BUSY = "kernel-busy"
 #: The :class:`SchuColabError` kind raised when ``colab exec`` says the session is gone.
@@ -61,8 +68,6 @@ IDLE_SLACK = 30.0
 STARTUP_SECONDS = 90.0
 #: The time limit of the shell line of one snippet cell (start, status, log read, kill).
 SNIPPET_SECONDS = 60.0
-#: Where ``run`` keeps its detached commands on the VM (the job layout, apart from ``job list``).
-RUNS_DIR = "/content/.schu-colab/runs"
 #: The pauses between log reads of :func:`follow`: the first, the growth factor while nothing new arrives, the most.
 FOLLOW_PAUSE = 1.0
 FOLLOW_GROWTH = 1.5
@@ -72,7 +77,7 @@ ANSWER = "schu-colab-answer"
 
 #: Run on the VM in a namespace with LINE (a shell line) and SECONDS; prints one ANSWER line.
 SNIPPET_SCRIPT = f"""
-import base64, json, os, signal, subprocess
+import json, os, signal, subprocess
 p = subprocess.Popen(["bash", "-c", LINE], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                      start_new_session=True)
 try:
@@ -86,8 +91,8 @@ except subprocess.TimeoutExpired:
         out, err = b"", b""
     code = 124
     err += ("(timed out after %g s)\\n" % SECONDS).encode()
-print({ANSWER!r}, json.dumps({{"exit": code, "stdout": base64.b64encode(out).decode(),
-                               "stderr": base64.b64encode(err).decode()}}), flush=True)
+print({ANSWER!r}, json.dumps({{"exit": code, "stdout": out.decode("utf-8", "replace"),
+                               "stderr": err.decode("utf-8", "replace")}}), flush=True)
 """
 
 
@@ -102,27 +107,58 @@ def lock_file(name: str) -> Path:
     return LOCK_DIR / f"{short_hash(name)}.lock"
 
 
+def lock_holder(path: Path) -> tuple[int | None, str]:
+    """The pid and command line that the holder of the lock file ``path`` wrote into it ((None, "") when unknown)."""
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, ""
+    pid, _, command = text.partition(" ")
+    return (int(pid), command) if pid.isdigit() else (None, "")
+
+
+def _holder_text(path: Path) -> tuple[str, str]:
+    """Who holds the lock ``path`` in words, and the command that shows that process."""
+    pid, command = lock_holder(path)
+    if pid is None:
+        return "another process", f"fuser -v {path}"
+    return f"pid {pid} ({command or 'no command line'})", f"ps -o pid,etime,args -p {pid}"
+
+
 @contextmanager
-def session_lock(name: str, wait: float = LOCK_WAIT, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic) -> Iterator[None]:
+def session_lock(name: str, wait: float = LOCK_WAIT, say: Say = _say_on_stderr,
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> Iterator[None]:
     """Hold the ``colab exec`` lock of session ``name``, waiting up to ``wait`` seconds (0: try once); raises
-    :class:`SchuColabError` of kind :data:`BUSY` when it stays taken."""
+    :class:`SchuColabError` of kind :data:`BUSY` when it stays taken. A wait longer than :data:`LOCK_NOTICE` is said
+    once through ``say``. The holder's pid and command line stand in the lock file while it holds it."""
     path = lock_file(name)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with path.open("a", encoding="utf-8") as handle:
         start = clock()
+        told = False
         while True:
             try:
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if clock() - start >= wait:
-                    raise SchuColabError(f"another schu-colab process has held the colab exec lock of {name} ({path}) "
-                                         f"for {wait:g} s", f"schu-colab doctor {name}", kind=BUSY) from None
-                sleep(0.2)
+                waited = clock() - start
+                if waited >= wait:
+                    holder, show = _holder_text(path)
+                    raise SchuColabError(f"{holder} has held the colab exec lock of {name} ({path}) for the "
+                                         f"{wait:g} s this command waits", show, kind=BUSY) from None
+                if not told and waited >= LOCK_NOTICE:
+                    told = True
+                    say(f"waiting for the colab exec lock of {name}, held by {_holder_text(path)[0]} "
+                        f"(up to {wait:g} s)")
+                sleep(LOCK_POLL)
         try:
+            handle.truncate(0)
+            handle.write(f"{os.getpid()} {' '.join(sys.argv)}\n")
+            handle.flush()
             yield
         finally:
+            handle.truncate(0)
+            handle.flush()
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
@@ -162,7 +198,7 @@ def exec_cell(name: str, code: str, seconds: float, say: Say = _say_on_stderr,
         script = Path(folder) / "cell.py"
         script.write_text(cell_source(code, token), encoding="utf-8")
         for attempt in range(CELL_TRIES):
-            with session_lock(name):
+            with session_lock(name, say=say):
                 result = run_command([colab, "exec", "-s", name, "-f", str(script), "--timeout",
                                       f"{seconds + IDLE_SLACK:g}"], seconds + STARTUP_SECONDS)
             answer = cell_answer(result.output, token)
@@ -196,10 +232,10 @@ class Answer:
     stderr: str
 
 
-def _decode(text: object) -> str:
-    if not isinstance(text, str):
+def _text(value: object) -> str:
+    if not isinstance(value, str):
         raise ValueError("not text")
-    return base64.b64decode(text).decode("utf-8", "replace")
+    return value
 
 
 def parse_answer(name: str, printed: str) -> Answer:
@@ -209,8 +245,8 @@ def parse_answer(name: str, printed: str) -> Answer:
         if head == ANSWER:
             try:
                 found = json.loads(body)
-                return Answer(int(found["exit"]), _decode(found["stdout"]), _decode(found["stderr"]))
-            except (ValueError, KeyError, TypeError, binascii.Error):
+                return Answer(int(found["exit"]), _text(found["stdout"]), _text(found["stderr"]))
+            except (ValueError, KeyError, TypeError):
                 break
     raise SchuColabError(f"a kernel cell on {name} gave no readable answer: {last_line(printed) or 'nothing'}",
                          f"schu-colab doctor {name}")
@@ -223,61 +259,58 @@ def run_snippet(name: str, line: str, seconds: float = SNIPPET_SECONDS, say: Say
     return parse_answer(name, exec_cell(name, code, seconds + 10.0, say, sleep))
 
 
-def start_detached(name: str, line: str, job_id: str, cwd: str | None = None, root: str = RUNS_DIR,
+def start_detached(name: str, line: str, job_id: str, cwd: str | None = None, root: str | None = None,
                    say: Say = _say_on_stderr, sleep: Callable[[float], None] = time.sleep) -> Answer:
     """Start the shell line ``line`` detached on session ``name`` in ``cwd`` (default ``/content``), once, as
-    ``root/job_id`` in the job layout; a repeat of the start cell finds its own one-time mark and starts nothing.
-    The answer's exit is 0 when it started, :data:`schu_colab.ssh.NO_CWD` when ``cwd`` does not exist."""
-    script = jobs.start_script(jobs.check_id(job_id), line, root, once=secrets.token_hex(8))
-    return run_snippet(name, remote_command(script, cwd), SNIPPET_SECONDS, say, sleep)
+    ``root/job_id`` (default :data:`schu_colab.jobs.RUNS_DIR`) in the job layout; a repeat of the start cell finds
+    its own one-time mark and starts nothing. The same cell first deletes the folders in ``root`` that ended
+    :data:`schu_colab.jobs.RUN_KEEP_HOURS` ago. The answer's exit is 0 when it started (its stdout is the pid),
+    :data:`schu_colab.ssh.NO_CWD` when ``cwd`` does not exist, :data:`schu_colab.jobs.NOT_STARTED` when the runner
+    wrote no pid."""
+    folder = root or jobs.RUNS_DIR
+    script = jobs.start_script(jobs.check_id(job_id), line, folder, once=secrets.token_hex(8))
+    return run_snippet(name, f"{jobs.prune_script(folder)}\n{remote_command(script, cwd)}", SNIPPET_SECONDS, say,
+                       sleep)
 
 
-def watch_script(job_id: str, offset: int, root: str = RUNS_DIR) -> str:
-    """The shell lines that print the status line of ``root/job_id`` and then its log from ``offset``
-    (:func:`schu_colab.jobs.status_script`, then :func:`schu_colab.jobs.logs_script`)."""
-    status = jobs.status_script([job_id], root)
-    return f"( {status} )\n{jobs.logs_script(job_id, offset, jobs.KERNEL_LOG_CHUNK, root)}"
-
-
-def parse_watch(job_id: str, offset: int, output: str) -> tuple[jobs.JobStatus | None, jobs.LogChunk | None]:
-    """The status and the log chunk in :func:`watch_script`'s output (None for a part that says the job is gone)."""
-    lines = output.split("\n")
-    head = [line for line in lines if line.startswith(("job\t", "now\t"))]
-    rest = "\n".join(line for line in lines if not line.startswith(("job\t", "now\t")))
-    found = jobs.parse_status("\n".join(head))
-    return (found[0] if found else None), jobs.parse_logs(job_id, offset, rest)
-
-
-def follow(name: str, job_id: str, root: str = RUNS_DIR, out: Callable[[str], None] | None = None,
+def follow(name: str, job_id: str, root: str | None = None, out: Callable[[str], None] | None = None,
            seconds: float | None = None, say: Say = _say_on_stderr, sleep: Callable[[float], None] = time.sleep,
            clock: Callable[[], float] = time.monotonic) -> tuple[int | None, str]:
-    """Read the log of the detached command ``root/job_id`` on session ``name`` until it has ended and the whole log is
-    read, giving each new piece to ``out``; return its exit code (None when ``seconds`` passed first) and the whole
-    text read. Each read is one short cell; the pause between reads is here and grows while nothing new arrives."""
+    """Read the log of the detached command ``root/job_id`` (default :data:`schu_colab.jobs.RUNS_DIR`) on session
+    ``name`` until it has ended and the whole log is read, giving each new piece to ``out``; return its exit code
+    (None when ``seconds`` passed first) and the whole text read. Each read is one short cell; the pause between
+    reads is here and grows while nothing new arrives. A command that cannot end any more
+    (:func:`schu_colab.jobs.stuck`) raises :class:`SchuColabError` once its log is read."""
+    folder = root or jobs.RUNS_DIR
     deadline = None if seconds is None else clock() + seconds
     offset, pause, text = 0, FOLLOW_PAUSE, []
+    starting_since: float | None = None
     while True:
-        answer = run_snippet(name, watch_script(job_id, offset, root), SNIPPET_SECONDS, say, sleep)
+        answer = run_snippet(name, jobs.logs_script(job_id, offset, jobs.KERNEL_LOG_CHUNK, folder, packed=True),
+                             SNIPPET_SECONDS, say, sleep)
         if answer.exit != 0:
-            raise SchuColabError(f"reading {root}/{job_id}/log on {name} failed (exit {answer.exit}): "
+            raise SchuColabError(f"reading {folder}/{job_id}/log on {name} failed (exit {answer.exit}): "
                                  f"{last_line(answer.stderr)}", f"schu-colab doctor {name}")
-        status, chunk = parse_watch(job_id, offset, answer.stdout)
+        chunk = jobs.parse_logs(job_id, offset, answer.stdout)
         if chunk is None:
-            raise SchuColabError(f"the folder {root}/{job_id} is gone from {name}", f"schu-colab status {name}")
+            raise SchuColabError(f"the folder {folder}/{job_id} is gone from {name}", f"schu-colab status {name}")
         if chunk.text:
             text.append(chunk.text)
             if out is not None:
                 out(chunk.text)
         if chunk.complete:
             return chunk.exit_code, "".join(text)
-        if status is not None and status.state == "lost" and chunk.next_offset >= chunk.size:
-            raise SchuColabError(f"the command {root}/{job_id} on {name} ended without an exit code (its watcher "
-                                 f"was killed); its log is {root}/{job_id}/log", f"schu-colab status {name}")
-        if deadline is not None and clock() >= deadline:
+        now = clock()
+        starting_since = (starting_since or now) if chunk.runner == "starting" else None
+        error = jobs.stuck(chunk, name, folder, starting_since, now)
+        if error is not None:
+            raise error
+        if deadline is not None and now >= deadline:
             return None, "".join(text)
         if chunk.next_offset < chunk.size:
-            pause = FOLLOW_PAUSE  # more is waiting: read on at once
+            pause = FOLLOW_PAUSE  # more is waiting: read on after a short pause that lets a waiting caller in
             offset = chunk.next_offset
+            sleep(jobs.KERNEL_BACKLOG_PAUSE)
             continue
         pause = FOLLOW_PAUSE if chunk.next_offset > offset else min(FOLLOW_MAX_PAUSE, pause * FOLLOW_GROWTH)
         offset = chunk.next_offset
@@ -315,9 +348,9 @@ class KernelSession:
         does not exist, 124 after ``timeout`` (default :data:`schu_colab.ssh.RUN_SECONDS`).
 
         ``repeatable`` (the command is safe to run twice): one cell runs it and returns its stdout and stderr.
-        Otherwise it starts detached, once, in :data:`RUNS_DIR` and its log is read until it ends (``echo`` copies
-        it here as it arrives); stdout then holds stdout and stderr together, and after ``timeout`` the command goes
-        on running on the VM.
+        Otherwise it starts detached, once, in :data:`schu_colab.jobs.RUNS_DIR` and its log is read until it ends
+        (``echo`` copies it here as it arrives); stdout then holds stdout and stderr together. After ``timeout`` or
+        Ctrl-C the command goes on running on the VM, and the note on stderr names the ``job kill`` that stops it.
         """
         self.prepare()
         start = self.clock()
@@ -328,17 +361,25 @@ class KernelSession:
             answer = run_snippet(self.name, line, limit, self.say, self.sleep)
             return Result(answer.exit, answer.stdout, answer.stderr, round(self.clock() - start, 3))
         job_id = f"run-{time.strftime('%H%M%S')}-{secrets.token_hex(4)}"
-        started = start_detached(self.name, jobs.command_line(command), job_id, folder, RUNS_DIR, self.say,
-                                 self.sleep)
-        if started.exit != 0:
-            return Result(started.exit, started.stdout, started.stderr, round(self.clock() - start, 3))
-        left = max(0.0, limit - (self.clock() - start))
-        code, text = follow(self.name, job_id, RUNS_DIR, _write if echo else None, left, self.say, self.sleep,
-                            self.clock)
+        stop = (f"`schu-colab job kill {self.name} {job_id}` stops it, `schu-colab job logs {self.name} {job_id}` "
+                "reads its log")
+        try:
+            started = start_detached(self.name, jobs.command_line(command), job_id, folder, jobs.RUNS_DIR, self.say,
+                                     self.sleep)
+            if started.exit == NO_CWD:
+                return Result(started.exit, started.stdout, started.stderr, round(self.clock() - start, 3))
+            if started.exit != 0:
+                raise SchuColabError(f"starting the command on {self.name} failed (exit {started.exit}): "
+                                     f"{last_line(started.stderr) or 'no message'}", f"schu-colab doctor {self.name}")
+            left = max(0.0, limit - (self.clock() - start))
+            code, text = follow(self.name, job_id, jobs.RUNS_DIR, _write if echo else None, left, self.say,
+                                self.sleep, self.clock)
+        except KeyboardInterrupt:
+            sys.stderr.write(f"(interrupted; the command may go on running on the VM: {stop})\n")
+            raise
         seconds = round(self.clock() - start, 3)
         if code is None:
-            note = (f"(timed out after {limit:g} s; the command goes on running on the VM, its log is "
-                    f"{RUNS_DIR}/{job_id}/log)\n")
+            note = f"(timed out after {limit:g} s; the command goes on running on the VM: {stop})\n"
             if echo:
                 sys.stderr.write(note)
             return Result(124, text, note, seconds)

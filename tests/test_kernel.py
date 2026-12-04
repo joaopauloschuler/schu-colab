@@ -5,6 +5,7 @@ real, against ``tmp_path``)."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -29,6 +30,7 @@ class LocalKernel:
         self.running = 0
         self.overlaps = 0
         self.args: list[list[str]] = []
+        self.printed: list[int] = []
         self.guard = threading.Lock()
 
     def run_command(self, args: list[str], timeout_seconds: float) -> CommandResult:
@@ -47,6 +49,7 @@ class LocalKernel:
                 self.running -= 1
         if call in self.drop:
             return CommandResult(1, "RuntimeError: Connection was lost\n")
+        self.printed.append(len(done.stdout + done.stderr))  # what the colab CLI would copy into its history file
         return CommandResult(done.returncode, done.stdout + done.stderr)
 
 
@@ -56,7 +59,7 @@ def local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalKernel:
     monkeypatch.setattr(kernel, "run_command", fake.run_command)
     monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
     monkeypatch.setattr(kernel.sessions, "session_status", lambda name: None)
-    monkeypatch.setattr(kernel, "RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setattr(jobs, "RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setattr(kernel, "DEFAULT_CWD", str(tmp_path))
     monkeypatch.setattr(jobs, "DEFAULT_CWD", str(tmp_path))
@@ -147,6 +150,52 @@ def test_every_call_has_a_time_limit_and_holds_the_lock_only_while_it_runs(monke
         pass
 
 
+def test_the_lock_records_its_holder_says_a_long_wait_and_names_it_when_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kernel.sys, "argv", ["schu-colab", "run", "sc4"])
+    now = [0.0]
+    said: list[str] = []
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    with kernel.session_lock("sc4"):
+        pid, command = kernel.lock_holder(kernel.lock_file("sc4"))
+        assert (pid, command) == (os.getpid(), "schu-colab run sc4")
+        with pytest.raises(SchuColabError) as busy:  # flock locks per open file: a second open waits like another process
+            with kernel.session_lock("sc4", wait=8.0, say=said.append, sleep=sleep, clock=lambda: now[0]):
+                pass
+    assert said == [f"waiting for the colab exec lock of sc4, held by pid {os.getpid()} (schu-colab run sc4) "
+                    "(up to 8 s)"]
+    assert busy.value.kind == kernel.BUSY and busy.value.next_command == f"ps -o pid,etime,args -p {os.getpid()}"
+    assert kernel.lock_holder(kernel.lock_file("sc4")) == (None, "")  # cleared on release
+
+
+def test_a_waiting_caller_gets_its_turn_while_a_backlog_is_read(local: LocalKernel, monkeypatch: pytest.MonkeyPatch,
+                                                                tmp_path: Path) -> None:
+    monkeypatch.setattr(jobs, "KERNEL_LOG_CHUNK", 3072)
+    monkeypatch.setattr(jobs, "KERNEL_BACKLOG_PAUSE", 0.3)
+    runs = tmp_path / "runs"
+    started = kernel.start_detached("sc4", "head -c 12000 /dev/zero | tr '\\0' x; echo", "run-000000-0000000c",
+                                    str(tmp_path), str(runs), say=lambda line: None)
+    assert started.exit == 0
+    while not (runs / "run-000000-0000000c" / "exit").exists():
+        time.sleep(0.02)
+    ended: dict[str, float] = {}
+
+    def reader() -> None:
+        kernel.follow("sc4", "run-000000-0000000c", str(runs), say=lambda line: None)
+        ended["reader"] = time.monotonic()
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    while local.calls < 3:  # the reader is into its backlog of 4 reads
+        time.sleep(0.01)
+    kernel.run_snippet("sc4", "true", 10.0, say=lambda line: None)
+    ended["other"] = time.monotonic()
+    thread.join()
+    assert ended["other"] < ended["reader"]
+
+
 def test_two_callers_at_once_take_turns(local: LocalKernel) -> None:
     results: list[kernel.Answer] = []
 
@@ -179,15 +228,51 @@ def test_a_repeated_start_cell_starts_nothing_twice(local: LocalKernel, tmp_path
     assert (tmp_path / "starts").read_text(encoding="utf-8") == "ran\n"
 
 
-def test_run_in_a_missing_folder_exits_3_and_a_timeout_leaves_the_command_running(local: LocalKernel,
-                                                                                  tmp_path: Path) -> None:
+def test_run_in_a_missing_folder_exits_3_and_a_timeout_names_the_command_that_stops_it(
+        local: LocalKernel, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     missing = _session().run("true", cwd=str(tmp_path / "nowhere"))
     assert missing.exit == ssh.NO_CWD and "nowhere" in missing.stderr
     slow = _session().run("sleep 30", timeout=1.0)
     assert slow.exit == 124 and "goes on running on the VM" in slow.stderr
     [folder] = (tmp_path / "runs").iterdir()
-    assert f"{folder}/log" in slow.stderr
-    subprocess.run(["bash", "-c", jobs.kill_script(folder.name, str(tmp_path / "runs"))], check=False)
+    assert f"`schu-colab job kill sc4 {folder.name}` stops it" in slow.stderr
+    assert cli.main(["job", "kill", "sc4", "--route", "kernel", folder.name]) == 0
+    assert capsys.readouterr().out.startswith(f"{folder.name} done exit 143 killed")
+
+
+def test_ctrl_c_names_the_command_that_stops_it(local: LocalKernel, monkeypatch: pytest.MonkeyPatch,
+                                                capsys: pytest.CaptureFixture[str]) -> None:
+    def interrupted(*args: Any, **kwargs: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(kernel, "follow", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _session().run("sleep 30")
+    note = capsys.readouterr().err
+    job_id = note.split("job kill sc4 ", 1)[1].split("`", 1)[0]
+    assert "(interrupted; the command may go on running on the VM" in note
+    assert jobs.kill(_session(), job_id).killed
+
+
+def test_a_new_run_deletes_run_folders_that_ended_a_day_ago(local: LocalKernel, tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    old_day = time.time() - (jobs.RUN_KEEP_HOURS + 1) * 3600
+    for name, ended in (("run-000000-0000000a", True), ("run-000000-0000000b", False)):
+        (runs / name).mkdir(parents=True)
+        if ended:
+            (runs / name / "exit").write_text("0\n", encoding="utf-8")
+        for path in (runs / name, *(runs / name).iterdir()):
+            os.utime(path, (old_day, old_day))
+    result = _session().run("true")
+    assert result.exit == 0
+    left = sorted(path.name for path in runs.iterdir())
+    assert "run-000000-0000000a" not in left and "run-000000-0000000b" in left and len(left) == 2
+
+
+def test_a_long_log_reaches_the_cells_gzip_compressed(local: LocalKernel) -> None:
+    result = _session().run("for i in $(seq 4000); do echo step $i loss 0.25 lr 0.0001; done")
+    assert result.exit == 0 and len(result.stdout) > 100_000
+    assert sum(local.printed) < len(result.stdout) / 4
 
 
 def test_a_repeatable_command_runs_in_one_cell(local: LocalKernel) -> None:
