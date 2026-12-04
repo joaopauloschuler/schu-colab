@@ -37,6 +37,13 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   only while Colab refuses it, ends the SSH connections to NAME on the VM (one from another computer too) and
   the leftovers on the local computer, then reconnects. A `run`, `push`, `pull` or `sync` in flight starts its
   call again from the start; port forwards end; detached jobs and services keep running.
+- **SSH refused with "Forbidden (HTTP 403)"** (seen on new L4 and CPU sessions since 2026-12-03; cause
+  unknown): `ssh NAME --reset` does not help. `run` and `job` then go through `colab exec` by themselves (the
+  kernel route; stderr says `route: kernel`, `--json` has `route`); `--route kernel` (or
+  `SCHU_COLAB_ROUTE=kernel`) picks it on purpose. A `run` there starts detached on the VM and its output
+  (stdout and stderr together) arrives in pieces; after `--timeout` or Ctrl-C it goes on running there. Jobs keep
+  one layout on both routes. `push`, `pull`, `sync`, `setup`, `serve`, `forward` and `replay` still need SSH;
+  `colab upload -s NAME LOCAL REMOTE` and `colab download -s NAME REMOTE LOCAL` copy single files.
 
 ## Recipes
 

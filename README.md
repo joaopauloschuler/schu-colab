@@ -52,7 +52,7 @@ schu-colab cost gpu1
 | `stop NAME` | stops exactly NAME, with its keepalive, SSH connection and forwards |
 | `keepalive NAME` | keeps the kernel active from the local computer; `--status`, `--stop` |
 | `cost [NAME]` | hours and compute units per session, the total and the balance |
-| `run NAME -- COMMAND` | runs a command over SSH and exits with its exit code |
+| `run NAME -- COMMAND` | runs a command over SSH (or `colab exec` when SSH is refused) and exits with its exit code |
 | `ssh NAME` | prints the ssh command line for NAME; `--reset` ends stuck SSH connections |
 | `push NAME LOCAL [REMOTE]` | copies a file or folder to the VM |
 | `pull NAME REMOTE [LOCAL]` | copies a file or folder from the VM |

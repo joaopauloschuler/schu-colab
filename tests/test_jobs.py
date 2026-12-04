@@ -22,11 +22,13 @@ class LocalVm:
     with pipes for stdout and stderr: a detached job that kept a pipe open would make ``run`` wait."""
 
     name = "sc5"
+    route = "ssh"
 
     def __init__(self) -> None:
         self.lines: list[str] = []
 
-    def run(self, command: str, cwd: str | None = None, timeout: float | None = None) -> Result:
+    def run(self, command: str, cwd: str | None = None, timeout: float | None = None,
+            repeatable: bool = False) -> Result:
         line = remote_command(command, cwd or jobs.DEFAULT_CWD)  # /content does not exist here
         self.lines.append(line)
         start = time.monotonic()
@@ -141,8 +143,8 @@ def test_a_job_records_its_exit_code_log_and_cwd(vm: LocalVm, tmp_path: Path) ->
     assert (job.state, job.exit_code, job.killed) == ("done", 7, False)
     assert job.seconds is not None and job.seconds >= 0
     folder = Path(jobs.JOBS_DIR) / "j7"
-    assert sorted(path.name for path in folder.iterdir()) == ["cmd", "ended", "exit", "log", "pid", "runner",
-                                                              "started"]
+    assert sorted(path.name for path in folder.iterdir()) == ["cmd", "ended", "exit", "log", "once", "pid",
+                                                              "runner", "started"]
     whole = jobs.logs(vm, "j7")
     assert whole.text == f"{tmp_path / 'work'}\ntwo words\n" and whole.complete
     tail = jobs.logs(vm, "j7", whole.next_offset)
@@ -213,6 +215,13 @@ def test_wait_raises_on_a_lost_job(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # -- CLI --------------------------------------------------------------------------------------------
 
+@pytest.fixture
+def ssh_opens(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SSH connection opens (the job functions themselves are faked in each test)."""
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)
+
+
+@pytest.mark.usefixtures("ssh_opens")
 def test_cli_start_prints_the_id(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     seen: dict[str, Any] = {}
 
@@ -228,6 +237,7 @@ def test_cli_start_prints_the_id(monkeypatch: pytest.MonkeyPatch, capsys: pytest
 
 @pytest.mark.parametrize(("job", "code"), [(JobStatus("j", "done", 7), 7), (JobStatus("j", "running"), 124),
                                            (JobStatus("j", "done", 0), 0)])
+@pytest.mark.usefixtures("ssh_opens")
 def test_cli_wait_exits_with_the_job_code(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
                                           job: JobStatus, code: int) -> None:
     monkeypatch.setattr(jobs, "wait", lambda session, job_id, timeout: job)
@@ -236,6 +246,7 @@ def test_cli_wait_exits_with_the_job_code(monkeypatch: pytest.MonkeyPatch, capsy
     assert (out["command"], out["exit"], out["timed_out"]) == ("job wait", code, code == 124)
 
 
+@pytest.mark.usefixtures("ssh_opens")
 def test_cli_status_does_not_exit_with_the_job_code(monkeypatch: pytest.MonkeyPatch,
                                                     capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(jobs, "status", lambda session, job_id: JobStatus(job_id, "done", 7, seconds=20.1))
@@ -245,6 +256,7 @@ def test_cli_status_does_not_exit_with_the_job_code(monkeypatch: pytest.MonkeyPa
     assert cli.main(["job", "status", "sc5", "j"]) == 1
 
 
+@pytest.mark.usefixtures("ssh_opens")
 def test_cli_logs_from_offset_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(jobs, "logs", lambda session, job_id, offset: jobs.LogChunk(job_id, "x\n", offset,
                                                                                    offset + 2, 9, False))

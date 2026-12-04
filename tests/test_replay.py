@@ -33,6 +33,7 @@ def vm(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return Result(1 if "fail" in command else 0, "", "", 0.1)
 
     monkeypatch.setattr("schu_colab.ssh.Session.run", run)
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     monkeypatch.setattr(jobs, "start", lambda session, command, cwd=None, job_id=None, files=None:
                         JobStatus(job_id or "j1", "running", cmd=str(command)))
 

@@ -56,6 +56,7 @@ class Here:
         self.scripts: list[str] = []
         self.exec_results = [CommandResult(0, vm_line())]
         self.refusals = 0                  # opens Colab refuses with HTTP 429 before one succeeds
+        self.refusal = REFUSAL             # what colab ssh prints when it refuses
         self.listed_checks = 0
         self.listed = True
         self.now = 0.0
@@ -85,7 +86,7 @@ class Here:
     def ssh_command(self, args: list[str], timeout_seconds: float) -> CommandResult:
         if "ControlMaster=yes" in args and self.refusals:
             self.refusals -= 1
-            Path(self.vm.option(args, "ProxyCommand").rsplit("2>", 1)[1]).write_text(REFUSAL, encoding="utf-8")
+            Path(self.vm.option(args, "ProxyCommand").rsplit("2>", 1)[1]).write_text(self.refusal, encoding="utf-8")
             return CommandResult(255, "")
         return self.vm.run_command(args, timeout_seconds)
 
@@ -470,6 +471,26 @@ def test_the_429_error_and_doctor_name_the_reset(here: Here) -> None:
     assert error.value.next_command == "schu-colab ssh sc3 --reset" and error.value.kind == ssh.REFUSED
     check = ssh.check_connection("sc3")
     assert not check.ok and check.fix == "schu-colab ssh sc3 --reset"
+
+
+FORBIDDEN = ("[colab] Forbidden (HTTP 403): the server refused this request; the runtime-proxy token may lack "
+             "permission for this action. (A runtime without SSH enabled returns 404, not 403.)\n")
+
+
+def test_the_403_error_says_reset_does_not_help_and_names_the_kernel_route(here: Here) -> None:
+    here.refusals, here.refusal = 9, FORBIDDEN
+    with pytest.raises(SchuColabError) as error:
+        ssh.Session("sc3", say=lambda line: None).run("true")
+    assert error.value.kind == ssh.REFUSED_403
+    assert "HTTP 403" in error.value.message and "`schu-colab ssh sc3 --reset` does not help" in error.value.message
+    assert "push, pull, sync, setup, serve, forward, replay and the ssh login need SSH" in error.value.message
+    assert error.value.next_command == "schu-colab run sc3 --route kernel -- COMMAND..."
+    check = ssh.check_connection("sc3")
+    assert not check.ok and check.fix == "schu-colab run sc3 --route kernel -- COMMAND..."
+    result = _reset(here)  # the reset tries a new connection first; a 403 is not a 429, so nothing ends
+    assert not result["ok"] and not result["reset"] and "does not help" in result["reason"]
+    assert result["next"] == "schu-colab run sc3 --route kernel -- COMMAND..."
+    assert here.execs == [] and here.signals == []
 
 
 def test_json_and_text_output_report_both_sides_and_the_forwards(here: Here, capsys: pytest.CaptureFixture[str]

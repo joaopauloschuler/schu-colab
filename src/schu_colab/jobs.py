@@ -2,8 +2,12 @@
 
 - **Folder**: each job lives in ``JOBS_DIR/<id>/`` on the VM: ``cmd`` (the shell line), ``runner``
   (the pid of the watcher), ``pid`` (the job's process group), ``log`` (stdout and stderr),
-  ``started``/``ended`` (VM epoch seconds), ``exit`` (written last, when the job ends) and
-  ``killed`` (when ``kill`` stopped it).
+  ``started``/``ended`` (VM epoch seconds), ``exit`` (written last, when the job ends),
+  ``killed`` (when ``kill`` stopped it) and ``once`` (the start's one-time mark).
+- **Routes**: every operation is one shell snippet given to ``session.run``, so the same snippets and
+  the same folders serve SSH (:class:`schu_colab.ssh.Session`) and the kernel route
+  (:class:`schu_colab.kernel.KernelSession`); a job started over one route is read over the other.
+  Every snippet is safe to run twice (the kernel route repeats a cell whose answer was lost).
 - **Start**: ``setsid nohup bash -c RUNNER`` with stdin, stdout and stderr all redirected, after a
   plain ``;`` (the ``cd DIR || exit 3;`` shape of :func:`schu_colab.ssh.remote_command`): nothing
   holds the ssh channel, so the start returns at once. The runner starts the job with ``setsid``
@@ -27,7 +31,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Union
 
 from schu_colab import ledger
 from schu_colab.errors import SchuColabError
@@ -35,14 +39,17 @@ from schu_colab.process import last_line
 from schu_colab.ssh import DEFAULT_CWD, NO_CWD
 
 if TYPE_CHECKING:
+    from schu_colab.kernel import KernelSession
     from schu_colab.ssh import Session
 
 #: Where job folders live on the VM.
 JOBS_DIR = "/content/.schu-colab/jobs"
 #: A job id: letters, digits, ``.``, ``_`` and ``-``; starts with a letter or digit.
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-#: The most log bytes one :func:`logs` call returns.
+#: The most log bytes one :func:`logs` call returns, over SSH and over the kernel route (where a cell's answer
+#: passes through base64 twice).
 LOG_CHUNK = 4 * 1024 * 1024
+KERNEL_LOG_CHUNK = 256 * 1024
 #: Exit code of ``job wait`` when its ``--timeout`` passes first.
 WAIT_TIMED_OUT = 124
 #: Seconds between polls of ``wait`` (growing from the first to the last) and of ``logs --follow``.
@@ -95,29 +102,34 @@ def command_line(command: str | Sequence[str]) -> str:
     return line
 
 
-def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping[str, str] | None = None) -> str:
+def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping[str, str] | None = None,
+                 once: str = "") -> str:
     """The shell lines that make the job folder, write ``files`` (name to text) into it, start the runner
     detached and print the job's ``pid``.
 
     Every fd of the detached runner is redirected and the ``&`` follows a plain line, so the ssh
     channel closes as soon as these lines end (they wait up to 2 s for the runner's ``pid``). When
-    the folder exists, holds the same ``cmd`` and its runner is alive, the lines print that job's
-    ``pid`` and succeed (a start retried after a dropped connection); otherwise they exit
-    :data:`ID_TAKEN`.
+    the folder exists and its ``once`` file holds ``once`` (these same lines ran before), or it holds the same
+    ``cmd`` and its runner is alive, the lines print that job's ``pid`` and succeed (a start retried after a
+    dropped connection starts nothing); otherwise they exit :data:`ID_TAKEN`.
     """
     write_cmd = f"printf '%s\\n' {shlex.quote(command)}"
     wait_pid = 'i=0; while [ ! -s "$d/pid" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done'
+    mark = shlex.quote(once)
     return "\n".join([
         f"mkdir -p {shlex.quote(root)} || exit {NO_FOLDER}",
         f"d={shlex.quote(job_dir(job_id, root))}",
         'if ! mkdir "$d" 2>/dev/null; then',
         f"  {wait_pid}",
+        *([f'  if [ "$(cat "$d/once" 2>/dev/null)" = {mark} ]; then cat "$d/pid" 2>/dev/null; exit 0; fi']
+          if once else []),
         '  r=$(cat "$d/runner" 2>/dev/null)',
         f'  if {write_cmd} | cmp -s - "$d/cmd" && [ ! -e "$d/exit" ] && [ -n "$r" ] && kill -0 "$r" 2>/dev/null; then',
         '    cat "$d/pid"; exit 0',
         "  fi",
         f"  echo 'job {job_id} already exists' >&2; exit {ID_TAKEN}",
         "fi",
+        *([f'printf \'%s\' {mark} > "$d/once" || exit {NO_FOLDER}'] if once else []),
         *[f"printf '%s' {shlex.quote(text)} > \"$d/{name}\" || exit {NO_FOLDER}"
           for name, text in (files or {}).items()],
         f'{write_cmd} > "$d/cmd" || exit {NO_FOLDER}',
@@ -221,7 +233,8 @@ class JobStatus:
 @dataclass(frozen=True)
 class LogChunk:
     """Log text of one job from byte ``offset`` to ``next_offset``; ``size`` is the log's size then and
-    ``done`` whether the job had ended (then ``next_offset == size`` means the whole log was read)."""
+    ``done`` whether the job had ended (then ``next_offset == size`` means the whole log was read, and
+    ``exit_code`` is the job's)."""
 
     id: str
     text: str
@@ -229,6 +242,7 @@ class LogChunk:
     next_offset: int
     size: int
     done: bool
+    exit_code: int | None = None
 
     @property
     def complete(self) -> bool:
@@ -308,14 +322,20 @@ def parse_logs(job_id: str, offset: int, output: str) -> LogChunk | None:
     data = base64.b64decode("".join(lines[1].split())) if len(lines) > 1 else b""
     done = exit_text != "-"
     keep = len(data) if done and offset + len(data) >= size else _complete_utf8(data)
-    return LogChunk(job_id, data[:keep].decode("utf-8", "replace"), offset, offset + keep, size, done)
+    return LogChunk(job_id, data[:keep].decode("utf-8", "replace"), offset, offset + keep, size, done,
+                    _integer(exit_text) if done else None)
 
 
 # -- the operations (each one Session.run call, except wait and follow) ----------------------------
 
-def run_script(session: Session, script: str, what: str, cwd: str | None = None) -> str:
-    """Run the snippet ``script`` on the session and return its stdout; a failure raises :class:`SchuColabError`."""
-    result = session.run(script, cwd=cwd, timeout=CALL_SECONDS)
+#: Either way to reach a VM: over SSH or over the kernel route.
+VmSession = Union["Session", "KernelSession"]
+
+
+def run_script(session: VmSession, script: str, what: str, cwd: str | None = None) -> str:
+    """Run the snippet ``script`` (safe to run twice) on the session and return its stdout; a failure raises
+    :class:`SchuColabError`."""
+    result = session.run(script, cwd=cwd, timeout=CALL_SECONDS, repeatable=True)
     if result.exit == NO_CWD and cwd:
         raise SchuColabError(f"the folder {cwd} does not exist on {session.name}",
                              f"schu-colab run {session.name} -- mkdir -p {shlex.quote(cwd)}")
@@ -327,11 +347,11 @@ def run_script(session: Session, script: str, what: str, cwd: str | None = None)
     return result.stdout
 
 
-def _gone(session: Session, job_id: str) -> SchuColabError:
+def _gone(session: VmSession, job_id: str) -> SchuColabError:
     return SchuColabError(f"no job {job_id} on {session.name}", f"schu-colab job list {session.name}")
 
 
-def start(session: Session, command: str | Sequence[str], cwd: str | None = None,
+def start(session: VmSession, command: str | Sequence[str], cwd: str | None = None,
           job_id: str | None = None, files: Mapping[str, str] | None = None) -> JobStatus:
     """Start ``command`` detached on the VM in ``cwd`` (default ``/content``) and return its status.
 
@@ -342,33 +362,36 @@ def start(session: Session, command: str | Sequence[str], cwd: str | None = None
     from schu_colab import steplog  # the command log notes the job as soon as it runs
     job_id = check_id(job_id) if job_id else new_id()
     line = command_line(command)
-    run_script(session, start_script(job_id, line, JOBS_DIR, files), f"starting job {job_id}", cwd or DEFAULT_CWD)
+    run_script(session, start_script(job_id, line, JOBS_DIR, files, once=secrets.token_hex(8)), f"starting job {job_id}",
+               cwd or DEFAULT_CWD)
     steplog.job_started(job_id, line)
     return status(session, job_id)
 
 
-def status(session: Session, job_id: str) -> JobStatus:
+def status(session: VmSession, job_id: str) -> JobStatus:
     """The status of job ``job_id`` (state ``gone`` when its folder does not exist)."""
     found = _recorded(session, parse_status(run_script(session, status_script([check_id(job_id)], JOBS_DIR),
                                                         f"job status {job_id}")))
     return found[0] if found else JobStatus(job_id, "gone")
 
 
-def jobs(session: Session) -> list[JobStatus]:
+def jobs(session: VmSession) -> list[JobStatus]:
     """Every job on the session, oldest first."""
     return _recorded(session, parse_status(run_script(session, status_script((), JOBS_DIR), "listing jobs")))
 
 
-def _recorded(session: Session, found: list[JobStatus]) -> list[JobStatus]:
+def _recorded(session: VmSession, found: list[JobStatus]) -> list[JobStatus]:
     """``found``, after writing the ended jobs among them to the cost ledger."""
     ledger.record_jobs(session.name, [(job.id, job.seconds, job.started) for job in found if job.state == "done"])
     return found
 
 
-def logs(session: Session, job_id: str, offset: int = 0, limit: int = LOG_CHUNK) -> LogChunk:
-    """The log of job ``job_id`` from byte ``offset``: pass ``next_offset`` back to read only what is new."""
+def logs(session: VmSession, job_id: str, offset: int = 0, limit: int | None = None) -> LogChunk:
+    """The log of job ``job_id`` from byte ``offset`` (at most ``limit`` bytes, default :data:`LOG_CHUNK`, over the
+    kernel route :data:`KERNEL_LOG_CHUNK`): pass ``next_offset`` back to read only what is new."""
     if offset < 0:
         raise SchuColabError("the log offset must be 0 or more", f"schu-colab job logs {session.name} {job_id}")
+    limit = limit or (KERNEL_LOG_CHUNK if session.route == "kernel" else LOG_CHUNK)
     output = run_script(session, logs_script(check_id(job_id), offset, limit, JOBS_DIR), f"reading the log of {job_id}")
     chunk = parse_logs(job_id, offset, output)
     if chunk is None:
@@ -376,7 +399,7 @@ def logs(session: Session, job_id: str, offset: int = 0, limit: int = LOG_CHUNK)
     return chunk
 
 
-def follow(session: Session, job_id: str, offset: int = 0, out: Callable[[str], None] | None = None,
+def follow(session: VmSession, job_id: str, offset: int = 0, out: Callable[[str], None] | None = None,
            sleep: Callable[[float], None] = time.sleep) -> LogChunk:
     """Read the log from ``offset`` until the job has ended and the whole log is read, giving each piece
     to ``out``; return the last chunk (its ``next_offset`` is the end of the log)."""
@@ -391,7 +414,7 @@ def follow(session: Session, job_id: str, offset: int = 0, out: Callable[[str], 
         offset = chunk.next_offset
 
 
-def wait(session: Session, job_id: str, timeout: float | None = None, sleep: Callable[[float], None] = time.sleep,
+def wait(session: VmSession, job_id: str, timeout: float | None = None, sleep: Callable[[float], None] = time.sleep,
          clock: Callable[[], float] = time.monotonic) -> JobStatus:
     """Poll job ``job_id`` until it is done (or ``timeout`` seconds pass: then it is still running).
     A job that is gone or lost raises :class:`SchuColabError`."""
@@ -416,7 +439,7 @@ def wait(session: Session, job_id: str, timeout: float | None = None, sleep: Cal
         polls += 1
 
 
-def kill(session: Session, job_id: str) -> JobStatus:
+def kill(session: VmSession, job_id: str) -> JobStatus:
     """Kill job ``job_id``'s whole process group (TERM, then KILL after 5 s) and return its status."""
     answer = run_script(session, kill_script(check_id(job_id), JOBS_DIR), f"killing job {job_id}").strip()
     if answer == "gone":
@@ -426,7 +449,7 @@ def kill(session: Session, job_id: str) -> JobStatus:
     return status(session, job_id)
 
 
-def remove(session: Session, job_id: str) -> str:
+def remove(session: VmSession, job_id: str) -> str:
     """Delete the folder of job ``job_id`` when it has ended, so its id can be used again; return
     ``removed``, ``gone`` (there was none) or ``running`` (left alone)."""
     return run_script(session, remove_script(check_id(job_id), JOBS_DIR), f"removing job {job_id}").strip()
@@ -448,26 +471,31 @@ def format_job(job: JobStatus) -> str:
     return " ".join(parts)
 
 
-def _session(args: argparse.Namespace) -> Session:
-    from schu_colab.ssh import Session
-    return Session(args.name)
+def _session(args: argparse.Namespace) -> VmSession:
+    from schu_colab.routes import open_session  # routes imports ssh, which imports this module
+    return open_session(args.name, args.route)
 
 
 def _run_start(args: argparse.Namespace) -> dict[str, Any]:
     words = args.passed
     command: str | list[str] = words[0] if len(words) == 1 else words
-    job = start(_session(args), command, args.cwd, args.id)
-    return {"command": "job start", "ok": True, "session": args.name, **job.as_dict()}
+    session = _session(args)
+    job = start(session, command, args.cwd, args.id)
+    return {"command": "job start", "ok": True, "session": args.name, "route": session.route, **job.as_dict()}
 
 
 def _run_status(args: argparse.Namespace) -> dict[str, Any]:
-    job = status(_session(args), args.id)
-    return {"command": "job status", "ok": job.state != "gone", "session": args.name, **job.as_dict()}
+    session = _session(args)
+    job = status(session, args.id)
+    return {"command": "job status", "ok": job.state != "gone", "session": args.name, "route": session.route,
+            **job.as_dict()}
 
 
 def _run_list(args: argparse.Namespace) -> dict[str, Any]:
-    found = jobs(_session(args))
-    return {"command": "job list", "ok": True, "session": args.name, "jobs": [job.as_dict() for job in found]}
+    session = _session(args)
+    found = jobs(session)
+    return {"command": "job list", "ok": True, "session": args.name, "route": session.route,
+            "jobs": [job.as_dict() for job in found]}
 
 
 def _write(text: str) -> None:
@@ -479,26 +507,30 @@ def _run_logs(args: argparse.Namespace) -> dict[str, Any]:
     session = _session(args)
     if args.follow:
         chunk = follow(session, args.id, args.offset, None if args.json else _write)
-        return {"command": "job logs", "ok": True, "session": args.name, **chunk.as_dict(), "offset": args.offset}
+        return {"command": "job logs", "ok": True, "session": args.name, "route": session.route, **chunk.as_dict(),
+                "offset": args.offset}
     chunk = logs(session, args.id, args.offset)
     if not args.json:
         _write(chunk.text)
         if chunk.next_offset < chunk.size:
             print(f"next: schu-colab job logs {args.name} {args.id} --from {chunk.next_offset}", file=sys.stderr)
-    return {"command": "job logs", "ok": True, "session": args.name, **chunk.as_dict()}
+    return {"command": "job logs", "ok": True, "session": args.name, "route": session.route, **chunk.as_dict()}
 
 
 def _run_wait(args: argparse.Namespace) -> dict[str, Any]:
-    job = wait(_session(args), args.id, args.timeout)
+    session = _session(args)
+    job = wait(session, args.id, args.timeout)
     timed_out = job.running
     code = WAIT_TIMED_OUT if timed_out else int(job.exit_code or 0)
-    return {"command": "job wait", "ok": not timed_out and code == 0, "session": args.name, "timed_out": timed_out,
-            **job.as_dict(), "exit": code}
+    return {"command": "job wait", "ok": not timed_out and code == 0, "session": args.name, "route": session.route,
+            "timed_out": timed_out, **job.as_dict(), "exit": code}
 
 
 def _run_kill(args: argparse.Namespace) -> dict[str, Any]:
-    job = kill(_session(args), args.id)
-    return {"command": "job kill", "ok": not job.running, "session": args.name, **job.as_dict()}
+    session = _session(args)
+    job = kill(session, args.id)
+    return {"command": "job kill", "ok": not job.running, "session": args.name, "route": session.route,
+            **job.as_dict()}
 
 
 def _render_job(result: dict[str, Any]) -> str:
@@ -516,22 +548,27 @@ def _render_list(result: dict[str, Any]) -> str:
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab job start|status|list|logs|wait|kill``."""
+    from schu_colab.routes import add_route_option  # routes imports ssh, which imports this module
     job = subparsers.add_parser(
         "job", parents=[parent], help="detached jobs that survive a dropped SSH connection",
         description=f"Run shell commands detached on a session (setsid nohup), each in {JOBS_DIR}/<id>/ with its "
-                    "cmd, pid, log (stdout and stderr), started/ended times and exit code.")
+                    "cmd, pid, log (stdout and stderr), started/ended times and exit code. Every verb goes over SSH, "
+                    "or through `colab exec` (the kernel route, said on stderr; --json: route) when Colab refuses "
+                    "SSH with HTTP 403 or with --route kernel; both routes use the same folders, so a job started "
+                    "over one is read over the other.")
     verbs = job.add_subparsers(dest="job_command", metavar="VERB", required=True)
 
     def verb(name: str, help_text: str, description: str) -> argparse.ArgumentParser:
         parser = verbs.add_parser(name, parents=[parent], help=help_text, description=description)
         parser.add_argument("name", metavar="NAME")
+        add_route_option(parser)
         return parser
 
     start_parser = verb("start", "start a command detached; print its id",
                         "Start COMMAND detached on the session NAME in /content (or --cwd) and print the job id. "
                         "One word is a shell line; several words are quoted one by one. The same command under the id of a running "
                         "job returns that job; another command under a taken id is refused.")
-    start_parser.usage = "schu-colab job start NAME [--cwd DIR] [--id ID] [--json] -- COMMAND..."
+    start_parser.usage = "schu-colab job start NAME [--cwd DIR] [--id ID] [--route auto|ssh|kernel] [--json] -- COMMAND..."
     start_parser.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     start_parser.add_argument("--id", metavar="ID", help="the job id (default: HHMMSS-xxxx)")
     start_parser.set_defaults(handler=_run_start, render=lambda result: result["id"], takes_command=True)

@@ -140,6 +140,9 @@ class Session:
     a context manager. ``name`` must already exist (``schu-colab new``); nothing here creates one.
     """
 
+    #: How this object reaches the VM (:mod:`schu_colab.kernel` has the other route).
+    route = "ssh"
+
     def __init__(self, name: str, say: Say = _say_on_stderr, socket_dir: Path | None = None) -> None:
         self.name = name
         self.say = say
@@ -278,13 +281,14 @@ class Session:
         return stream_command(self.ssh_args("-o", "ControlMaster=no", LOGIN, line), timeout_seconds, echo)
 
     def run(self, command: str | Sequence[str], cwd: str | None = None, timeout: float | None = None,
-            echo: bool = False) -> Result:
+            echo: bool = False, repeatable: bool = False) -> Result:
         """Run ``command`` on the VM in ``cwd`` (default ``/content``) and return its :class:`Result`.
 
         ``command`` is a shell line or a list of words. ``timeout`` (default :data:`RUN_SECONDS`)
         stops the local ssh (exit 124); the remote command may go on running. ``echo`` copies
         stdout and stderr here as they arrive. When the call fails with 255 and the master is gone,
-        it reconnects once and runs the command again.
+        it reconnects once and runs the command again. ``repeatable`` (the command is safe to run
+        twice) changes nothing here; :meth:`schu_colab.kernel.KernelSession.run` uses it.
         """
         line = remote_command(command, cwd)
         start = time.monotonic()
@@ -418,6 +422,10 @@ def end_master(name: str) -> bool:
 ALREADY_CONNECTED = ("HTTP 429", "Already-active SSH session")
 #: The :class:`SchuColabError` kind of that refusal.
 REFUSED = "ssh-refused-429"
+#: What ``colab ssh`` says when Colab refuses the SSH WebSocket itself (seen on new L4 sessions on 2026-12-03).
+FORBIDDEN = "(HTTP 403)"
+#: The :class:`SchuColabError` kind of that refusal.
+REFUSED_403 = "ssh-refused-403"
 
 
 def _read_text(path: Path) -> str:
@@ -439,6 +447,14 @@ def open_error(name: str, code: int, ssh_output: str, proxy_output: str) -> Schu
             "the VM (one from another computer too) and the leftovers here, then reconnects; detached jobs and services "
             "keep running (`schu-colab ssh --help` says what else ends)",
             f"schu-colab ssh {name} --reset", kind=REFUSED)
+    if FORBIDDEN in proxy_output + ssh_output:
+        return SchuColabError(
+            f"cannot open an SSH connection to {name}: Colab refuses it with HTTP 403 ({reason}). "
+            f"`schu-colab ssh {name} --reset` does not help (it is for HTTP 429). `run` and `job` reach {name} without "
+            "SSH, through `colab exec` (the kernel route): they take it by themselves after this refusal, or with "
+            "--route kernel. push, pull, sync, setup, serve, forward, replay and the ssh login need SSH; "
+            f"`colab upload -s {name} LOCAL REMOTE` and `colab download -s {name} REMOTE LOCAL` copy single files",
+            f"schu-colab run {name} --route kernel -- COMMAND...", kind=REFUSED_403)
     if not reason:
         reason = f"ssh exited with code {code} and printed no reason"
     return SchuColabError(f"cannot open an SSH connection to {name}: {reason}", f"schu-colab status {name}")
@@ -462,10 +478,12 @@ def check_connection(name: str) -> doctor.Check:
 # -- commands ---------------------------------------------------------------------------------------
 
 def _run_run(args: argparse.Namespace) -> dict[str, Any]:
+    from schu_colab.routes import open_session  # routes imports this module
     words = args.passed
     command: str | list[str] = words[0] if len(words) == 1 else words
-    result = Session(args.name).run(command, cwd=args.cwd, timeout=args.timeout, echo=not args.json)
-    return {"command": "run", "ok": result.ok, "session": args.name, **result.as_dict()}
+    session = open_session(args.name, args.route)
+    result = session.run(command, cwd=args.cwd, timeout=args.timeout, echo=not args.json)
+    return {"command": "run", "ok": result.ok, "session": args.name, "route": session.route, **result.as_dict()}
 
 
 def _run_ssh(args: argparse.Namespace) -> dict[str, Any]:
@@ -489,14 +507,20 @@ def _render_ssh(result: dict[str, Any]) -> str:
 
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab run`` and ``schu-colab ssh``."""
+    from schu_colab.routes import add_route_option  # routes imports this module
     run = subparsers.add_parser(
-        "run", parents=[parent], help="run a command on a session over SSH", usage="schu-colab run NAME "
-        "[--cwd DIR] [--timeout SECONDS] [--json] -- COMMAND...",
+        "run", parents=[parent], help="run a command on a session over SSH (or colab exec)", usage="schu-colab run "
+        "NAME [--cwd DIR] [--timeout SECONDS] [--route auto|ssh|kernel] [--json] -- COMMAND...",
         description="Run COMMAND on the session NAME in /content (or --cwd), streaming its stdout and stderr; "
                     "exit with its exit code: 3 when --cwd does not exist, 124 after --timeout (the remote command "
                     "may go on running). One word is a shell line ('ls | wc -l'); several words are quoted one by one. "
-                    "When the connection drops, it reconnects once and runs COMMAND again.")
+                    "When the connection drops, it reconnects once and runs COMMAND again. When Colab refuses SSH "
+                    "with HTTP 403 (or with --route kernel), COMMAND runs through `colab exec` instead (the kernel "
+                    "route, said on stderr; --json: route): it starts detached on the VM, once, with its log in "
+                    "/content/.schu-colab/runs/<id>/, and its output (stdout and stderr together) arrives in pieces, "
+                    "one short colab exec call each; after --timeout or Ctrl-C it goes on running there.")
     run.add_argument("name", metavar="NAME")
+    add_route_option(run)
     run.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     run.add_argument("--timeout", type=float, metavar="SECONDS",
                      help=f"stop waiting after this long, exit 124 (default {RUN_SECONDS:g})")

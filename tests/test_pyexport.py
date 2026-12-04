@@ -181,6 +181,7 @@ def test_old_lines_are_rebuilt_and_steps_without_what_they_need_are_refused(tmp_
 def test_log_save_writes_a_private_python_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                                                capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr("schu_colab.ssh.Session.run", lambda self, command, **kwargs: Result(0, "", "", 0.1))
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     assert cli.main(["run", "s1", "--", "echo", "hi"]) == 0
     target = tmp_path / "experiment.py"
     capsys.readouterr()

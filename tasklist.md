@@ -135,7 +135,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 33 — `log NAME --save FILE --steps LIST`.** Save only some log steps (`3,7-9`, numbered as `log NAME`
   lists them) as .yaml, .sh or .py, such as one model's benchmark job and the setup it needs; the failed-step rule
   still applies; the saved file numbers them from 1; only the chosen steps' jobs are asked about on the session.
-- [ ] **Step 34 — when Colab refuses SSH with HTTP 403.** Seen on 2026-12-03 from the neural-api project: two new L4
+- [~] **Step 34 — when Colab refuses SSH with HTTP 403.** Seen on 2026-12-03 from the neural-api project: two new L4
   sessions (`qg-l4`, `qg-l4b`; colab CLI 0.8.0) refused every `colab ssh --proxy-mode` at the WebSocket upgrade to
   `wss://8080-…prod.r.colab.dev/colab/ssh` with status 403 and body `{"message":"Forbidden"}`, on the first
   connection ever made to each session. `colab sessions` listed the session, `colab exec`, `colab upload` and
@@ -155,9 +155,45 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      per-session `flock` on the local computer lets one `colab` call run at a time (it does not cover callers
      that bypass it, the keepalive among them, or another computer). `setup`, `serve`
      and `forward` need a decision of their own (a port forward has no kernel route).
+     Done 2026-12-04 (Part A, `run` and `job`): `src/schu_colab/kernel.py` is the kernel-route core:
+     `session_lock(NAME, wait)` (`flock` on `~/.cache/schu-colab/kernel/<hash>.lock` on the local computer, held
+     for one `colab exec` call and never across a pause; `wait=0` tries once and raises kind `kernel-busy`, for the
+     keepalive), `exec_cell` (one cell in a namespace of its own between begin and end marks; a local time limit on
+     every call, the cell's limit + 90 s; up to 4 calls with pauses of 4, 7 and 10 s when a mark is missing;
+     "appears to be lost" raises kind `gone`), `run_snippet` (a shell line safe to run twice, in one cell, killed at
+     its limit), `start_detached` (once, in the job layout, with a one-time mark file `once`), `follow` (short log
+     reads, the pause on the local computer, 1 s growing to 10 s) and `KernelSession` (the `run` of `Session`).
+     `src/schu_colab/routes.py` chooses the route: `--route auto|ssh|kernel` on `run` and every `job` verb, the
+     default from `SCHU_COLAB_ROUTE`, else `auto` (SSH; after a 403 refusal the kernel route for that command,
+     nothing remembered); stderr says `route: kernel (colab exec) to NAME`, `--json` has `route`; the kernel
+     route checks `colab sessions` lists NAME first. `job` keeps one layout on both routes (every `jobs.py`
+     snippet now runs as one cell over the kernel route; `start_script` writes the `once` mark, so a repeated
+     start of a job that already ended is not refused); `run` over the kernel route keeps its command in
+     `/content/.schu-colab/runs/<id>/` (same layout, not in `job list`; stdout and stderr in one log; after
+     `--timeout` or Ctrl-C it goes on running). Tests: `tests/test_kernel.py` (17 tests, about 12 s: a fake
+     `colab exec` runs each cell with the local Python against `tmp_path`), fakes updated in `test_jobs.py`,
+     `test_steplog.py`, `test_replay.py`, `test_pyexport.py`; whole run 807 passed in 62 s. Live check on the CPU
+     session `sc-dev` (`--route kernel`): `run` of `echo first; sleep 5; echo second; exit 3` printed both lines and
+     exited 3 (26 s); two `run` calls started at once from two local processes both completed (8.6 s and 17.7 s
+     after their listing checks, exits 3 and 0); `job start` of a 20 s job (exit 7), `job status`, `job list`,
+     `job logs`, `job wait` (exit 7) and `job kill` of a second job (exit 143, `killed`) worked; one cell took
+     about 2 to 4 s; `run` and `job logs` without `--route` took the kernel route after the 403. Still owed: `push`,
+     `pull`, `sync` (Part B, = Step 35 item 2); `setup`, `serve`, `forward` and `replay` have no kernel route;
+     item 3 (the keepalive takes `kernel.session_lock`; `reset.end_on_vm` does not take it yet) is Part C.
+     SSH checked on 2026-12-04 19:26 (-03): `schu-colab run sc-dev --route ssh -- true` on the new CPU session
+     `sc-dev` was refused with HTTP 403, so the 403 still happens, at least on CPU sessions (L4 sessions were not
+     checked that day).
   2. **The 403 in the SSH error.** `ssh.py` reports the 403 with the colab CLI's text. Give it a kind as the 429
      has, say that `ssh NAME --reset` does not help (that is the 429 case), and name the fallback of item 1 as the
      next command; `doctor NAME` names it too.
+     Done 2026-12-04 (Part A): `ssh.open_error` gives the 403 the kind `ssh-refused-403` (`ssh.REFUSED_403`); its
+     text says that `ssh NAME --reset` does not help (that is HTTP 429), that `run` and `job` take the kernel route,
+     that `push`, `pull`, `sync`, `setup`, `serve`, `forward`, `replay` and the ssh login need SSH, and that
+     `colab upload`/`colab download` copy single files; `next: schu-colab run NAME --route kernel -- COMMAND...`.
+     `doctor NAME` already reported the SSH connection per session (`ssh.check_connection`); its fix line is now
+     that next command. `ssh NAME --reset` on a 403 ends nothing and passes the same text on. Test:
+     `tests/test_reset.py::test_the_403_error_says_reset_does_not_help_and_names_the_kernel_route`. Seen live on
+     `sc-dev`.
   3. **The keepalive ping and another `colab exec` at the same moment.** Unconfirmed, seen twice and not tested in
      isolation: with `keepalive qg-l4b` running, a `colab exec` of another process started within seconds of a
      ping time (17:21:33 and about 17:42:36) hung and ended with `RuntimeError: Connection was lost` in

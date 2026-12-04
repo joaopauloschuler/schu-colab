@@ -52,11 +52,13 @@ def remote(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     """Fake ``Session.run``: every call is recorded and exits 0."""
     calls: list[Any] = []
 
-    def run(self: Any, command: Any, cwd: Any = None, timeout: Any = None, echo: bool = False) -> Result:
+    def run(self: Any, command: Any, cwd: Any = None, timeout: Any = None, echo: bool = False,
+            repeatable: bool = False) -> Result:
         calls.append(command)
         return Result(0, "", "", 0.1)
 
     monkeypatch.setattr("schu_colab.ssh.Session.run", run)
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     return calls
 
 
@@ -102,6 +104,7 @@ def test_a_killed_command_is_interrupted_and_signals_complete_the_line(monkeypat
         raise AssertionError("the signal did not interrupt")
 
     monkeypatch.setattr("schu_colab.ssh.Session.run", stopped)
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     before = signal.getsignal(signal.SIGTERM)
     assert cli.main(["run", "s1", "--", "y"]) == 128 + signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) is before
@@ -114,6 +117,7 @@ def test_a_failed_command_is_logged_and_still_fails(monkeypatch: pytest.MonkeyPa
         raise SchuColabError("no session named 's1'", "schu-colab list")
 
     monkeypatch.setattr("schu_colab.ssh.Session.run", refuse)
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     assert cli.main(["run", "s1", "--", "true"]) == 2
     [step] = _steps()
     assert step["ok"] is False and step["error"] == "no session named 's1'" and steplog.state(step) == "failed"
@@ -316,6 +320,7 @@ def test_a_job_start_logs_its_job_and_vm_line_as_soon_as_it_runs(monkeypatch: py
         return ""
 
     monkeypatch.setattr(jobs, "run_script", run_script)
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     monkeypatch.setattr(jobs, "status", lambda session, job_id: (seen.append(
         [line["kind"] for line in steplog.read_lines("s1")]), JobStatus(job_id, "running"))[1])
     assert cli.main(["job", "start", "s1", "--id", "j1", "--", "sleep", "9"]) == 0
