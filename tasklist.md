@@ -135,3 +135,77 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 33 — `log NAME --save FILE --steps LIST`.** Save only some log steps (`3,7-9`, numbered as `log NAME`
   lists them) as .yaml, .sh or .py, such as one model's benchmark job and the setup it needs; the failed-step rule
   still applies; the saved file numbers them from 1; only the chosen steps' jobs are asked about on the session.
+- [ ] **Step 34 — when Colab refuses SSH with HTTP 403.** Seen on 2026-12-03 from the neural-api project: two new L4
+  sessions (`qg-l4`, `qg-l4b`; colab CLI 0.8.0) refused every `colab ssh --proxy-mode` at the WebSocket upgrade to
+  `wss://8080-…prod.r.colab.dev/colab/ssh` with status 403 and body `{"message":"Forbidden"}`, on the first
+  connection ever made to each session. `colab sessions` listed the session, `colab exec`, `colab upload` and
+  `colab download` worked on it, `ssh NAME --reset` changed nothing, and no `colab ssh` or ssh process was left on
+  the local computer. The cause is unknown (SSH worked on 2026-11-30, Step 31's L4 run); check first whether it
+  still happens. Three items:
+  1. **A kernel-route fallback for `run`, `push`, `pull`, `sync` and `job`.** Today each ends with
+     `error: cannot open an SSH connection … (HTTP 403)` and `next: schu-colab status NAME`, which does not help.
+     When the SSH master cannot open with a 403, the same commands work through `colab exec` (a Python cell that
+     runs the shell command, streams its output and prints its exit code), `colab upload` (a tar of the new and
+     changed files, unpacked by a cell) and `colab download`; detached jobs through `nohup setsid`, a log file and
+     an exit-code file. A working example, tied to one project and without tests, is
+     `/home/bpsa/app/cx-kernel-route-example.py` (a copy of the helper the neural-api session of 2026-12-03 used). Its design, tested on `qg-l4b` (exit codes, two callers at once, a job, a push): every command runs
+     detached on the VM (a log file, an exit-code file, a one-time mark so that a repeated start cell starts
+     nothing twice); each kernel cell only starts a command or reads new log bytes, lasts about a second and is
+     safe to repeat, so a cell that fails is tried again; the pause between polls is on the local computer; a
+     per-session `flock` on the local computer lets one `colab` call run at a time (it does not cover callers
+     that bypass it, the keepalive among them, or another computer). `setup`, `serve`
+     and `forward` need a decision of their own (a port forward has no kernel route).
+  2. **The 403 in the SSH error.** `ssh.py` reports the 403 with the colab CLI's text. Give it a kind as the 429
+     has, say that `ssh NAME --reset` does not help (that is the 429 case), and name the fallback of item 1 as the
+     next command; `doctor NAME` names it too.
+  3. **The keepalive ping and another `colab exec` at the same moment.** Unconfirmed, seen twice and not tested in
+     isolation: with `keepalive qg-l4b` running, a `colab exec` of another process started within seconds of a
+     ping time (17:21:33 and about 17:42:36) hung and ended with `RuntimeError: Connection was lost` in
+     `colab_cli/runtime.py` (`next_message`), at the CLI's first cell (`os.chdir('/content')`). After
+     `keepalive --stop` one call still needed a second try, so the ping may not be the only cause. Weaker than first thought: the `colab exec` process of the first hung call stayed alive on the local computer for 50 minutes, connected to the kernel, and one more cell hung while it lived; a `colab exec` that hangs must be killed (a timeout on every call). The owner recalls (2026-12-03, from memory) that two concurrent `colab exec` calls can break each other, because both run as cells of the same Jupyter kernel. Reproduce it
+     first; if it holds, the keepalive skips its ping while another exec of the same session runs (a lock both
+     sides take), and "skip-recent" counts the activity of the fallback of item 1.
+- [ ] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Gaps of schu-colab that the neural-api
+  conversation of 2026-12-03 and 2026-12-04 worked around on the Colab sessions `qg-l4b` and `qg-l4c`; none is
+  built. Four items:
+  1. **`setup` over the kernel route.** `setup` runs its recipe steps over SSH, so with the 403 of Step 34 it
+     installed nothing. The agent ran the steps of its recipe as shell lines through `colab exec`, once on each
+     session: `apt-get install` of fpc, fpc-source, lazarus, ocl-icd-opencl-dev and clinfo (system-wide on the VM),
+     and `hf download` of `Qwen/Qwen3.5-0.8B` and `Qwen/Qwen3.5-4B` into `/content/models/` on the VM. On `qg-l4c`
+     SSH was not tried, so whether the 403 still held on 2026-12-04 is unknown. `setup` takes the fallback of
+     Step 34 item 1 for the `apt`, `pip`, `git`, `hf`, `url` and `run` steps, each as a detached job with its log.
+  2. **`push` and `sync` without rsync.** The helper keeps a manifest on the local computer (size, modification
+     time and SHA-1 per file of `git ls-files -co --exclude-standard`), uploads one tar.gz of the new and changed
+     files with `colab upload`, unpacks it on the VM and removes there the files that left the list. A new session
+     gets a full upload because the manifest is per session name. Decide what replaces `git ls-files` for a
+     folder that is not a git repository.
+  3. **`replay` over the kernel route.** After Colab ended `qg-l4b`, creating `qg-l4c`, the setup and the push
+     were repeated by hand (about 20 minutes). `replay` runs a saved run over SSH today.
+  4. **A leftover `colab exec` process on the local computer.** One hung `colab exec` call stayed alive for about
+     50 minutes and one later cell hung while it lived (see Step 34 item 3). Every `colab exec` schu-colab starts
+     gets a timeout and is killed when it passes it; `doctor NAME` lists `colab exec` processes of that session
+     older than a few minutes and names the command that ends them.
+- [ ] **Step 36 — a session that Colab ends by itself.** Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
+  after 12.56 h (created 2026-12-03 17:17, last seen running 2026-12-04 05:50); the cause is unknown. A coding
+  agent's wait on a job of that session did not return for about 4 hours, and all job logs on the VM were lost.
+  The owner states that an L4 session is limited to 24 hours of continuous run. Five items:
+  1. **`job wait` ends when the session is gone.** While it polls, `job wait` (and `run`, `serve`) checks that
+     the session is still listed and running; when it is not, it exits with a code of its own and a message that
+     says the session ended, when it was last seen, and that the job's log on the VM is lost.
+  2. **A watch command.** One command (for example `watch NAME`) that blocks and exits when the session stops
+     answering or leaves the list, for a caller that works through other tools. The agent ran
+     `sleep 2700; schu-colab cost NAME` in the background three times in its place.
+  3. **Age and time left.** `status`, `list` and `cost` show the session's age and the hours left before the
+     24-hour limit; `job start` and `new --reuse` warn when less than a stated margin is left. Confirm the limit
+     per accelerator first (the owner named it for the L4).
+  4. **The end time.** `cost` printed `ended by Colab (time unknown)`. Record the last time the session answered
+     (every schu-colab command that reaches it updates it) and print "ended by Colab between T1 and T2".
+  5. **Job logs kept on the local computer.** When a job ends, or at each `job wait` poll, copy the new part of
+     its log to a folder on the local computer (off by default for large logs; a size limit), so a session that
+     ends does not take the log with it.
+- [ ] **Step 37 — the billing rate shown for an L4.** On 2026-12-03 and 2026-12-04 `new` and `list` printed
+  `L4 | Standard | 1.94 units/h` for `qg-l4b` and `qg-l4c`, while the `account (colab usage)` line of `cost`
+  printed `rate now 2.73 units/h` with that one session active. `cost` itself charged 24.36 units for 12.56 h
+  (1.94 units/h). Find which number the balance follows (the balance fell from about 1255 to 1221.16 units over
+  14.93 session hours of the three sessions `qg-l4`, `qg-l4b`, `qg-l4c`, about 2.3 units/h, with other use of the
+  account not excluded) and make `new`, `list` and `cost` print the same, true rate.
