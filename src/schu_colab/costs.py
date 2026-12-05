@@ -25,6 +25,8 @@ from schu_colab.errors import SchuColabError
 from schu_colab.process import find_program, last_line, run_command
 
 USAGE_SECONDS = 60.0
+#: The time limit of the ``colab usage`` call that reads the rate for ``list``, ``status`` and ``new``.
+RATE_SECONDS = 15.0
 STOPPED = "stopped"
 RUNNING = "running"
 ENDED_BY_COLAB = "ended by Colab"
@@ -109,12 +111,13 @@ def parse_usage(text: str) -> Usage | None:
     return Usage(balance, rate, int(active["value"]) if active else None)
 
 
-def account_usage() -> tuple[Usage | None, str]:
-    """The account's :class:`Usage` from ``colab usage``, or None and the reason it is missing."""
+def account_usage(seconds: float = USAGE_SECONDS) -> tuple[Usage | None, str]:
+    """The account's :class:`Usage` from ``colab usage`` (a time limit of ``seconds``), or None and the reason it is
+    missing."""
     colab = find_program("colab")
     if colab is None:
         return None, "the colab CLI is not on PATH"
-    result = run_command([colab, "usage"], USAGE_SECONDS)
+    result = run_command([colab, "usage"], seconds)
     usage = parse_usage(result.output) if result.ok else None
     if usage is None:
         return None, f"`colab usage` gave no balance: {last_line(result.output) or f'exit {result.returncode}'}"
@@ -124,8 +127,9 @@ def account_usage() -> tuple[Usage | None, str]:
 def reported_rate() -> float | None:
     """The rate Colab reports for the one session running on the account: the ``Usage rate`` of ``colab usage`` when
     it counts one active assignment (the account's rate is then that session's); None otherwise or when ``colab
-    usage`` fails. One call of ``colab usage`` (it only reads)."""
-    usage, _ = account_usage()
+    usage`` fails (its time limit is :data:`RATE_SECONDS`, so that ``list``, ``status`` and ``new`` are not held up
+    long when it hangs). One call of ``colab usage`` (it only reads)."""
+    usage, _ = account_usage(RATE_SECONDS)
     return usage.rate_per_hour if usage is not None and usage.active == 1 else None
 
 

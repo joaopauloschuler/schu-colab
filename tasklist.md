@@ -597,6 +597,9 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      `tests/test_cost.py`. Live on `sc-dev` (CPU): `list` and `status sc-dev` printed `sc-dev CPU | Standard | 0.08
      units/h (colab usage) | age 4.49 h` (no limit for CPU), `cost sc-dev` printed `running, age 4.49 h | 4.49 h |
      0.36 units at 0.08 units/h (colab usage)`.
+     Review fixes 2026-12-05 00:23 (-03): past the limit `list`, `status` and `cost` printed `-1.50 h left of 24
+     h`; now `1.50 h past the 24 h observed for an L4` (`runlimit.left_text`, the wording of `warn_near_limit`).
+     Tests: 1 in `tests/test_runlimit.py` changed, 1 new in `tests/test_sessions.py`.
   4. **The end time.** `cost` printed `ended by Colab (time unknown)`. Record the last time the session answered
      (every schu-colab command that reaches it updates it) and print "ended by Colab between T1 and T2".
      Done 2026-12-04 23:10 (-03), Part E. `seen` was written by `sessions.list_sessions` (each listed session),
@@ -665,6 +668,30 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      ended (exit 0) and this is its whole log)`, exit 0; `job wait sc-gone2 known` ended with exit 69 and `schu-colab
      keeps copies of the 1 job log it read on this computer, in .../sc-gone2/20261205T025644Z`; `list` shows
      `sc-gone2` only as `ended by Colab between 2026-12-04 23:56 and 2026-12-04 23:57`.
+     Review fixes 2026-12-05 00:23 (-03). (a) One copy per run: an id used again on one session (`setup-<recipes>`,
+     a `serve` name, any id after `jobs.remove`) kept or mixed the earlier run's bytes. Every log read now carries
+     the run's mark, the job's `started` file (`logs_script` header `SIZE EXIT RUNNER PACKING FROM RUN`, no extra
+     cell), kept as `run` in `ID.json`; a read of another run, or without a mark of a log shorter than the copy,
+     empties the copy first. Chosen: the earlier run's copy is replaced, not kept. `job wait`'s poll always carries
+     the log part (`joblogs.wanted` gives the copy's size and run; the VM reads from byte 0 when its run differs),
+     so a second run is copied even after a complete first one. For one run, `done` never goes back to false and
+     the size on the Colab machine never goes down (two writers). (b) Every public function of `joblogs` catches
+     `OSError`/`ValueError` (one warning on stderr per kind, then "no copy"), so a broken copy folder no longer
+     changes the result of `job wait`, `job logs` or the exit 69 of an ended session. (c) `job logs --from -3` on an
+     ended session refuses as the live path does (`jobs.check_offset`). (d) The log part of a poll is capped at
+     `jobs.POLL_LOG_CHUNK` = 256 KiB on both routes (over SSH about 350 kB of base64, about 22 s of the 60 s call at
+     128 kbit/s); the snippet exits with the status part's code, and a failed combined call is repeated once as a
+     plain status. (e) `_trim` spares copies changed within 300 s (`SPARE_SECONDS`) and copies another process
+     holds (`flock LOCK_NB`), opens with `O_NOFOLLOW` (so do the writes), removes `ID.json.PID.tmp` files older
+     than 300 s; a writer whose file was removed between open and lock opens it again. (f) `job logs NAME ID --copy
+     START` prints the copy kept from the session NAME that started at START (UTC, the folder name), without any
+     colab command; the "no job" error (and the ended-session error without a copy) names the earlier sessions'
+     copies and that command. Tests: 12 new in `tests/test_joblogs.py` (24 in all), headers updated in
+     `tests/test_jobs.py`. Live on `sc-dev` (kernel route): job `review-same` printing `first-run 1` to `first-run
+     20` (251 bytes), `job wait` (exit 0; copy 251 bytes, run `1796440947.538124223`), folder removed with `run`,
+     the same id started again printing `second-run` twice and `exit 3`, `job wait` exit 3: `review-same.log` 22
+     bytes, only the two `second-run` lines, `review-same.json` `run 1796440970.564246877, vm_size 22, done true,
+     exit_code 3`.
   Also in Part F, the two defects the review of `2df2c52` named (a session whose machine Colab lists as `[?]`):
      `keepalive.py` `Keepalive.round` matched by name and ended with `gone`; now such a round is `skip-unnamed` (its
      log line names the machine and says the ping cannot reach it), sends no ping and the loop goes on until
@@ -674,6 +701,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      ledger's machine of NAME is listed without its name (kind `listed-without-name`, exit 2, `next: schu-colab new
      NAME --gpu HW --another-machine`); `--another-machine` creates the second machine anyway. Tests: 1 in
      `tests/test_keepalive.py`, 1 in `tests/test_sessions.py`.
+     Review fix 2026-12-05 00:23 (-03): the `skip-unnamed` log line and its reason in `keepalive --status` also
+     say that without pings Colab may end the session as idle.
 - [x] **Step 37 — the billing rate shown for an L4.** On 2026-12-03 and 2026-12-04 `new` and `list` printed
   `L4 | Standard | 1.94 units/h` for `qg-l4b` and `qg-l4c`, while the `account (colab usage)` line of `cost`
   printed `rate now 2.73 units/h` with that one session active. `cost` itself charged 24.36 units for 12.56 h
@@ -711,3 +740,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   `tests/test_cost.py` (the rate from `colab usage`, the 2026-12-04 arithmetic), 1 in `tests/test_sessions.py`;
   numbers updated in `tests/test_cost.py`, `tests/test_keepalive.py`, `tests/test_sessions.py`. Live: `cost sc-dev`
   printed `account (colab usage): balance 1214.25 units, rate now 0.08 units/h, 1 active`.
+  Review fix 2026-12-05 00:23 (-03): `status NAME` and `new` passed only their own session to `with_hours`, so
+  NAME got the account's rate whenever `colab usage` counted one active session, even another one. Now Colab's
+  rate goes to a session only when the whole `colab sessions` listing has one session and `colab usage` counts one
+  active (`with_hours(listed, listed_total)`, `sessions.listed_status`); that `colab usage` call has a 15 s limit
+  (`costs.RATE_SECONDS`; the other calls keep 60 s). Tests: 1 new and 1 extended in `tests/test_sessions.py`.

@@ -68,7 +68,8 @@ SKIP_UNNAMED = "skip-unnamed"
 SKIP_REASONS = {SKIP_RECENT: "another colab exec of the session ended within --every",
                 SKIP_BUSY: "another schu-colab command held the colab exec lock at ping time",
                 SKIP_HELD: "one process has held the colab exec lock for longer than any colab call lasts",
-                SKIP_UNNAMED: "Colab lists the session's machine without its name ([?]); no colab exec reaches it"}
+                SKIP_UNNAMED: "Colab lists the session's machine without its name ([?]); no colab exec reaches it, and "
+                              "without pings Colab may end the session as idle"}
 #: Busy rounds in a row with the same holder for this long become :data:`SKIP_HELD`.
 HELD_SECONDS = doctor.LEFTOVER_SECONDS
 _DURATION = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?)([smh]?)")
@@ -361,8 +362,8 @@ class Keepalive:
             endpoint, listed_as = unnamed
             return (f"{SKIP_UNNAMED} (Colab lists the machine {endpoint} of {self.name} as [{listed_as}]: the colab "
                     f"CLI here has dropped its record of {self.name}, so `colab exec -s {self.name}` answers 'not "
-                    "found' and no ping reaches the kernel; the session may still bill: stop it on the Colab web "
-                    "page, Runtime > Manage sessions)")
+                    "found' and no ping reaches the kernel; without pings Colab may end the session as idle, and "
+                    "until then it may still bill: stop it on the Colab web page, Runtime > Manage sessions)")
         last = self.last_kernel_call()
         if last is not None and self.wall() - last < self.every:
             self.busy_since = None

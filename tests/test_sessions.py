@@ -239,7 +239,8 @@ def test_a_session_schu_colab_did_not_create_has_an_unknown_age(fake: FakeColab,
 def test_one_session_gets_the_rate_colab_reports_when_it_is_the_one_active(
         fake: FakeColab, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     usage = {"active": 1}
-    monkeypatch.setattr(costs, "account_usage", lambda: (costs.Usage(1220.0, 2.81, usage["active"]), ""))
+    monkeypatch.setattr(costs, "account_usage",
+                        lambda seconds=None: (costs.Usage(1220.0, 2.81, usage["active"]), ""))
     ledger.record_new("ltx", "L4", "Standard", "gpu-l4-s-ass1a1-2kplqnxw0eyqp",
                       now=ledger.utc_now() - timedelta(hours=1))
     assert cli.main(["status", "ltx"]) == 0
@@ -249,8 +250,40 @@ def test_one_session_gets_the_rate_colab_reports_when_it_is_the_one_active(
     assert cli.main(["status", "ltx"]) == 0
     assert "2.73 units/h" in capsys.readouterr().out
     fake.listed = [LTX, SC2]
-    monkeypatch.setattr(costs, "account_usage", lambda: pytest.fail("two sessions listed: colab usage is not read"))
+    monkeypatch.setattr(costs, "account_usage",
+                        lambda seconds=None: pytest.fail("two sessions listed: colab usage is not read"))
     assert cli.main(["list"]) == 0
+    assert cli.main(["status", "ltx"]) == 0  # status of one of two listed sessions: not read either
+
+
+def test_new_and_status_take_colabs_rate_only_when_the_listing_has_one_session(
+        fake: FakeColab, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    asked: list[float | None] = []
+
+    def usage(seconds: float | None = None) -> Any:
+        asked.append(seconds)
+        return costs.Usage(1220.0, 2.73, 1), ""
+
+    monkeypatch.setattr(costs, "account_usage", usage)
+    fake.listed = [LTX]  # an L4 Colab counts as the one active session
+    fake.new_outcomes = [("created", SC2)]
+    result, _, _ = _quiet_new("sc2", "CPU", high_mem=True)
+    assert result["session"]["cost_source"] == "measured" and result["session"]["units_per_hour"] == 0.26
+    assert cli.main(["status", "sc2"]) == 0
+    assert "(colab usage)" not in capsys.readouterr().out
+    assert asked == []
+    fake.listed = [LTX]
+    assert cli.main(["status", "ltx"]) == 0
+    assert "2.73 units/h (colab usage)" in capsys.readouterr().out
+    assert asked == [costs.RATE_SECONDS] and costs.RATE_SECONDS == 15.0
+
+
+def test_the_hours_past_the_limit_are_worded_as_past(fake: FakeColab, capsys: pytest.CaptureFixture[str]) -> None:
+    ledger.record_new("ltx", "L4", "Standard", "gpu-l4-s-ass1a1-2kplqnxw0eyqp",
+                      now=ledger.utc_now() - timedelta(hours=25.5))
+    assert cli.main(["status", "ltx"]) == 0
+    out = capsys.readouterr().out
+    assert "1.50 h past the 24 h observed for an L4" in out and "-1.50" not in out
 
 
 def test_new_refuses_a_name_whose_machine_is_listed_without_it(fake: FakeColab) -> None:

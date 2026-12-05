@@ -47,7 +47,9 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   went with it). schu-colab keeps a copy of every job log it reads (`job logs`, `--follow`, `job wait`, `run` over the
   kernel route, `setup`) under `~/.local/share/schu-colab/job-logs/` (mode 0600; 32 MiB per job, 256 MiB in all,
   oldest removed first; `SCHU_COLAB_LOG_COPIES=off` turns it off); after the session ended, `schu-colab job logs NAME ID`
-  prints that copy and says on stderr how far it reaches.
+  prints that copy and says on stderr how far it reaches. A copy holds one run of a job: an id used again replaces
+  it. Once NAME was created again, its 'no job' error names the copies of the earlier session; read one with
+  `schu-colab job logs NAME ID --copy START`.
   **Exit 69** means exactly: the session ended without a `schu-colab stop` (Colab ended it, or `colab
   stop` or the Colab web page did), or it can no longer be reached from this computer. Ended: two listings of `colab
   sessions` 5 s apart show neither it nor its machine under another name, or Colab lists another machine under its

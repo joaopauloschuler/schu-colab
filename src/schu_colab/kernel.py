@@ -372,7 +372,7 @@ def _read_log(name: str, job_id: str, offset: int, folder: str, say: Say, sleep:
     if answer.exit != 0:
         raise SchuColabError(f"reading {folder}/{job_id}/log on {name} failed (exit {answer.exit}): "
                              f"{last_line(answer.stderr)}", f"schu-colab doctor {name}")
-    chunk = jobs.parse_logs(job_id, offset, answer.stdout)
+    chunk = jobs.parse_logs(job_id, answer.stdout)
     if chunk is None:
         raise SchuColabError(f"the folder {folder}/{job_id} is gone from {name}", f"schu-colab status {name}")
     jobs.keep_copy(name, chunk)

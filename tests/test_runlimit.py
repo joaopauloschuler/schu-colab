@@ -15,7 +15,9 @@ from schu_colab.jobs import JobStatus
 def test_only_the_l4_has_a_limit_and_the_texts_say_where_it_comes_from() -> None:
     assert runlimit.RUN_LIMIT_HOURS == {"L4": 24.0} and runlimit.limit_hours("cpu") is None
     assert "24 h for an L4 as observed" in runlimit.LIMIT_SOURCE and "12.56 h" in runlimit.NOT_GUARANTEED
-    assert runlimit.text(runlimit.fields("L4", 25.0)) == "age 25.00 h, -1.00 h left of 24 h"
+    past = {"hardware": "L4", **runlimit.fields("L4", 25.5)}  # a cost item or a listed session: it has its hardware
+    assert runlimit.text(past) == "age 25.50 h, 1.50 h past the 24 h observed for an L4"
+    assert runlimit.text(runlimit.fields("L4", 22.0)) == "age 22.00 h, 2.00 h left of 24 h"
     assert runlimit.text(runlimit.fields("CPU", 1.0)) == "age 1.00 h"
     assert runlimit.text(runlimit.fields("L4", None)) == "age unknown (not created by schu-colab)"
 

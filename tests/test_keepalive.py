@@ -148,6 +148,8 @@ def test_a_session_listed_without_its_name_does_not_end_the_loop_and_gets_no_pin
     assert loop.run() == "stop after 0.5 h"
     unnamed = [line for line in lines if " skip-unnamed (" in line]
     assert len(unnamed) == 3 and "as [?]" in unnamed[0] and "answers 'not found'" in unnamed[0]
+    assert "Colab may end the session as idle" in unnamed[0]
+    assert "Colab may end the session as idle" in keepalive.SKIP_REASONS[keepalive.SKIP_UNNAMED]
     assert "exec" not in fake.verbs()
     fake.listed = []
     assert _loop(Clock(), []).round() == "gone"

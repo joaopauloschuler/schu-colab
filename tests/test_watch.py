@@ -346,7 +346,7 @@ def test_missing_is_recorded_once_never_for_a_stopped_session_and_undone_by_a_la
 def test_cost_list_and_status_say_ended_by_colab_between_t1_and_t2(colab: FakeColab,
                                                                     capsys: pytest.CaptureFixture[str],
                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(costs, "account_usage", lambda: (None, "no usage in this test"))
+    monkeypatch.setattr(costs, "account_usage", lambda seconds=None: (None, "no usage in this test"))
     ledger.record_seen({"sx": "ep-1"}, now=START - timedelta(minutes=30))
     colab.listed = {}
     colab.sleep(600)  # T2 = START + 10 min, the first listing that misses sx
@@ -404,7 +404,7 @@ def test_tokens_in_colab_output_are_redacted_in_errors_and_retry_lines(monkeypat
 
 def test_a_session_listed_as_question_mark_on_its_machine_has_not_ended(
         colab: FakeColab, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(costs, "account_usage", lambda: (None, "no usage in this test"))
+    monkeypatch.setattr(costs, "account_usage", lambda seconds=None: (None, "no usage in this test"))
     colab.listed = {"?": "ep-1"}  # the colab CLI dropped its record of sx; Colab still lists its machine
     poll_error = SchuColabError("colab exec says: [colab] Session 'sx' not found.", "schu-colab status sx")
     with pytest.raises(SchuColabError) as unnamed:

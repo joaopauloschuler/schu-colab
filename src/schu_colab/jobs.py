@@ -65,6 +65,10 @@ ARG_MAX = 131_072
 #: each cell's output into its history file on this computer, so the bytes go gzip-compressed).
 LOG_CHUNK = 4 * 1024 * 1024
 KERNEL_LOG_CHUNK = 256 * 1024
+#: The most log bytes the status poll of ``job wait`` fetches for the log's copy (:func:`poll`), on both routes: over
+#: SSH 256 KiB is about 350 kB of base64, about 22 s of the poll's 60 s call (:data:`CALL_SECONDS`) on a link of
+#: 128 kbit/s, so a backlog never makes every poll time out; the copy catches up over the following polls.
+POLL_LOG_CHUNK = 256 * 1024
 #: The pause between two log reads over the kernel route while more is waiting, so that another caller waiting for
 #: the session's ``colab exec`` lock (:func:`schu_colab.kernel.session_lock`) gets its turn.
 KERNEL_BACKLOG_PAUSE = 0.5
@@ -229,12 +233,15 @@ def status_script(job_ids: Sequence[str] = (), root: str = JOBS_DIR) -> str:
     ])
 
 
-def logs_script(job_id: str, offset: int, limit: int = LOG_CHUNK, root: str = JOBS_DIR, packed: bool = False) -> str:
-    """The shell lines that print ``gone``, or ``SIZE EXIT RUNNER PACKING`` and then the log bytes from ``offset``
-    (at most ``limit``) as base64, gzip-compressed first when ``packed`` (PACKING ``gz``, else ``b64``). EXIT is
-    ``-`` while running; RUNNER is ``running``, ``starting`` (none yet) or ``lost`` (gone without an exit code). The
-    runner is checked before ``exit`` is read (it writes ``exit`` before it ends) and ``exit`` before the size, so a
-    size seen with an exit code is the whole log."""
+def logs_script(job_id: str, offset: int, limit: int = LOG_CHUNK, root: str = JOBS_DIR, packed: bool = False,
+                expect: str | None = None, cap: int | None = None) -> str:
+    """The shell lines that print ``gone``, or ``SIZE EXIT RUNNER PACKING FROM RUN`` and then the log bytes from
+    FROM (``offset``, at most ``limit``) as base64, gzip-compressed first when ``packed`` (PACKING ``gz``, else
+    ``b64``). EXIT is ``-`` while running; RUNNER is ``running``, ``starting`` (none yet) or ``lost`` (gone without an
+    exit code); RUN is the run's mark, the job's ``started`` file (``-`` before the runner wrote it). With ``expect``
+    (the run a copy holds; empty for none), FROM is 0 when RUN differs from it; with ``cap``, no byte past ``cap`` is
+    sent. The runner is checked before ``exit`` is read (it writes ``exit`` before it ends) and ``exit`` before the
+    size, so a size seen with an exit code is the whole log."""
     folder = shlex.quote(job_dir(job_id, root))
     encode = "gzip -c | base64 -w0" if packed else "base64 -w0"
     return "\n".join([
@@ -244,9 +251,13 @@ def logs_script(job_id: str, offset: int, limit: int = LOG_CHUNK, root: str = JO
         'if [ -n "$r" ]; then if kill -0 "$r" 2>/dev/null; then a=running; else a=lost; fi; fi',
         'e=$(cat "$d/exit" 2>/dev/null)',
         's=$(stat -c %s "$d/log" 2>/dev/null || echo 0)',
-        f'echo "$s ${{e:--}} $a {"gz" if packed else "b64"}"',
-        f"n=$((s - {offset})); [ $n -gt {limit} ] && n={limit}",
-        f'[ $n -gt 0 ] && tail -c +{offset + 1} "$d/log" | head -c $n | {encode}',
+        't=$(cat "$d/started" 2>/dev/null | tr -d " \\n")',
+        f"o={offset}; m={limit}",
+        *([f'[ "$t" = {shlex.quote(expect)} ] || o=0'] if expect is not None else []),
+        *([f"c=$(({cap} - o)); [ $m -gt $c ] && m=$c"] if cap is not None else []),
+        f'echo "$s ${{e:--}} $a {"gz" if packed else "b64"} $o ${{t:--}}"',
+        "n=$((s - o)); [ $n -gt $m ] && n=$m",
+        f'[ $n -gt 0 ] && tail -c +$((o + 1)) "$d/log" | head -c $n | {encode}',
         "echo",
     ])
 
@@ -311,7 +322,8 @@ class LogChunk:
     """Log text of one job from byte ``offset`` to ``next_offset``; ``size`` is the log's size then and
     ``done`` whether the job had ended (then ``next_offset == size`` means the whole log was read, and
     ``exit_code`` is the job's); ``runner`` is ``running``, ``starting`` or ``lost`` (see :func:`logs_script`);
-    ``raw`` the bytes of ``text`` as read (not in :meth:`as_dict`)."""
+    ``run`` the run's mark (the job's ``started`` time; None before it started); ``raw`` the bytes of ``text`` as read
+    (not in :meth:`as_dict`)."""
 
     id: str
     text: str
@@ -321,6 +333,7 @@ class LogChunk:
     done: bool
     exit_code: int | None = None
     runner: str = "running"
+    run: str | None = None
     raw: bytes = field(default=b"", repr=False, compare=False)
 
     @property
@@ -390,29 +403,30 @@ def _complete_utf8(data: bytes) -> int:
     return len(data)
 
 
-def parse_logs(job_id: str, offset: int, output: str) -> LogChunk | None:
+def parse_logs(job_id: str, output: str) -> LogChunk | None:
     """The :class:`LogChunk` in :func:`logs_script`'s output, or None when the job is gone."""
     lines = output.split("\n", 1)
     head = lines[0].split()
     if head == ["gone"]:
         return None
-    if len(head) != 4 or _integer(head[0]) is None or head[3] not in ("gz", "b64"):
+    if len(head) != 6 or _integer(head[0]) is None or head[3] not in ("gz", "b64") or _integer(head[4]) is None:
         raise SchuColabError(f"unexpected log answer for job {job_id}: {last_line(output)!r}",
                              f"schu-colab job status NAME {job_id}")
-    size, exit_text, runner, packing = int(head[0]), head[1], head[2], head[3]
+    size, exit_text, runner, packing, offset = int(head[0]), head[1], head[2], head[3], int(head[4])
+    run = None if head[5] == "-" else head[5]
     data = base64.b64decode("".join(lines[1].split())) if len(lines) > 1 else b""
     if packing == "gz" and data:
         data = gzip.decompress(data)
     done = exit_text != "-"
     keep = len(data) if done and offset + len(data) >= size else _complete_utf8(data)
     return LogChunk(job_id, data[:keep].decode("utf-8", "replace"), offset, offset + keep, size, done,
-                    _integer(exit_text) if done else None, runner, data[:keep])
+                    _integer(exit_text) if done else None, runner, run, data[:keep])
 
 
 def keep_copy(name: str, chunk: LogChunk) -> None:
     """Add what ``chunk`` (a read of a job's log on session ``name``) holds to the job's copy on this computer
     (:func:`schu_colab.joblogs.keep`)."""
-    joblogs.keep(name, chunk.id, chunk.offset, chunk.raw, chunk.size, chunk.done, chunk.exit_code)
+    joblogs.keep(name, chunk.id, chunk.offset, chunk.raw, chunk.size, chunk.done, chunk.exit_code, chunk.run)
 
 
 def lost_text(name: str, job_id: str) -> Callable[[], str]:
@@ -501,24 +515,30 @@ POLL_SEPARATOR = "schu-colab-log-part"
 
 
 def poll(session: VmSession, job_id: str) -> JobStatus:
-    """:func:`status` of job ``job_id``, for ``job wait``: when its log's copy on this computer wants more
-    (:func:`schu_colab.joblogs.wanted_from`), the same call (one SSH command, or one cell over the kernel route) also
-    reads the log's new bytes and adds them to the copy."""
+    """:func:`status` of job ``job_id``, for ``job wait``: when copies are kept (:func:`schu_colab.joblogs.wanted`),
+    the same call (one SSH command, or one cell over the kernel route) also reads up to :data:`POLL_LOG_CHUNK` new
+    log bytes, from byte 0 when the Colab machine has another run of the job than the copy, and adds them to the
+    copy. A call whose log part fails gives the status all the same (its exit code is the status part's; a failed
+    call is repeated once as a plain :func:`status`)."""
     check_id(job_id)
     root = root_of(job_id)
-    offset = joblogs.wanted_from(session.name, job_id)
-    if offset is None:
+    wanted = joblogs.wanted(session.name, job_id)
+    if wanted is None:
         return status(session, job_id)
-    kernel = session.route == "kernel"
-    limit = min(KERNEL_LOG_CHUNK if kernel else LOG_CHUNK, joblogs.JOB_CAP - offset)
-    script = (f"( {status_script([job_id], root)}\n)\necho {POLL_SEPARATOR}\n"
-              f"( {logs_script(job_id, offset, limit, root, packed=kernel)}\n)")
-    output = run_script(session, script, f"job status {job_id}")
+    offset, run = wanted
+    log_part = logs_script(job_id, offset, POLL_LOG_CHUNK, root, packed=session.route == "kernel",
+                           expect=run or "", cap=joblogs.JOB_CAP)
+    script = (f"( {status_script([job_id], root)}\n)\nq=$?\necho {POLL_SEPARATOR}\n( {log_part}\n) || true\n"
+              "exit $q")
+    try:
+        output = run_script(session, script, f"job status {job_id}")
+    except SchuColabError:
+        return status(session, job_id)
     head, _, tail = output.partition(f"{POLL_SEPARATOR}\n")
     found = _recorded(session, parse_status(head))
     if tail.strip():
         try:
-            chunk = parse_logs(job_id, offset, tail)
+            chunk = parse_logs(job_id, tail)
         except (SchuColabError, ValueError, OSError, EOFError):  # an unreadable log part leaves the copy as it was
             chunk = None
         if chunk is not None:
@@ -537,16 +557,21 @@ def _recorded(session: VmSession, found: list[JobStatus]) -> list[JobStatus]:
     return found
 
 
+def check_offset(name: str, job_id: str, offset: int) -> None:
+    """Refuse a negative log offset (``job logs --from``), on a session and on a copy alike."""
+    if offset < 0:
+        raise SchuColabError("the log offset must be 0 or more", f"schu-colab job logs {name} {job_id}")
+
+
 def logs(session: VmSession, job_id: str, offset: int = 0, limit: int | None = None) -> LogChunk:
     """The log of job ``job_id`` from byte ``offset`` (at most ``limit`` bytes, default :data:`LOG_CHUNK`, over the
     kernel route :data:`KERNEL_LOG_CHUNK`): pass ``next_offset`` back to read only what is new."""
-    if offset < 0:
-        raise SchuColabError("the log offset must be 0 or more", f"schu-colab job logs {session.name} {job_id}")
+    check_offset(session.name, job_id, offset)
     kernel = session.route == "kernel"
     limit = limit or (KERNEL_LOG_CHUNK if kernel else LOG_CHUNK)
     output = run_script(session, logs_script(check_id(job_id), offset, limit, root_of(job_id), packed=kernel),
                         f"reading the log of {job_id}")
-    chunk = parse_logs(job_id, offset, output)
+    chunk = parse_logs(job_id, output)
     if chunk is None:
         raise _gone(session, job_id)
     keep_copy(session.name, chunk)
@@ -691,19 +716,23 @@ def _write(text: str) -> None:
     sys.stdout.flush()
 
 
-def _from_copy(args: argparse.Namespace, error: SchuColabError) -> dict[str, Any]:
-    """``job logs`` of a session that has ended (or that no colab command reaches, ``error``): the job's log as its
-    copy on this computer has it, with a note on stderr that it is a copy and how far it reaches; ``error`` itself
-    when there is no copy."""
-    copy = joblogs.find(args.name, check_id(args.id))
-    if copy is None:
-        raise error
-    data = joblogs.read(copy, args.offset)
+def _with_earlier(error: SchuColabError, name: str, job_id: str) -> SchuColabError:
+    """``error`` (the session ``name`` has no job ``job_id``, or has ended without a copy of its log), naming the
+    copies of that job's log that earlier sessions of ``name`` left on this computer and the command that prints the
+    latest (``job logs NAME ID --copy START``); ``error`` itself when there are none."""
+    starts = joblogs.earlier(name, job_id)
+    if not starts:
+        return error
+    command = f"schu-colab job logs {name} {job_id} --copy {starts[0]}"
+    return SchuColabError(f"{error.message}; this computer keeps a copy of the log of job {job_id} from an earlier "
+                          f"session {name}, started {', '.join(starts)} (START, UTC; the latest first): `{command}` "
+                          "prints it", command, kind=error.kind, details={**error.details, "earlier_copies": starts})
+
+
+def _print_copy(args: argparse.Namespace, copy: joblogs.Copy, data: bytes, note: str,
+                extra: dict[str, Any]) -> dict[str, Any]:
+    """Print a copy's bytes ``data`` (from ``--from``) with ``note`` on stderr; the result of ``job logs``."""
     text = data.decode("utf-8", "replace")
-    ended = error.kind == GONE or error.details.get("stopped") is not None
-    state = "has ended" if ended and not error.details.get("still_listed") else "cannot be reached from here"
-    note = (f"(the session {args.name} {state}; this is the copy of the log of job {args.id} kept on this computer, "
-            f"{copy.path}: {joblogs.describe(copy)})")
     if not args.json:
         _write(text)
         if text and not text.endswith("\n"):
@@ -711,22 +740,65 @@ def _from_copy(args: argparse.Namespace, error: SchuColabError) -> dict[str, Any
         print(note, file=sys.stderr, flush=True)
     return {"command": "job logs", "ok": True, "session": args.name, "id": args.id, "copy": copy.as_dict(),
             "text": text, "offset": args.offset, "next_offset": args.offset + len(data), "size": copy.size,
-            "complete": copy.complete, "note": note, "session_error": {"kind": error.kind, "error": error.message}}
+            "complete": copy.complete, "note": note, **extra}
+
+
+def _from_copy(args: argparse.Namespace, error: SchuColabError) -> dict[str, Any]:
+    """``job logs`` of a session that has ended (or that no colab command reaches, ``error``): the job's log as its
+    copy on this computer has it, with a note on stderr that it is a copy and how far it reaches; ``error`` itself
+    (naming copies of earlier sessions of the name) when there is no copy or it cannot be read."""
+    check_offset(args.name, check_id(args.id), args.offset)
+    copy = joblogs.find(args.name, args.id)
+    data = None if copy is None else joblogs.read(copy, args.offset)
+    if copy is None or data is None:
+        raise _with_earlier(error, args.name, args.id)
+    ended = error.kind == GONE or error.details.get("stopped") is not None
+    state = "has ended" if ended and not error.details.get("still_listed") else "cannot be reached from here"
+    note = (f"(the session {args.name} {state}; this is the copy of the log of job {args.id} kept on this computer, "
+            f"{copy.path}: {joblogs.describe(copy)})")
+    return _print_copy(args, copy, data, note, {"session_error": {"kind": error.kind, "error": error.message}})
+
+
+def _from_earlier_copy(args: argparse.Namespace) -> dict[str, Any]:
+    """``job logs NAME ID --copy START``: the copy of job ID's log kept from the session NAME that started at START,
+    read on this computer only (no colab command)."""
+    check_offset(args.name, check_id(args.id), args.offset)
+    copy = joblogs.find_started(args.name, args.copy, args.id)
+    data = None if copy is None else joblogs.read(copy, args.offset)
+    if copy is None or data is None:
+        current = joblogs.folder(args.name)
+        starts = joblogs.earlier(args.name, args.id) + ([current.name] if current is not None and
+                                                         joblogs.find(args.name, args.id) is not None else [])
+        known = ", ".join(f"--copy {start}" for start in sorted(starts, reverse=True)) or "none"
+        raise SchuColabError(f"this computer keeps no copy of the log of job {args.id} of a session {args.name} "
+                             f"started {args.copy} (copies of that job: {known})",
+                             f"schu-colab job logs {args.name} {args.id}" + (f" --copy {max(starts)}" if starts else ""))
+    note = (f"(the copy of the log of job {args.id} kept on this computer from the session {args.name} started "
+            f"{args.copy}, {copy.path}: {joblogs.describe(copy)})")
+    return _print_copy(args, copy, data, note, {"started": args.copy})
 
 
 def _run_logs(args: argparse.Namespace) -> dict[str, Any]:
     from schu_colab import watch  # watch imports sessions, which imports ssh, which imports this module
+    if args.copy is not None:
+        if args.follow:
+            raise SchuColabError("--copy reads a copy on this computer; it cannot --follow",
+                                 f"schu-colab job logs {args.name} {args.id} --copy {args.copy}")
+        return _from_earlier_copy(args)
     try:
         session = _session(args)
     except SchuColabError as error:
         if error.kind not in (GONE, watch.STOPPED, watch.UNNAMED):
             raise
         return _from_copy(args, error)
-    if args.follow:
-        chunk = follow(session, args.id, args.offset, None if args.json else _write)
-        return {"command": "job logs", "ok": True, "session": args.name, "route": session.route, **chunk.as_dict(),
-                "offset": args.offset}
-    chunk = logs(session, args.id, args.offset)
+    try:
+        if args.follow:
+            chunk = follow(session, args.id, args.offset, None if args.json else _write)
+            return {"command": "job logs", "ok": True, "session": args.name, "route": session.route,
+                    **chunk.as_dict(), "offset": args.offset}
+        chunk = logs(session, args.id, args.offset)
+    except SchuColabError as error:
+        raise (_with_earlier(error, args.name, args.id) if error.kind == NO_JOB else error) from None
     if not args.json:
         _write(chunk.text)
         if chunk.next_offset < chunk.size:
@@ -813,10 +885,17 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                        "ends. When the session has ended (or Colab lists it without its name), it prints the copy kept "
                        "on this computer instead, from --from, and says on stderr that it is a copy, how far it "
                        "reaches and that later output is lost (--json: copy, note); without a copy it fails as the "
-                       f"session check does. {COPY_HELP}")
+                       "session check does. A copy holds one run of the job: a job id used again (setup, serve) "
+                       "replaces the copy of the earlier run. When NAME was ended and created again, the copies "
+                       "of the earlier session stay on this computer: --copy START prints one (START is the earlier "
+                       "session's start, UTC, as the 'no job' error names it), without any colab command. "
+                       f"{COPY_HELP}")
     logs_parser.add_argument("id", metavar="ID")
     logs_parser.add_argument("--from", dest="offset", type=int, default=0, metavar="OFFSET",
                              help="the byte offset to start at")
+    logs_parser.add_argument("--copy", metavar="START",
+                             help="print the copy kept on this computer from the session NAME that started at START "
+                                  "(UTC, as 20261205T031500Z; the 'no job' error names the earlier ones)")
     logs_parser.add_argument("--follow", action="store_true", help="keep reading until the job ends")
     logs_parser.set_defaults(handler=_run_logs, render=lambda result: "")
     wait_parser = verb("wait", "wait for a job to end; exit with its exit code",
@@ -824,8 +903,8 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                        "--timeout passes first (the job goes on; --json says timed_out); exit 69 when the session has "
                        "ended without `schu-colab stop` (`colab sessions`, read once a minute and after a failed poll, "
                        "no longer lists it; --json: kind gone). `logs --follow` ends the same way. Each status poll "
-                       "also fetches the log's new bytes for its copy on this computer, in the same SSH call or "
-                       "colab exec cell (no extra cell; over the kernel route they also land in the colab CLI's "
+                       f"also fetches up to {POLL_LOG_CHUNK // 1024} KiB of the log's new bytes for its copy on this "
+                       "computer, in the same SSH call or colab exec cell (no extra cell; over the kernel route they also land in the colab CLI's "
                        "history file, about 1.3 times their gzip-compressed size).")
     wait_parser.add_argument("id", metavar="ID")
     wait_parser.add_argument("--timeout", type=float, metavar="SECONDS",

@@ -46,15 +46,29 @@ def fields(hardware: str, age: float | None) -> dict[str, Any]:
     return {"age_hours": None if age is None else round(age, 3), "limit_hours": limit, "hours_left": left}
 
 
+def _article(word: str) -> str:
+    """``a`` or ``an`` before ``word`` read letter by letter (an L4, a T4)."""
+    return "an" if word[:1].upper() in "AEFHILMNORSX" else "a"
+
+
+def left_text(hours_left: float, limit: float, hardware: str) -> str:
+    """The time left before the limit, in words: ``20.80 h left of 24 h``, or past it ``1.50 h past the 24 h
+    observed for an L4`` (as :func:`warn_near_limit` words it)."""
+    if hours_left >= 0:
+        return f"{hours_left:.2f} h left of {limit:g} h"
+    return f"{-hours_left:.2f} h past the {limit:g} h observed for {_article(hardware)} {hardware.upper()}"
+
+
 def text(document: dict[str, Any]) -> str:
-    """The age and time left of :func:`fields` (in ``document``) as words: ``age 3.20 h, 20.80 h left of 24 h``,
-    ``age 3.20 h (limit unknown for CPU)`` or ``age unknown (not created by schu-colab)``."""
+    """The age and time left of :func:`fields` (in ``document``, which has the session's ``hardware``) as words:
+    ``age 3.20 h, 20.80 h left of 24 h`` (:func:`left_text`), ``age 3.20 h`` (limit unknown) or ``age unknown (not
+    created by schu-colab)``."""
     if document.get("age_hours") is None:
         return "age unknown (not created by schu-colab)"
     age = f"age {document['age_hours']:.2f} h"
     if document.get("limit_hours") is None:
         return age
-    return f"{age}, {document['hours_left']:.2f} h left of {document['limit_hours']:g} h"
+    return f"{age}, {left_text(document['hours_left'], document['limit_hours'], document.get('hardware') or '?')}"
 
 
 def running_start(name: str) -> tuple[datetime, str] | None:

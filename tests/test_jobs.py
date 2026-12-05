@@ -110,12 +110,12 @@ def test_parse_status_states_and_run_times() -> None:
 
 def test_parse_logs_holds_back_a_split_character() -> None:
     data = "aé".encode("utf-8")[:2]  # 'a' and the first byte of 'é'
-    chunk = jobs.parse_logs("j", 10, f"20 - running b64\n{base64.b64encode(data).decode()}\n")
+    chunk = jobs.parse_logs("j", f"20 - running b64 10 1.0\n{base64.b64encode(data).decode()}\n")
     assert chunk is not None
     assert (chunk.text, chunk.next_offset, chunk.done, chunk.complete) == ("a", 11, False, False)
-    ended = jobs.parse_logs("j", 10, f"12 0 lost gz\n{base64.b64encode(gzip.compress(data)).decode()}\n")
+    ended = jobs.parse_logs("j", f"12 0 lost gz 10 1.0\n{base64.b64encode(gzip.compress(data)).decode()}\n")
     assert ended is not None and ended.next_offset == 12 and ended.complete and ended.runner == "lost"
-    assert jobs.parse_logs("j", 0, "gone\n") is None
+    assert jobs.parse_logs("j", "gone\n") is None
 
 
 @pytest.mark.parametrize(("text", "keep"), [("abc", 3), ("é", 2), ("€", 3), ("😀", 4), ("", 0)])
