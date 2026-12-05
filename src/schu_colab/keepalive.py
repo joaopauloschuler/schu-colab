@@ -9,8 +9,11 @@
   so an exec still running does not count; every cell of schu-colab's kernel route is such an exec, and a
   ``colab upload``/``download`` writes a line too); else one ``colab exec`` that prints ``A + 1`` for a random
   ``A``, under the session's ``colab exec`` lock (:func:`schu_colab.kernel.session_lock`) taken without waiting:
-  when another schu-colab command holds it, the round is ``skip-busy``. One line per round goes to the log;
-  ``--status`` counts the rounds since the last start by kind.
+  when another schu-colab command holds it, the round is ``skip-busy``. Busy rounds in a row with one holder for
+  at least :data:`HELD_SECONDS` (longer than any ``colab`` call schu-colab starts may last) are ``skip-held``: the
+  holder may be stopped (Ctrl-Z) or hung while nothing talks to the kernel; ``--status`` then says so, with the
+  holder's pid and ``schu-colab doctor NAME``. The keepalive never breaks the lock or signals the holder. One line
+  per round goes to the log; ``--status`` counts the rounds since the last start by kind.
 - **Lifetime**: ``start`` runs the loop as a detached process here. It ends after ``hours``, when the
   session is gone, on ``stop`` (also ``schu-colab stop NAME``) or SIGTERM. It never creates or
   stops a session. It keeps a billed session billing: that is its purpose.
@@ -34,9 +37,9 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from schu_colab import kernel, sessions
+from schu_colab import doctor, kernel, sessions
 from schu_colab.errors import SchuColabError
-from schu_colab.process import last_line, run_command, start_detached
+from schu_colab.process import last_line, start_detached
 from schu_colab.ssh import short_hash
 
 KEEPALIVE_DIR = Path.home() / ".cache" / "schu-colab" / "keepalive"
@@ -59,8 +62,12 @@ MARK = "schu-colab-keepalive"
 #: The first word of a round's log line when it sends no ping, and what each means.
 SKIP_RECENT = "skip-recent"
 SKIP_BUSY = "skip-busy"
+SKIP_HELD = "skip-held"
 SKIP_REASONS = {SKIP_RECENT: "another colab exec of the session ended within --every",
-                SKIP_BUSY: "another schu-colab command held the colab exec lock at ping time"}
+                SKIP_BUSY: "another schu-colab command held the colab exec lock at ping time",
+                SKIP_HELD: "one process has held the colab exec lock for longer than any colab call lasts"}
+#: Busy rounds in a row with the same holder for this long become :data:`SKIP_HELD`.
+HELD_SECONDS = doctor.LEFTOVER_SECONDS
 _DURATION = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?)([smh]?)")
 
 
@@ -92,7 +99,8 @@ def _check_settings(every: float, hours: float) -> None:
 class KeepaliveStatus:
     """The keepalive of ``session``: ``running`` is true only while its process is alive; ``last`` is its last log
     line; ``rounds`` counts the rounds since its last start by the first word of their line (``ok``,
-    ``skip-recent``, ``skip-busy``, ``no-answer:``, ...) and ``last_skip`` is the last skipped round's line."""
+    ``skip-recent``, ``skip-busy``, ``skip-held``, ``no-answer:``, ...), ``last_skip`` is the last skipped round's
+    line and ``held`` the last round's line when that round was ``skip-held``."""
 
     session: str
     running: bool
@@ -104,6 +112,7 @@ class KeepaliveStatus:
     last: str = ""
     rounds: dict[str, int] = field(default_factory=dict)
     last_skip: str = ""
+    held: str = ""
 
     @property
     def ends(self) -> float | None:
@@ -151,27 +160,28 @@ def _write_state(name: str, pid: int, every: float, hours: float, started: float
     temporary.replace(path)
 
 
-def _read_log(path: Path) -> tuple[str, dict[str, int], str]:
+def _read_log(path: Path) -> tuple[str, dict[str, int], str, str]:
     """The last line of the keepalive log ``path``, the rounds since its last ``start:`` line counted by their first
-    word, and the last skipped round's line."""
+    word, the last skipped round's line, and the last round's line when it was ``skip-held``."""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return "", {}, ""
+        return "", {}, "", ""
     rounds: dict[str, int] = {}
-    last_skip = ""
+    last_skip = held = ""
     for line in lines:
         words = line.split(" ", 3)
         if len(words) < 4:
             continue
         kind = words[3].split(" ", 1)[0]
         if kind == "start:":
-            rounds, last_skip = {}, ""
+            rounds, last_skip, held = {}, "", ""
         elif kind not in ("stop", "gone"):
             rounds[kind] = rounds.get(kind, 0) + 1
             if kind in SKIP_REASONS:
                 last_skip = line
-    return (lines[-1] if lines else ""), rounds, last_skip
+            held = line if kind == SKIP_HELD else ""
+    return (lines[-1] if lines else ""), rounds, last_skip, held
 
 
 def keepalive_status(name: str) -> KeepaliveStatus:
@@ -181,9 +191,9 @@ def keepalive_status(name: str) -> KeepaliveStatus:
     if state is None:
         return KeepaliveStatus(name, False)
     pid = state["pid"]
-    last, rounds, last_skip = _read_log(log_file(name))
+    last, rounds, last_skip, held = _read_log(log_file(name))
     return KeepaliveStatus(name, process_is_keepalive(pid, name), pid, state["every_seconds"], state["hours"],
-                           state["started"], str(log_file(name)), last, rounds, last_skip)
+                           state["started"], str(log_file(name)), last, rounds, last_skip, held)
 
 
 def start_keepalive(name: str, every: float = EVERY_SECONDS, hours: float = HOURS,
@@ -277,6 +287,8 @@ class Keepalive:
     rand: Callable[[], int] = field(default=lambda: random.randint(1, 10**9))
     out: Callable[[str], None] = field(default=lambda line: print(line, flush=True))
     own_until: float = 0.0
+    busy_pid: int | None = None
+    busy_since: float | None = None
 
     def say(self, result: str) -> None:
         line = f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.wall()))} {self.name} {result}"
@@ -294,7 +306,8 @@ class Keepalive:
     def ping(self) -> str:
         """One ``colab exec`` printing ``A + 1`` under the session's ``colab exec`` lock, taken without waiting:
         ``ok rtt=Ns``, ``wrong-answer``, ``no-answer: ...``, or ``skip-busy (...)`` when another schu-colab command
-        holds the lock (it is talking to the kernel at that moment, which is kernel activity itself)."""
+        holds the lock (it is talking to the kernel at that moment, which is kernel activity itself), ``skip-held
+        (...)`` once the same holder held it at every busy round in a row for :data:`HELD_SECONDS`."""
         number = self.rand()
         script = KEEPALIVE_DIR / f"{short_hash(self.name)}.py"
         script.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -303,8 +316,8 @@ class Keepalive:
         try:
             with kernel.session_lock(self.name, 0):
                 try:
-                    result = run_command([sessions.colab_program(), "exec", "-s", self.name, "--timeout",
-                                          str(EXEC_IDLE_SECONDS), "-f", str(script)], EXEC_SECONDS)
+                    result = kernel.run_session_call([sessions.colab_program(), "exec", "-s", self.name, "--timeout",
+                                                      str(EXEC_IDLE_SECONDS), "-f", str(script)], EXEC_SECONDS)
                 finally:
                     self.own_until = self.wall() + OWN_SLACK
         except SchuColabError as error:
@@ -312,7 +325,15 @@ class Keepalive:
                 raise
             pid, command = kernel.lock_holder(kernel.lock_file(self.name))
             holder = "holder not recorded" if pid is None else f"pid {pid}: {command or 'no command line'}"
+            if self.busy_since is None or pid != self.busy_pid:
+                self.busy_pid, self.busy_since = pid, start
+            held = start - self.busy_since
+            if held >= HELD_SECONDS:
+                return (f"{SKIP_HELD} (the colab exec lock has been held for at least {held / 60:.0f} min, {holder}; "
+                        f"it may be stopped or hung, nothing talks to the kernel; inspect with "
+                        f"`schu-colab doctor {self.name}`)")
             return f"{SKIP_BUSY} (the colab exec lock is held, {holder})"
+        self.busy_since = None
         if f"{MARK} {number + 1}" in result.output:
             return f"ok rtt={self.wall() - start:.1f}s"
         if MARK in result.output:
@@ -329,6 +350,7 @@ class Keepalive:
             return "gone"
         last = self.last_kernel_call()
         if last is not None and self.wall() - last < self.every:
+            self.busy_since = None
             return f"{SKIP_RECENT} ({max(self.wall() - last, 0):.0f}s ago)"
         return self.ping()
 
@@ -377,7 +399,7 @@ def _rounds_text(status: dict[str, Any]) -> str:
     """The status lines under the first: rounds since start by kind, each skip kind's reason, the last skip and the
     last log line."""
     rounds = status["rounds"]
-    lines = []
+    lines = [f"warning: {status['held']}"] if status["held"] else []
     if rounds:
         lines.append("rounds since start: " + ", ".join(f"{kind.rstrip(':')} {count}" for kind, count in rounds.items()))
         lines += [f"  {kind}: {reason}" for kind, reason in SKIP_REASONS.items() if kind in rounds]
@@ -443,6 +465,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     parser.add_argument("--hours", type=float, default=HOURS, help=f"end the keepalive after this long (default {HOURS:g})")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--foreground", action="store_true", help="run the loop here instead (Ctrl-C ends it)")
-    group.add_argument("--status", action="store_true", help="show the keepalive of NAME: pid, settings, end time, its rounds since start by kind (pings sent, pings skipped and why) and its last log line")
+    group.add_argument("--status", action="store_true", help="show the keepalive of NAME: pid, settings, end time, its rounds since start by kind (pings sent, pings skipped and why), a warning when one process has held NAME's colab exec lock for "
+                       f"{HELD_SECONDS / 60:g} min, and its last log line")
     group.add_argument("--stop", action="store_true", help="end the keepalive of NAME (the session keeps running)")
     parser.set_defaults(handler=_run_keepalive, render=_render)

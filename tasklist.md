@@ -341,6 +341,15 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      4 new (busy lock skips and names the holder, the ping holds and releases the lock, a kernel-route cell counts
      as recent activity, `--status` counts), `tests/test_reset.py` 1 new (the reset holds the lock, and gives up
      without a `colab exec` while another command holds it).
+     Review fixes 2026-12-04 22:01 (-03), Part C: every `colab exec`/`upload`/`download` schu-colab starts (the
+     kernel route's cells and copies, the keepalive's ping, `reset.end_on_vm`) goes through
+     `kernel.run_session_call`, which refuses (ValueError, never clamps) a local limit above
+     `localprocs.MAX_CALL_SECONDS` (2000 s); `doctor.LEFTOVER_SECONDS` is that plus 100 s (35 min). Busy rounds in a
+     row with one holder for `keepalive.HELD_SECONDS` (= `doctor.LEFTOVER_SECONDS`) are logged `skip-held (... held
+     for at least N min, pid N: COMMAND ...; inspect with `schu-colab doctor NAME`)`; `keepalive NAME --status`
+     shows a `warning:` line while the last round was one (`--json`: `held`); the keepalive never breaks the lock
+     or signals the holder. Any other round kind or another holder starts the count again. Tests: see Step 35
+     item 4.
 - [~] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Items 2 (Part B) and 4 (Part C) done;
   items 1 and 3 open. Gaps of schu-colab that the neural-api
   conversation of 2026-12-03 and 2026-12-04 worked around on the Colab sessions `qg-l4b` and `qg-l4c`; none is
@@ -391,6 +400,23 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      use, left alone`; with the age lowered to 5 s in a script, a real `colab exec -s sc-dev` of a 20 s cell (8 s
      old) was listed and ended (exit -15) while a decoy `python3 -c ... /home/bpsa/x/bin/colab exec -s sc-dev`
      kept running; the next `run sc-dev --route kernel -- echo after-kill` worked (15 s).
+     Review fixes 2026-12-04 22:01 (-03), Part C: a call's age counts from boot time, so it includes time this
+     computer was suspended, while the limits run on a monotonic clock. Rule now (`localprocs.classify_session_calls`):
+     a call at least 35 min old is a leftover unless it descends by parent pid (field 4 of `/proc/PID/stat`, walked
+     up through this user's processes) from a process that holds NAME's lock file in `/proc/locks`; such a call is
+     listed as in use and never signalled. A call reparented to pid 1 or a subreaper, or whose ancestors hold no
+     lock, stays a leftover. When `/proc/locks` cannot be read no call is called a leftover and `--end-leftovers`
+     ends nothing. `/proc/locks` is matched on device and inode (`localprocs.lock_holder_pids`; waiters are not
+     holders); `colab exec lock` says "cannot tell" when `/proc/locks` cannot be read or the lock changed hands
+     between its two reads. `--end-leftovers` waits up to 2 s (`localprocs.KILL_WAIT`) after SIGKILL before it
+     lists again. The interpreter of a `colab` script is any program whose name starts with `python` or `pypy`
+     (`python3.13t`, `pypy3`), with interpreter options (`-u`, `-W VALUE`, `--`) before the script; `-c`/`-m`, a
+     shell, `timeout`, `env`, `sudo` or an editor never match (also `reset.is_proxy`). `localprocs.PROC` is the one
+     path to `/proc`; `tests/conftest.py` points it at `tmp_path/proc` and refuses `signal_process`, so no test
+     reads this computer's processes or locks (the real-`/proc` test and the real-`/proc/locks` doctor test now
+     use a fake tree). Tests: `tests/test_localprocs.py` 33, `tests/test_doctor.py` 17, `tests/test_keepalive.py`
+     45, `tests/test_kernel.py` 23, `tests/test_reset.py` 58 (176 passed in 9.9 s); whole run 893 passed in 58.3 s
+     (865 in 61.2 s at `ab0e68a`). No live check.
 - [ ] **Step 36 — a session that Colab ends by itself.** Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
   after 12.56 h (created 2026-12-03 17:17, last seen running 2026-12-04 05:50); the cause is unknown. A coding
   agent's wait on a job of that session did not return for about 4 hours, and all job logs on the VM were lost.

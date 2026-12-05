@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from schu_colab import cli, jobs, kernel, routes, ssh
+from schu_colab import cli, jobs, kernel, localprocs, routes, ssh
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult
 
@@ -309,3 +309,17 @@ def test_cli_run_and_job_report_the_route(local: LocalKernel, capsys: pytest.Cap
     assert json.loads(capsys.readouterr().out)["route"] == "kernel"
     assert cli.main(["job", "wait", "sc4", "c1", "--route", "kernel"]) == 0
     assert capsys.readouterr().out.startswith("c1 done exit 0")
+
+
+def test_no_colab_call_gets_a_time_limit_above_the_one_doctor_relies_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    limits: list[float] = []
+    monkeypatch.setattr(kernel, "run_command", lambda args, timeout: limits.append(timeout) or CommandResult(0, ""))
+    monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
+    kernel.run_session_call(["/usr/bin/colab", "exec"], localprocs.MAX_CALL_SECONDS)
+    assert limits == [localprocs.MAX_CALL_SECONDS]
+    for seconds in (localprocs.MAX_CALL_SECONDS + 1, 0.0, float("nan")):
+        with pytest.raises(ValueError, match="time limit"):
+            kernel.run_session_call(["/usr/bin/colab", "exec"], seconds)
+    with pytest.raises(ValueError):  # a caller's limit reaches it unchanged: a run of an hour is refused, not cut
+        kernel.run_snippet("sc3", "true", 3600.0)
+    assert len(limits) == 1

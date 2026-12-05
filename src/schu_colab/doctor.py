@@ -25,10 +25,10 @@ COLAB_INSTALL_FIX = "pip install google-colab-cli   (then run `colab sessions` o
 SIGN_IN_FIX = "colab sessions   (in a terminal; finish the Google sign-in it opens in the browser)"
 VERSION_SECONDS = 30.0
 SESSIONS_SECONDS = 90.0
-#: A ``colab exec``/``upload``/``download`` call for a session older than this is a leftover: every such call
-#: schu-colab starts is killed at its local time limit, the longest of which is 1900 s (a survey cell of
-#: :mod:`schu_colab.kernel_files`; ``tests/test_doctor.py`` checks each limit stays below this).
-LEFTOVER_SECONDS = 35 * 60.0
+#: A ``colab exec``/``upload``/``download`` call for a session older than this that no holder of the session's lock
+#: awaits is a leftover (:func:`schu_colab.localprocs.classify_session_calls`): every such call schu-colab starts is
+#: killed at its local time limit, at most :data:`schu_colab.localprocs.MAX_CALL_SECONDS`.
+LEFTOVER_SECONDS = localprocs.MAX_CALL_SECONDS + 100.0
 _SESSION_LINE = re.compile(r"\s*\[(?P<name>[^\]]+)\]\s")
 _VERSION = re.compile(r"Version:\s*(\S+)")
 
@@ -101,18 +101,30 @@ def _age_text(seconds: float) -> str:
     return f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{minutes}m{rest:02d}s"
 
 
+def _holders_text(pids: list[int]) -> str:
+    return "; ".join(f"pid {pid} {localprocs.command_line(pid)[:120]}".strip() for pid in pids)
+
+
 def check_kernel_lock(name: str) -> Check:
     """Who holds the ``colab exec`` lock of session ``name`` now (``/proc/locks``), and the holder its lock file
-    records (:func:`schu_colab.kernel.lock_holder`) when that process ended without releasing it; only reports."""
-    from schu_colab import kernel, reset  # both import ssh, which imports this module
+    records (:func:`schu_colab.kernel.lock_holder`) when that process ended without releasing it; only reports.
+    "cannot tell" when ``/proc/locks`` cannot be read or the lock changed hands while it was read."""
+    from schu_colab import kernel  # kernel imports ssh, which imports this module
 
     path = kernel.lock_file(name)
-    holders = reset.lock_holders(path)
+    holders = localprocs.lock_holder_pids(path)
     if holders:
-        return Check("colab exec lock", True, f"held by pid {'; pid '.join(holders)}")
+        return Check("colab exec lock", True, f"held by {_holders_text(holders)}")
     pid, command = kernel.lock_holder(path)
+    unreadable = "cannot tell who holds it: /proc/locks cannot be read"
     if pid is None:
-        return Check("colab exec lock", True, "free")
+        return Check("colab exec lock", True, "free" if holders is not None else unreadable)
+    again = localprocs.lock_holder_pids(path)
+    if holders is None or again is None:
+        return Check("colab exec lock", True, f"{unreadable}; {path} names pid {pid} ({command or 'no command line'})")
+    if again:
+        return Check("colab exec lock", True, f"cannot tell: it changed hands while doctor read it; now held by "
+                                              f"{_holders_text(again)}")
     state = ("which no longer exists" if not localprocs.process_alive(pid)
              else "a process that exists but does not hold the lock (the pid was reused)")
     return Check("colab exec lock", True, f"free; {path} still names pid {pid} ({command or 'no command line'}), "
@@ -122,16 +134,25 @@ def check_kernel_lock(name: str) -> Check:
 
 def check_leftover_calls(name: str, end: bool = False) -> Check:
     """This user's ``colab exec``/``upload``/``download`` calls for session ``name`` on the local computer older than
-    :data:`LEFTOVER_SECONDS` (pid, age, command line); with ``end``, they are ended first
-    (:func:`schu_colab.localprocs.end_session_calls`). Younger calls are counted, never ended."""
+    :data:`LEFTOVER_SECONDS` that descend from no holder of its lock (pid, age, command line); with ``end``, they
+    are ended first (:func:`schu_colab.localprocs.end_session_calls`). The other calls are counted as in use, never
+    ended."""
+    from schu_colab import kernel  # kernel imports ssh, which imports this module
+
+    lock = kernel.lock_file(name)
     label = f"colab calls for {name} older than {LEFTOVER_SECONDS / 60:g} min"
     ended: dict[str, list] = {"ended": [], "needed_sigkill": [], "still_alive": []}
     if end:
-        ended = localprocs.end_session_calls(name, LEFTOVER_SECONDS)
-    calls = localprocs.session_calls(name)
-    old = [process for process in calls if process.age >= LEFTOVER_SECONDS]
-    younger = len(calls) - len(old)
-    young_text = f"; {younger} younger call(s) in use, left alone" if younger else ""
+        ended = localprocs.end_session_calls(name, LEFTOVER_SECONDS, lock)
+    calls = localprocs.classify_session_calls(name, LEFTOVER_SECONDS, lock)
+    old = calls.leftovers
+    in_use = len(calls.in_use)
+    if calls.holders is None:
+        young_text = (f"; {in_use} call(s) left alone: /proc/locks cannot be read, so doctor cannot tell whether a "
+                      "schu-colab command awaits them") if in_use else ""
+    else:
+        young_text = (f"; {in_use} call(s) in use (younger, or awaited by the holder of the colab exec lock), "
+                      "left alone") if in_use else ""
     done = f"ended {len(ended['ended'])}: " + "; ".join(f"pid {item['pid']} ({_age_text(item['age_seconds'])})"
                                                    for item in ended["ended"]) if ended["ended"] else ""
     if not old:
@@ -189,9 +210,11 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "session), also connect to it over SSH and run `echo`, show the holder recorded in its colab exec "
                     "lock, and list this user's `colab exec`/`upload`/`download` processes for NAME on this computer "
                     f"older than {LEFTOVER_SECONDS / 60:g} min (longer than any time limit schu-colab puts on such a "
-                    "call). Only reads, except --end-leftovers.")
+                    "call) that no holder of that lock awaits (a call a schu-colab command still waits for after "
+                    "this computer was suspended is in use). Only reads, except --end-leftovers.")
     parser.add_argument("name", metavar="NAME", nargs="?", help="a session to check the SSH connection to")
     parser.add_argument("--end-leftovers", action="store_true",
-                        help=f"end those leftover colab calls for NAME (older than {LEFTOVER_SECONDS / 60:g} min; "
-                             "SIGTERM, then SIGKILL after 3 s); younger calls and other processes are never signalled")
+                        help=f"end those leftover colab calls for NAME (older than {LEFTOVER_SECONDS / 60:g} min, "
+                             "awaited by no lock holder; SIGTERM, then SIGKILL after 3 s); calls in use and other "
+                             "processes are never signalled")
     parser.set_defaults(handler=run_doctor, render=format_doctor)

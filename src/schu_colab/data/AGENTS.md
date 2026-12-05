@@ -29,8 +29,11 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
 - **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
   GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
-  most `--hours`, default 8; skipped when another `colab exec` of NAME ended within those 7 min, or when
-  another schu-colab command holds NAME's `colab exec` lock at that moment). **It keeps the session billing**:
+  most `--hours`, default 8; skipped when another `colab exec`, `colab upload` or `colab download` of NAME
+  ended within those 7 min (each writes a line to the colab CLI's history file, which the keepalive watches), or
+  when another schu-colab command holds NAME's `colab exec` lock at that moment; when one process has held that
+  lock at every ping for 35 min, `keepalive NAME --status` warns with its pid: it may be stopped (Ctrl-Z) or hung,
+  see `schu-colab doctor NAME`; the keepalive never breaks the lock). **It keeps the session billing**:
   end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - Every error prints `next:` with the command to run next.
@@ -52,7 +55,9 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   `ssh NAME --reset` take the same lock); a caller that waits more than 5 s says on stderr which pid holds the
   lock. Each such call has a time limit at which schu-colab kills it; one left over by a killed schu-colab
   command or typed by hand can block later cells: `schu-colab doctor NAME` lists those older than 35 min (pid,
-  age, command line) and `schu-colab doctor NAME --end-leftovers` ends them (never a younger call). The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
+  age, command line) that no holder of NAME's lock awaits (after this computer slept, a call a schu-colab command
+  still waits for looks old but is in use), and `schu-colab doctor NAME --end-leftovers` ends them (never a call
+  in use). The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
   this computer, with no limit and no switch to turn it off: each cell adds 2 to 4 KB, and a log read adds about
   1.3 times its gzip-compressed size (a 1 MB training log about 0.3 MB). schu-colab never deletes that file.
   `push`, `pull` and `sync` there compare SHA-256 computed on both computers and copy only new and changed files,

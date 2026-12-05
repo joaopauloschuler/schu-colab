@@ -117,7 +117,7 @@ def here(monkeypatch: pytest.MonkeyPatch) -> Here:
     monkeypatch.setattr(localprocs, "list_processes", fake.list_processes)
     monkeypatch.setattr(localprocs, "signal_process", fake.signal_process)
     monkeypatch.setattr(localprocs, "process_alive", fake.process_alive)
-    monkeypatch.setattr(reset, "run_command", fake.run_command)
+    monkeypatch.setattr(kernel, "run_command", fake.run_command)
     monkeypatch.setattr(reset.sessions, "colab_program", lambda: "/usr/bin/colab")
     monkeypatch.setattr(reset, "reset", functools.partial(reset.reset, sleep=fake.sleep, clock=fake.clock))
     return fake
@@ -246,6 +246,11 @@ def test_only_this_sessions_leftovers_end_and_calls_end_with_the_master(here: He
 
 @pytest.mark.parametrize(("words", "found"), [
     (["/x/python3", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], True),
+    (["/x/python3.13t", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], True),
+    (["/x/pypy3", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], True),
+    (["/x/python3", "-u", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], True),
+    (["timeout", "60", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], False),
+    (["env", "/x/colab", "ssh", "--proxy-mode", "-s", "sc3"], False),
     (["/x/colab", "ssh", "--proxy-mode", "--session", "sc3"], True),
     (["/x/colab", "ssh", "--proxy-mode", "-ssc3"], True),
     (["/x/colab", "ssh", "--proxy-mode", "-s", "sc3x"], False),
@@ -301,7 +306,7 @@ def test_the_payload_waits_for_the_colab_exec_lock_and_gives_up_when_it_stays_ta
         held.append(True)
         return real(args, timeout_seconds)
 
-    monkeypatch.setattr(reset, "run_command", colab)
+    monkeypatch.setattr(kernel, "run_command", colab)
     assert reset.end_on_vm("sc3")["ok"] and held == [True]
     monkeypatch.setattr(reset, "LOCK_SECONDS", 0.0)
     path = kernel.lock_file("sc3")

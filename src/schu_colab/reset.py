@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import fcntl
 import json
-import os
 import signal
 import tempfile
 import time
@@ -42,7 +41,7 @@ from typing import Any
 
 from schu_colab import forwards, kernel, localprocs, sessions
 from schu_colab.errors import SchuColabError
-from schu_colab.process import last_line, run_command
+from schu_colab.process import last_line
 from schu_colab.ssh import LOCALHOST, REFUSED, Say, Session, end_master
 
 #: The port of the sshd that ``colab ssh`` reaches on the VM (bound to 127.0.0.1).
@@ -300,8 +299,8 @@ def end_on_vm(name: str, wall: Callable[[], float] = time.time) -> dict[str, Any
                 with kernel.session_lock(name, LOCK_SECONDS):
                     sent = wall()
                     script.write_text(vm_payload(sent + VM_SECONDS - DEADLINE_SLACK), encoding="utf-8")
-                    result = run_command([sessions.colab_program(), "exec", "-s", name, "--timeout",
-                                          str(VM_IDLE_SECONDS), "-f", str(script)], VM_SECONDS)
+                    result = kernel.run_session_call([sessions.colab_program(), "exec", "-s", name, "--timeout",
+                                                      str(VM_IDLE_SECONDS), "-f", str(script)], VM_SECONDS)
             except SchuColabError as error:
                 if error.kind != kernel.BUSY:
                     raise
@@ -324,22 +323,9 @@ def end_on_vm(name: str, wall: Callable[[], float] = time.time) -> dict[str, Any
 # -- the command ----------------------------------------------------------------------------------------
 
 def lock_holders(path: Path) -> list[str]:
-    """The processes holding a lock on ``path`` (``PID ARGS``, from /proc/locks); empty when none is found."""
-    try:
-        inode = path.stat().st_ino
-        lines = Path("/proc/locks").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    holders = []
-    for line in lines:
-        fields = line.split()
-        if len(fields) > 5 and fields[5].rsplit(":", 1)[-1] == str(inode) and fields[4].isdigit():
-            try:
-                words = Path(f"/proc/{fields[4]}/cmdline").read_bytes().split(b"\0")
-            except OSError:
-                words = []
-            holders.append(f"{fields[4]} {' '.join(os.fsdecode(word) for word in words if word)[:120]}".strip())
-    return holders
+    """The processes holding a lock on ``path`` (``PID ARGS``, from /proc/locks matched on device and inode); empty
+    when none is found."""
+    return [f"{pid} {localprocs.command_line(pid)[:120]}".strip() for pid in localprocs.lock_holder_pids(path) or []]
 
 
 @contextmanager

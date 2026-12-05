@@ -8,8 +8,10 @@ purpose (:mod:`schu_colab.routes`). The API, from the bottom up:
   writes its pid and command line into the file (:func:`lock_holder`), and a caller that waits longer than
   :data:`LOCK_NOTICE` says so once, naming the holder. Every ``colab exec``, ``upload`` and ``download`` that
   schu-colab starts takes it: :func:`exec_cell`, :func:`copy_file`, :func:`schu_colab.reset.end_on_vm` and the
-  keepalive's ping (``wait=0``: it tries once, and :data:`BUSY` skips the ping). It does not cover callers that
-  bypass it (another computer, a ``colab exec`` typed by hand); ``doctor NAME`` lists leftover calls.
+  keepalive's ping (``wait=0``: it tries once, and :data:`BUSY` skips the ping), each through
+  :func:`run_session_call`, which refuses a time limit above :data:`schu_colab.localprocs.MAX_CALL_SECONDS`. It does
+  not cover callers that bypass it (another computer, a ``colab exec`` typed by hand); ``doctor NAME`` lists
+  leftover calls.
 - :func:`exec_cell` -- one Python cell, sent with ``colab exec -s NAME -f FILE --timeout IDLE`` under a local time
   limit. The cell prints a begin and an end mark around its answer; when a mark is missing (the connection dropped,
   the call hung and was killed at its limit) the cell is sent again after a pause here, up to :data:`CELL_TRIES`
@@ -48,9 +50,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from schu_colab import jobs, ledger, sessions
+from schu_colab import jobs, ledger, localprocs, sessions
 from schu_colab.errors import SchuColabError
-from schu_colab.process import last_line, run_command
+from schu_colab.process import CommandResult, last_line, run_command
 from schu_colab.ssh import DEFAULT_CWD, NO_CWD, RUN_SECONDS, Result, Say, remote_command, short_hash
 
 #: Where the per-session lock files live on this computer.
@@ -170,6 +172,16 @@ def session_lock(name: str, wait: float = LOCK_WAIT, say: Say = _say_on_stderr,
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def run_session_call(args: list[str], seconds: float) -> CommandResult:
+    """Run one ``colab exec``, ``upload`` or ``download`` call ``args`` cut after ``seconds``; every such call
+    schu-colab starts goes through here. Raises ValueError for a limit above
+    :data:`schu_colab.localprocs.MAX_CALL_SECONDS` (``doctor NAME`` takes a call older than that for a leftover)."""
+    if not 0 < seconds <= localprocs.MAX_CALL_SECONDS:
+        raise ValueError(f"a colab call's time limit must be above 0 and at most {localprocs.MAX_CALL_SECONDS:g} s, "
+                         f"not {seconds:g} s")
+    return run_command(args, seconds)
+
+
 # -- one cell -----------------------------------------------------------------------------------------
 
 def cell_source(code: str, token: str) -> str:
@@ -207,8 +219,8 @@ def exec_cell(name: str, code: str, seconds: float, say: Say = _say_on_stderr,
         script.write_text(cell_source(code, token), encoding="utf-8")
         for attempt in range(CELL_TRIES):
             with session_lock(name, say=say):
-                result = run_command([colab, "exec", "-s", name, "-f", str(script), "--timeout",
-                                      f"{seconds + IDLE_SLACK:g}"], seconds + STARTUP_SECONDS)
+                result = run_session_call([colab, "exec", "-s", name, "-f", str(script), "--timeout",
+                                           f"{seconds + IDLE_SLACK:g}"], seconds + STARTUP_SECONDS)
             answer = cell_answer(result.output, token)
             failed = f"[schu-colab {token} failed]"
             if answer is not None and failed in answer:
@@ -243,7 +255,7 @@ def copy_file(name: str, verb: str, source: str, target: str, seconds: float = C
     reason = ""
     for attempt in range(CELL_TRIES):
         with session_lock(name, say=say):
-            result = run_command([colab, verb, "-s", name, source, target], seconds)
+            result = run_session_call([colab, verb, "-s", name, source, target], seconds)
         if result.returncode == 0 and done in result.output:
             ledger.record_seen({name: ""})
             return

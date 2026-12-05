@@ -66,7 +66,7 @@ class Clock:
 def fake(monkeypatch: pytest.MonkeyPatch) -> FakeColab:
     colab = FakeColab([LTX])
     monkeypatch.setattr(sessions, "run_command", colab)
-    monkeypatch.setattr(keepalive, "run_command", colab)
+    monkeypatch.setattr(kernel, "run_command", colab)
     monkeypatch.setattr(sessions, "find_program", lambda name: "/usr/bin/colab")
     monkeypatch.setattr("schu_colab.ssh.end_master", lambda name: False)
     return colab
@@ -124,7 +124,7 @@ def test_its_own_exec_does_not_skip_the_next_round(fake: FakeColab, monkeypatch:
             os.utime(history, (clock.now, clock.now))
         return result
 
-    monkeypatch.setattr(keepalive, "run_command", colab_writes_history)
+    monkeypatch.setattr(kernel, "run_command", colab_writes_history)
     assert loop.run() == "stop after 0.25 h"
     assert fake.verbs().count("exec") == 3          # rounds at 0, 420 and 840 s of a 900 s run
     assert clock.slept == [420.0, 420.0]
@@ -407,7 +407,7 @@ def test_an_overrunning_round_skips_the_missed_slots(fake: FakeColab, monkeypatc
             clock.now += 150                         # the first exec runs past two slots
         return original(args, timeout_seconds)
 
-    monkeypatch.setattr(keepalive, "run_command", slow_first_exec)
+    monkeypatch.setattr(kernel, "run_command", slow_first_exec)
     loop.run()
     assert clock.slept == [30.0, 60.0, 60.0]         # rounds at 0 (ends 150), 180, 240, 300
     assert fake.verbs().count("exec") == 4
@@ -434,7 +434,7 @@ def test_a_failed_sessions_call_is_logged_and_the_loop_goes_on(fake: FakeColab, 
 
 def test_status_text_shows_the_last_log_line_of_a_running_keepalive() -> None:
     status = {"session": "ltx", "running": True, "pid": 7, "every_seconds": 420.0, "ends": None, "log": "/k.log",
-              "last": "2026-11-30 08:05:07 ltx ok rtt=4.1s", "rounds": {}, "last_skip": ""}
+              "last": "2026-11-30 08:05:07 ltx ok rtt=4.1s", "rounds": {}, "last_skip": "", "held": ""}
     text = keepalive._render({"action": "status", "keepalive": status})
     assert text.splitlines()[-1] == "last: 2026-11-30 08:05:07 ltx ok rtt=4.1s"
     assert "last:" not in keepalive._render({"action": "status", "keepalive": {**status, "last": ""}})
@@ -466,7 +466,7 @@ def test_the_ping_holds_the_lock_and_releases_it(fake: FakeColab, monkeypatch: p
             held.append(busy.value.kind == kernel.BUSY)
         return fake(args, timeout_seconds)
 
-    monkeypatch.setattr(keepalive, "run_command", colab)
+    monkeypatch.setattr(kernel, "run_command", colab)
     assert _loop(clock, lines).round() == "ok rtt=0.0s"
     assert held == [True]
     with kernel.session_lock("ltx", wait=0):
@@ -518,3 +518,56 @@ def test_status_counts_the_rounds_since_the_last_start_and_the_skips(fake: FakeC
     assert "rounds since start: ok 2, skip-recent 1, skip-busy 1, no-answer 1" in text
     assert f"  skip-busy: {keepalive.SKIP_REASONS['skip-busy']}" in text
     assert "last skipped: 2026-12-04 11:14:01 ltx skip-busy" in text
+
+
+def test_a_lock_held_by_one_holder_through_busy_rounds_becomes_skip_held(fake: FakeColab) -> None:
+    clock, lines = Clock(), []
+    loop = _loop(clock, lines)
+    path = kernel.lock_file("ltx")
+    path.parent.mkdir(parents=True)
+    rounds_to_held = int(-(-keepalive.HELD_SECONDS // 420))  # busy rounds before the one at HELD_SECONDS
+    with path.open("a", encoding="utf-8") as holder:  # a schu-colab command stopped with Ctrl-Z inside its call
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        holder.write("4242 schu-colab pull ltx out\n")
+        holder.flush()
+        results = []
+        for _ in range(rounds_to_held + 1):
+            results.append(loop.round())
+            clock.now += 420
+        assert all(result.startswith("skip-busy ") for result in results[:rounds_to_held])
+        assert results[-1] == (f"skip-held (the colab exec lock has been held for at least "
+                               f"{rounds_to_held * 7} min, pid 4242: schu-colab pull ltx out; it may be stopped or "
+                               "hung, nothing talks to the kernel; inspect with `schu-colab doctor ltx`)")
+        holder.truncate(0)
+        holder.write("4243 schu-colab push ltx in\n")  # another holder: its streak starts again
+        holder.flush()
+        assert loop.round().startswith("skip-busy ")
+    assert fake.verbs().count("exec") == 0  # it never broke the lock
+    assert loop.round() == "ok rtt=0.0s" and loop.busy_since is None
+
+
+def test_another_round_kind_ends_the_busy_streak(fake: FakeColab) -> None:
+    clock, lines = Clock(), []
+    loop = _loop(clock, lines)
+    loop.busy_pid, loop.busy_since = 4242, clock.now - keepalive.HELD_SECONDS + 1
+    history = keepalive.HISTORY_DIR / "ltx.jsonl"
+    history.parent.mkdir(parents=True)
+    history.write_text("{}\n", encoding="utf-8")
+    os.utime(history, (clock.now, clock.now))
+    assert loop.round().startswith("skip-recent ") and loop.busy_since is None
+
+
+def test_status_warns_while_the_last_round_was_skip_held(fake: FakeColab) -> None:
+    keepalive._write_state("ltx", os.getpid(), 420.0, 8.0, time.time())
+    held = ("2026-12-04 11:42:01 ltx skip-held (the colab exec lock has been held for at least 42 min, pid 9: "
+            "schu-colab pull ltx out; it may be stopped or hung, nothing talks to the kernel; inspect with "
+            "`schu-colab doctor ltx`)")
+    log = keepalive.log_file("ltx")
+    log.write_text("2026-12-04 11:00:00 ltx start: every 420 s for 8 h (pid 2)\n" + held + "\n", encoding="utf-8")
+    status = keepalive.keepalive_status("ltx")
+    assert status.held == held and status.rounds == {"skip-held": 1}
+    text = keepalive._render({"action": "status", "keepalive": {**status.as_dict(), "running": True}})
+    assert f"\nwarning: {held}" in text and "schu-colab doctor ltx" in text
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write("2026-12-04 11:49:01 ltx ok rtt=3.0s\n")
+    assert keepalive.keepalive_status("ltx").held == ""

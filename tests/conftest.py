@@ -7,8 +7,9 @@ test can cost money. Every test gets these guards; a test that needs one of thos
 runs the far side on this computer; ``tests/test_files.py``). No test binds a socket to an IPv4
 address other than loopback or ``0.0.0.0`` (a LAN address would open a port to the network;
 ``--bind`` tests fake :func:`schu_colab.forwards.port_free` or ``socket``). No test opens a URL
-(``urllib.request.urlopen`` is refused). No test lists or signals this computer's processes (the process seams of
-:mod:`schu_colab.localprocs` are refused).
+(``urllib.request.urlopen`` is refused). No test lists or signals this computer's processes: :data:`schu_colab.localprocs.PROC` points at
+``tmp_path/proc`` (a fake ``/proc`` tree a test may fill in) and :func:`schu_colab.localprocs.signal_process` is
+refused.
 """
 
 from __future__ import annotations
@@ -86,8 +87,8 @@ def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
 @pytest.fixture(autouse=True)
 def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Refuse the guarded programs at every way to start a process and socket binds to LAN addresses; point
-    the SSH key, sockets (and their forward records), the kernel route's lock files, cost ledger, command log, keepalive state and colab history folder at
-    ``tmp_path``."""
+    the SSH key, sockets (and their forward records), the kernel route's lock files, cost ledger, command log, keepalive state, colab history folder and
+    the process file system read by :mod:`schu_colab.localprocs` at ``tmp_path``."""
     real_popen = subprocess.Popen
 
     def guarded_popen(args: Any, *rest: Any, **kwargs: Any) -> subprocess.Popen:
@@ -118,17 +119,13 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr("schu_colab.steplog.LOG_DIR", tmp_path / "ledger" / "log")
     monkeypatch.setattr("schu_colab.keepalive.KEEPALIVE_DIR", tmp_path / "keepalive")
     monkeypatch.setattr("schu_colab.keepalive.HISTORY_DIR", tmp_path / "colab-history")
-    for seam in ("list_processes", "signal_process", "process_alive"):
-        monkeypatch.setattr(f"schu_colab.localprocs.{seam}", _refuse_real_processes(seam))
+    monkeypatch.setattr("schu_colab.localprocs.PROC", tmp_path / "proc")
+    monkeypatch.setattr("schu_colab.localprocs.signal_process", _refuse_signals)
 
 
-def _refuse_real_processes(seam: str) -> Any:
-    """A stand-in for :mod:`schu_colab.localprocs`'s ``seam``: no test lists or signals this computer's real processes."""
-
-    def refuse(*args: Any) -> Any:
-        raise AssertionError(f"a test reached the real schu_colab.localprocs.{seam}; fake it")
-
-    return refuse
+def _refuse_signals(*args: Any) -> Any:
+    """A stand-in for :func:`schu_colab.localprocs.signal_process`: no test signals this computer's real processes."""
+    raise AssertionError("a test reached the real schu_colab.localprocs.signal_process; fake it")
 
 
 def _guard_path_first(real: Any) -> Any:
