@@ -283,6 +283,20 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      written; `push --sha256` of 3 files (13.6 s) and `sync --delete` after one change and one removal (one file
      sent, `gone.txt` deleted, 11.4 s) worked; `xfer` was empty afterwards and no temporary was left. The check's
      files are deleted on both computers.
+     Unpack review fixes done 2026-12-04 21:23 (-03), `packing.py`: (1) without outside links, a symlink whose
+     target has `..` after a part that is missing or not a folder (resolved through the disk and archive symlinks)
+     is refused, and the symlinks already under the destination are checked again when the archive adds or changes
+     a symlink their resolution goes through (`sub/l -> x/../..` on the disk, `sub/x -> ..` in the archive); the
+     listing stops at `MAX_SCAN` (100 000) entries, past which such an archive is refused. (2) A symlink with an
+     empty target is refused before anything is written; a failed write names the member's path, never the
+     temporary. (3) Temporaries are exactly `.schu-colab-tmp-PID-8HEX` (`TEMP_NAME`, `temporary_name`,
+     `is_temporary`; a folder never is one): a user's own `.schu-colab-tmp-*` is copied and never deleted, and an
+     archive member of that shape is refused. (4) A folder without the owner's read and search bits, or a file
+     without read, is refused (the local computer could neither verify nor list it again; changing modes during
+     the check pass would write while it promises to write nothing); `pull`'s `next:` is `chmod u+rX PATHS` on the
+     VM. Names are compared case-sensitively, so the outside-link check can be fooled on a vfat or ntfs local
+     folder (documented, not fixed). Tests: 4 new in `tests/test_kernel_files.py` (each failed on `42651db`);
+     whole run 839 passed in 57.1 s.
   2. **The 403 in the SSH error.** `ssh.py` reports the 403 with the colab CLI's text. Give it a kind as the 429
      has, say that `ssh NAME --reset` does not help (that is the 429 case), and name the fallback of item 1 as the
      next command; `doctor NAME` names it too.
@@ -321,6 +335,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      (with a SHA-256 cache kept there), so a new session gets a full upload because the VM is empty, not because a
      record was lost. See Step 34 item 1 for the rest.
      Review fixes 2026-12-04 21:07 (-03): see the note under Step 34 item 1.
+     Unpack review fixes 2026-12-04 21:23 (-03): see the note under Step 34 item 1.
   3. **`replay` over the kernel route.** After Colab ended `qg-l4b`, creating `qg-l4c`, the setup and the push
      were repeated by hand (about 20 minutes). `replay` runs a saved run over SSH today.
   4. **A leftover `colab exec` process on the local computer.** One hung `colab exec` call stayed alive for about

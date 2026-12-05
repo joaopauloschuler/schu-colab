@@ -523,9 +523,13 @@ def _fetch(session: KernelSession, command: str, source: str, local: str | Path 
             with _local("cannot write on the local computer: "):
                 done = packing.unpack(str(dest), paths, outside_links=False)
             if "refused" in done:
+                origin = {arc(rel): rel for rel in send}
+                closed = [there.path if origin[found] == files.SINGLE else posixpath.join(there.path, origin[found])
+                          for found in done.get("unreadable", [])]
+                look_next = (f"chmod u+rX {' '.join(shlex.quote(path) for path in closed)}" if closed
+                             else f"find {shlex.quote(there.path)} -type l -ls")
                 raise SchuColabError(f"refused to unpack from {name} into {dest}: {'; '.join(done['refused'][:10])}. "
-                                     "Nothing was unpacked", f"schu-colab run {name} --route kernel -- find "
-                                     f"{shlex.quote(there.path)} -type l -ls")
+                                     "Nothing was unpacked", f"schu-colab run {name} --route kernel -- {look_next}")
         begin = time.monotonic()
         with _local("cannot read on the local computer: "):
             wrong = packing.mismatched(str(dest), {arc(rel): there.entries[rel][1] for rel in expected})

@@ -301,16 +301,16 @@ def test_cli_push_reports_the_route_and_auto_takes_the_kernel_route_after_a_403(
     assert (tmp_path / "back.txt").read_text(encoding="utf-8") == "text"
 
 
-def _archive(folder: Path, members: list[tuple[str, bytes, Any]], part_bytes: int = 1 << 20) -> list[str]:
-    """Pack ``members`` (``(NAME, TYPE, DATA or LINK TARGET)``) into parts in ``folder``; their paths."""
+def _archive(folder: Path, members: list[tuple[Any, ...]], part_bytes: int = 1 << 20) -> list[str]:
+    """Pack ``members`` (``(NAME, TYPE, DATA or LINK TARGET[, MODE])``) into parts in ``folder``; their paths."""
     import io
     import tarfile
     folder.mkdir(parents=True, exist_ok=True)
     writer = packing.PartWriter(str(folder), "t.part-", part_bytes)
     with tarfile.open(fileobj=writer, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
-        for name, kind, value in members:
+        for name, kind, value, *mode in members:
             info = tarfile.TarInfo(name)
-            info.type, info.mode = kind, 0o755 if kind == tarfile.DIRTYPE else 0o644
+            info.type, info.mode = kind, mode[0] if mode else 0o755 if kind == tarfile.DIRTYPE else 0o644
             if kind == tarfile.SYMTYPE:
                 info.linkname = value
                 tar.addfile(info)
@@ -410,10 +410,10 @@ def test_a_write_cut_part_way_keeps_the_old_file_and_leaves_no_temporary(tmp_pat
         packing.unpack(str(dest), parts, outside_links=True)
     assert (dest / "a.bin").read_bytes() == b"old" and sorted(os.listdir(dest)) == ["a.bin", "l"]
     assert os.readlink(dest / "l") == "b"  # replaced whole, by a rename
-    stale = dest / f"{packing.TEMP_PREFIX}1-dead"
+    stale = dest / f"{packing.TEMP_PREFIX}1-0000dead"
     stale.write_bytes(b"left by a kill -9")
     os.utime(stale, (time.time() - 7200,) * 2)
-    fresh = dest / f"{packing.TEMP_PREFIX}2-busy"
+    fresh = dest / f"{packing.TEMP_PREFIX}2-0000beef"
     fresh.write_bytes(b"another unpack writing now")
     assert set(packing.manifest(str(dest))) == {"a.bin", "l"}  # never listed, so never copied or deleted
     monkeypatch.undo()
@@ -527,3 +527,98 @@ def test_each_survey_has_its_own_output_and_a_failed_pull_leaves_nothing_on_the_
     with pytest.raises(SchuColabError, match="failed 4 times"):
         kernel_files.pull(_session(), str(vm), tmp_path / "three")
     assert _left(tmp_path, here_tmp) == []
+
+
+def test_unpack_refuses_a_dotdot_after_what_is_not_a_folder_and_checks_the_links_on_disk_again(tmp_path: Path) -> None:
+    import tarfile
+    dest = tmp_path / "box" / "dest"
+    dest.mkdir(parents=True)
+    first = _archive(tmp_path / "a1", [("sub", tarfile.DIRTYPE, None), ("sub/l", tarfile.SYMTYPE, "x/../..")])
+    assert packing.unpack(str(dest), first, outside_links=False)["refused"] == [
+        f"sub/l: a symlink to x/../.. with .. after sub/x, which is not a folder"]
+    assert os.listdir(dest) == []
+    (dest / "sub").mkdir()
+    (dest / "sub" / "l").symlink_to("x/../..")  # as an older unpack or the user left it
+    second = _archive(tmp_path / "a2", [("sub/x", tarfile.SYMTYPE, "..")])
+    assert packing.unpack(str(dest), second, outside_links=False)["refused"] == [
+        f"sub/l: a symlink on the disk to x/../.., outside {dest} through sub/x of the archive"]
+    (dest / "sub" / "x").write_text("a file", encoding="utf-8")
+    assert packing.unpack(str(dest), second, outside_links=False)["refused"] == [
+        f"sub/l: a symlink on the disk to x/../.., outside {dest} through sub/x of the archive"]
+    assert sorted(os.listdir(dest / "sub")) == ["l", "x"] and (dest / "sub" / "x").is_file()
+    (dest / "abs").symlink_to("/usr")  # outside already, but not through the archive: not this unpack's business
+    later = _archive(tmp_path / "a3", [("sub/m", tarfile.SYMTYPE, "../y/.."), ("sub/n", tarfile.SYMTYPE, "gone"),
+                                        ("y", tarfile.DIRTYPE, None)])
+    assert packing.unpack(str(dest), later, outside_links=False) == {"extracted": ["sub/m", "sub/n", "y"]}
+
+
+def test_an_empty_link_target_is_refused_and_a_failed_write_names_the_member(tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil as shutil_module
+    import tarfile
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    empty = _archive(tmp_path / "a1", [("a.txt", tarfile.REGTYPE, b"a"), ("e", tarfile.SYMTYPE, "")])
+    for outside in (False, True):
+        assert packing.unpack(str(dest), empty, outside_links=outside)["refused"] == ["e: a symlink with an empty target"]
+    assert os.listdir(dest) == []
+    long = _archive(tmp_path / "a2", [("a.txt", tarfile.REGTYPE, b"a"), ("long", tarfile.SYMTYPE, "t" * 5000)])
+    with pytest.raises(OSError) as failed:
+        packing.unpack(str(dest), long, outside_links=True)
+    assert (failed.value.filename, failed.value.filename2) == (str(dest / "long"), None)
+
+    def full(source: Any, target: Any, length: int = 0) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(shutil_module, "copyfileobj", full)
+    with pytest.raises(OSError) as failed:
+        packing.unpack(str(dest), long, outside_links=True)
+    assert (failed.value.filename, failed.value.filename2) == (str(dest / "a.txt"), None)
+    assert os.listdir(dest) == ["a.txt"]
+
+
+def test_only_the_exact_temporary_shape_is_a_temporary(tmp_path: Path) -> None:
+    import tarfile
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    own = dest / f"{packing.TEMP_PREFIX}notes.txt"
+    own.write_text("the user's", encoding="utf-8")
+    folder = dest / f"{packing.TEMP_PREFIX}1-0000beef"
+    folder.mkdir()
+    (folder / "f").write_text("f", encoding="utf-8")
+    for path in (own, folder):
+        os.utime(path, (time.time() - 7200,) * 2)
+    assert set(packing.manifest(str(dest))) == {own.name, folder.name, f"{folder.name}/f"}
+    assert packing.unpack(str(dest), _archive(tmp_path / "a1", [("a.txt", tarfile.REGTYPE, b"a")]),
+                          outside_links=True)["extracted"] == ["a.txt"]
+    assert sorted(os.listdir(dest)) == sorted([own.name, folder.name, "a.txt"])
+    shaped = _archive(tmp_path / "a2", [(f"d/{packing.TEMP_PREFIX}12-deadbeef", tarfile.REGTYPE, b"x"),
+                                         (f"{packing.TEMP_PREFIX}13-deadbeef", tarfile.DIRTYPE, None)])
+    assert packing.unpack(str(dest), shaped, outside_links=True)["refused"] == [
+        f"d/{packing.TEMP_PREFIX}12-deadbeef: a name of the shape of an unpack's temporary"]
+
+
+def test_a_folder_or_file_the_owner_cannot_read_is_refused_with_the_chmod_to_run(
+        local: LocalKernel, tmp_path: Path, here_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import tarfile
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    for mode in (0o000, 0o600, 0o300):
+        closed = _archive(tmp_path / f"a{mode:o}", [("a.txt", tarfile.REGTYPE, b"a"), ("z", tarfile.DIRTYPE, None, mode),
+                                                   ("z/f", tarfile.REGTYPE, b"f")])
+        assert packing.unpack(str(dest), closed, outside_links=False) == {
+            "refused": [f"z: a folder of mode {mode:03o}, without the owner's read and search bits"],
+            "unreadable": ["z"]}
+    locked = _archive(tmp_path / "f", [("w", tarfile.REGTYPE, b"w", 0o200)])
+    assert packing.unpack(str(dest), locked, outside_links=False)["unreadable"] == ["w"]
+    assert os.listdir(dest) == []
+    vm = tmp_path / "vm"
+    _write(vm, {"z/f": "f"})
+
+    def unreadable(folder: str, paths: Any, outside_links: bool) -> Any:  # the VM here cannot hold a mode-000 folder
+        return {"refused": ["z: a folder of mode 000, without the owner's read and search bits"], "unreadable": ["z"]}
+
+    monkeypatch.setattr(packing, "unpack", unreadable)
+    with pytest.raises(SchuColabError) as refused:
+        kernel_files.pull(_session(), str(vm), tmp_path / "back")
+    assert refused.value.next_command == f"schu-colab run sc4 --route kernel -- chmod u+rX {vm / 'z'}"

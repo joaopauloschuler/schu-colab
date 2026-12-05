@@ -12,16 +12,23 @@ schu_colab.
   is left out (a folder is not entered), and so are fifos, sockets and devices, as ``rsync -rlpt`` leaves them out.
   A cache (an older manifest) gives the SHA-256 of a file whose size and modification time are unchanged. A path
   that vanishes during the pass is left out and reported (rsync's "file has vanished"); any other ``OSError``, such
-  as an unreadable file, ends the pass and names the path. Temporaries of :func:`unpack` are never listed.
+  as an unreadable file, ends the pass and names the path. Temporaries of :func:`unpack` (files and symlinks named
+  exactly as :data:`TEMP_NAME`) are never listed.
 - An **archive** (:func:`pack`) is a gzip-compressed tar of members built here (regular files, folders, symlinks;
   never hard links), cut into parts of a fixed size as it is written (:class:`PartWriter`), each with its SHA-256. A
   path that vanished since its manifest is left out and reported.
 - :func:`unpack` checks every member before it writes anything (:func:`refusal`: a plain relative path, no folder on
   the way that is a symlink or a file, on the disk or earlier in the same archive, no folder replaced by a file or
-  the other way, and, unless allowed, no symlink that points outside the destination or through more than 40
-  symlinks, following the symlinks on the disk and all those of the archive), then writes each file or symlink under a temporary name in its folder and renames
-  it over the old one (a cut write keeps the old one), and gives folders their modes after their contents (a
-  read-only folder still receives its files), as rsync does.
+  the other way, no symlink with an empty target, no file or symlink named like a temporary, no folder without the
+  owner's read and search bits and no file without the owner's read bit (the local computer could neither check
+  nor list them again), and, unless allowed, no symlink that points outside the destination, through more than 40
+  symlinks, or up (``..``) from a part that is missing or not a folder, following the symlinks on the disk and all
+  those of the archive; nor a symlink already under the destination that a symlink of the archive would lead
+  outside, looked for in at most :data:`MAX_SCAN` entries), then writes each file or symlink under a temporary name
+  (:func:`temporary_name`) in its folder and renames it over the old one (a cut write keeps the old one), and gives
+  folders their modes after their contents (a read-only folder still receives its files), as rsync does.
+- Names are compared case-sensitively: on a case-insensitive file system (vfat, ntfs) ``X`` and ``x`` are one path there
+  but two here, so the outside-link check can be fooled into passing a symlink that leads outside.
 """
 
 from __future__ import annotations
@@ -50,17 +57,32 @@ MARK = "schu-colab-packing"
 GZIP_LEVEL = 6
 #: How often a long manifest pass on the VM saves its cache, so a repeated cell does not hash again.
 SAVE_SECONDS = 60.0
-#: The start of the name of a file or symlink :func:`unpack` is writing (renamed over its target when complete).
+#: The start of the name of a file or symlink :func:`unpack` is writing (renamed over its target when complete);
+#: the whole name is ``TEMP_PREFIX`` + PID + ``-`` + 8 lowercase hex digits (:func:`temporary_name`).
 TEMP_PREFIX = ".schu-colab-tmp-"
+TEMP_NAME = re.compile(re.escape(TEMP_PREFIX) + r"[0-9]+-[0-9a-f]{8}")
 #: A temporary older than this was left by an unpack that was killed: the next unpack into its folder deletes it.
 TEMP_KEEP_SECONDS = 3600.0
 #: The most symlinks :func:`refusal` follows to resolve one symlink target (Linux's limit).
 MAX_LINKS = 40
+#: The most entries :func:`unpack` lists under the destination to find the symlinks there that a symlink of the
+#: archive could redirect; a larger destination refuses an archive with new symlinks.
+MAX_SCAN = 100_000
 #: The errors of a path that was listed and is gone (or is no longer a folder) when it is read.
 VANISHED = (FileNotFoundError, NotADirectoryError)
 
 Entry = list
 Manifest = dict
+
+
+def temporary_name() -> str:
+    """A new name for a file or symlink :func:`unpack` writes before it renames it (:data:`TEMP_NAME`)."""
+    return f"{TEMP_PREFIX}{os.getpid()}-{os.urandom(4).hex()}"
+
+
+def is_temporary(name: str, is_dir: bool) -> bool:
+    """Whether the file or symlink called ``name`` has the shape of :func:`temporary_name` (a folder never has)."""
+    return not is_dir and TEMP_NAME.fullmatch(name) is not None
 
 
 # -- rsync patterns -----------------------------------------------------------------------------------
@@ -177,12 +199,10 @@ def manifest(root: str, patterns: Sequence[str] = (), cache: Manifest | None = N
             lost.append(rel)
             return
         for item in items:
-            if item.name.startswith(TEMP_PREFIX):
-                continue
             path = f"{rel}/{item.name}" if rel else item.name
             try:
                 is_dir = item.is_dir(follow_symlinks=False)
-                if any(matches(pattern, path, is_dir) for pattern in patterns):
+                if is_temporary(item.name, is_dir) or any(matches(pattern, path, is_dir) for pattern in patterns):
                     continue
                 found = entry(item.path, item.stat(follow_symlinks=False), cache.get(path))
             except VANISHED:
@@ -370,12 +390,13 @@ def _kind(path: str) -> int | None:
 
 class Seen:
     """The members of one archive :func:`refusal` has looked at: their kinds (``dir``, ``file``, ``link``), their
-    symlink targets and the folders on their way."""
+    symlink targets, the folders on their way, and those refused because their owner could not read them."""
 
     def __init__(self) -> None:
         self.kinds: dict[str, str] = {}
         self.links: dict[str, str] = {}
         self.on_way: set[str] = set()
+        self.unreadable: list[str] = []
 
     def add(self, member: tarfile.TarInfo) -> None:
         """Note ``member``."""
@@ -386,32 +407,54 @@ class Seen:
         self.on_way.update("/".join(parts[:depth]) for depth in range(1, len(parts)))
 
 
-def _link_refusal(dest: str, seen: Seen, name: str, target: str) -> str | None:
-    """Why the symlink ``name`` -> ``target`` must not be written into ``dest`` (None when it may): it leaves
-    ``dest``, or it goes through more than :data:`MAX_LINKS` symlinks (a loop), following the symlinks of the archive
-    (``seen``; they replace what is on the disk) and those on the disk, as the kernel resolves it once everything is
-    written."""
+class _NotAFolder(Exception):
+    """A symlink target goes up (``..``) from ``rel``, which is missing or not a folder."""
+
+    def __init__(self, rel: str) -> None:
+        super().__init__(rel)
+        self.rel = rel
+
+
+def _resolves_inside(dest: str, seen: Seen, name: str, target: str, complete: bool,
+                     through: set[str] | None = None) -> bool:
+    """Whether the symlink ``name`` -> ``target`` stays in ``dest`` once the archive (``seen``; its members replace
+    what is on the disk) is written, as the kernel resolves it. ``complete``: ``seen`` holds the whole archive, so a
+    ``..`` after a part that is missing or not a folder raises :class:`_NotAFolder` (the kernel would fail there
+    now, and a later symlink in its place could take the path anywhere); before that, such a ``..`` is followed by
+    its text. ``through`` gets the symlinks of the archive the resolution follows. More than :data:`MAX_LINKS`
+    symlinks raise ``RecursionError``."""
     budget = [MAX_LINKS]
 
-    def walk(start: list[str], text: str) -> list[str] | None:
+    def walk(start: list[str], text: str) -> tuple[list[str], bool] | None:
+        """Where ``text`` leads from the folder ``start``, and whether that is a folder; None: outside."""
         if text.startswith("/"):
             return None
-        stack = list(start)
+        stack, folder = list(start), True
         for part in text.split("/"):
             if part in ("", "."):
                 continue
             if part == "..":
+                if not folder and complete:
+                    raise _NotAFolder("/".join(stack))
                 if not stack:
                     return None
                 stack.pop()
+                folder = True
                 continue
             stack.append(part)
             rel = "/".join(stack)
+            link = None
             if rel in seen.kinds:
                 link = seen.links.get(rel)
-            else:
+                folder = seen.kinds[rel] == "dir"
+                if link is not None and through is not None:
+                    through.add(rel)
+            elif rel in seen.on_way:
+                folder = True
+            elif folder:
                 mode = _kind(os.path.join(dest, rel))
                 link = os.readlink(os.path.join(dest, rel)) if mode is not None and stat.S_ISLNK(mode) else None
+                folder = mode is not None and stat.S_ISDIR(mode)
             if link is not None:
                 budget[0] -= 1
                 if budget[0] < 0:
@@ -419,14 +462,82 @@ def _link_refusal(dest: str, seen: Seen, name: str, target: str) -> str | None:
                 found = walk(stack[:-1], link)
                 if found is None:
                     return None
-                stack = found
-        return stack
+                stack, folder = found
+        return stack, folder
 
+    return walk(name.split("/")[:-1], target) is not None
+
+
+def _link_refusal(dest: str, seen: Seen, name: str, target: str, complete: bool = False) -> str | None:
+    """Why the symlink ``name`` -> ``target`` must not be written into ``dest`` (None when it may): it leaves
+    ``dest``, it goes through more than :data:`MAX_LINKS` symlinks (a loop), or, with the whole archive known
+    (``complete``), it has a ``..`` after a part that is missing or not a folder (:func:`_resolves_inside`)."""
     try:
-        inside = walk(name.split("/")[:-1], target) is not None
+        inside = _resolves_inside(dest, seen, name, target, complete)
     except RecursionError:
         return f"{name}: a symlink to {target} that goes through more than {MAX_LINKS} symlinks"
+    except _NotAFolder as up:
+        return f"{name}: a symlink to {target} with .. after {up.rel or '.'}, which is not a folder"
     return None if inside else f"{name}: a symlink to {target}, outside {dest}"
+
+
+def _disk_links(dest: str) -> list[str] | None:
+    """The symlinks under ``dest`` (relative paths; not in folders this user cannot list, not temporaries); None
+    when ``dest`` holds more than :data:`MAX_SCAN` entries."""
+    found: list[str] = []
+    count = 0
+    folders = [""]
+    while folders:
+        rel = folders.pop()
+        try:
+            with os.scandir(os.path.join(dest, rel) if rel else dest) as listing:
+                items = list(listing)
+        except (PermissionError, *VANISHED):
+            continue
+        count += len(items)
+        if count > MAX_SCAN:
+            return None
+        for item in items:
+            path = f"{rel}/{item.name}" if rel else item.name
+            with contextlib.suppress(OSError):
+                if item.is_symlink():
+                    if not is_temporary(item.name, False):
+                        found.append(path)
+                elif item.is_dir(follow_symlinks=False):
+                    folders.append(path)
+    return sorted(found)
+
+
+def _disk_link_refusals(dest: str, seen: Seen) -> list[str]:
+    """Why the symlinks already under ``dest`` forbid the archive (``seen``, whole): each one whose resolution goes
+    through a symlink the archive adds or changes and then leaves ``dest`` (:func:`_resolves_inside`). The listing
+    of ``dest`` happens only when the archive has such a symlink, and stops at :data:`MAX_SCAN` entries."""
+    changed = set()
+    for name, target in seen.links.items():
+        path = os.path.join(dest, name)
+        mode = _kind(path)
+        if mode is None or not stat.S_ISLNK(mode) or os.readlink(path) != target:
+            changed.add(name)
+    if not changed:
+        return []
+    links = _disk_links(dest)
+    if links is None:
+        return [f"{', '.join(sorted(changed)[:3])}: new symlinks, and {dest} holds more than {MAX_SCAN} entries, too "
+                "many to check that none of its own symlinks would then lead outside it; unpack into a smaller folder"]
+    reasons = []
+    for name in links:
+        if name in seen.kinds:
+            continue
+        through: set[str] = set()
+        target = os.readlink(os.path.join(dest, name))
+        try:
+            inside = _resolves_inside(dest, seen, name, target, True, through)
+        except (RecursionError, _NotAFolder):
+            inside = False
+        if not inside and through & changed:
+            reasons.append(f"{name}: a symlink on the disk to {target}, outside {dest} through "
+                           f"{', '.join(sorted(through & changed))} of the archive")
+    return reasons
 
 
 def refusal(dest: str, member: tarfile.TarInfo, outside_links: bool, seen: Seen | None = None) -> str | None:
@@ -448,6 +559,10 @@ def _refusal(dest: str, member: tarfile.TarInfo, outside_links: bool, seen: Seen
         return f"{name}: not a file, folder or symlink"
     if name in seen.kinds:
         return f"{name}: twice in the archive"
+    if is_temporary(parts[-1], member.isdir()):
+        return f"{name}: a name of the shape of an unpack's temporary"
+    if member.issym() and not member.linkname:
+        return f"{name}: a symlink with an empty target"
     path = dest
     for depth in range(1, len(parts)):
         rel = "/".join(parts[:depth])
@@ -461,6 +576,11 @@ def _refusal(dest: str, member: tarfile.TarInfo, outside_links: bool, seen: Seen
     mode = _kind(os.path.join(dest, name))
     if (mode is not None and stat.S_ISDIR(mode) != member.isdir()) or (name in seen.on_way and not member.isdir()):
         return f"{name}: a folder on one side and not on the other"
+    if (member.isdir() and member.mode & 0o500 != 0o500) or (member.isreg() and not member.mode & 0o400):
+        seen.unreadable.append(name)
+        if member.isdir():
+            return f"{name}: a folder of mode {member.mode & 0o7777:03o}, without the owner's read and search bits"
+        return f"{name}: a file of mode {member.mode & 0o7777:03o}, without the owner's read bit"
     if member.issym() and not outside_links:
         return _link_refusal(dest, seen, name, member.linkname)
     return None
@@ -479,17 +599,18 @@ def _clean(folder: str) -> None:
     """Delete the temporaries in ``folder`` older than :data:`TEMP_KEEP_SECONDS` (left by a killed unpack)."""
     now = time.time()
     for name in os.listdir(folder):
-        if name.startswith(TEMP_PREFIX):
+        if is_temporary(name, False):
             path = os.path.join(folder, name)
             with contextlib.suppress(OSError):
-                if now - os.lstat(path).st_mtime > TEMP_KEEP_SECONDS:
+                info = os.lstat(path)
+                if not stat.S_ISDIR(info.st_mode) and now - info.st_mtime > TEMP_KEEP_SECONDS:
                     os.unlink(path)
 
 
 def _place(tar: tarfile.TarFile, member: tarfile.TarInfo, target: str) -> None:
     """Write the file or symlink ``member`` under a temporary name beside ``target`` and rename it over ``target``;
-    the temporary goes when anything fails."""
-    temporary = os.path.join(os.path.dirname(target), f"{TEMP_PREFIX}{os.getpid()}-{os.urandom(4).hex()}")
+    the temporary goes when anything fails. An ``OSError`` of a write names ``target`` alone."""
+    temporary = os.path.join(os.path.dirname(target), temporary_name())
     try:
         if member.issym():
             os.symlink(member.linkname, temporary)
@@ -505,14 +626,17 @@ def _place(tar: tarfile.TarFile, member: tarfile.TarInfo, target: str) -> None:
     except BaseException as error:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
-        if isinstance(error, OSError) and error.filename == temporary:
+        if isinstance(error, OSError) and error.errno is not None and (
+                error.filename in (None, temporary) or error.filename2 == temporary):
             raise OSError(error.errno, error.strerror, target) from error
         raise
 
 
 def unpack(dest: str, paths: Sequence[str], outside_links: bool) -> dict[str, Any]:
     """Extract the archive in the files ``paths`` into ``dest`` (made when missing): ``{"refused": [...]}`` and
-    nothing written when a member is refused (:func:`refusal`), else ``{"extracted": [names]}``. Each file and
+    nothing written when a member is refused (:func:`refusal`; with ``"unreadable"``, the members refused as their
+    owner could not read them; without ``outside_links``, also a symlink already under ``dest`` that a symlink of the
+    archive would lead outside, :func:`_disk_link_refusals`), else ``{"extracted": [names]}``. Each file and
     symlink replaces the old one by a rename; folders get their modes at the end, also on failure."""
     os.makedirs(dest, exist_ok=True)
     seen = Seen()
@@ -524,11 +648,17 @@ def unpack(dest: str, paths: Sequence[str], outside_links: bool) -> dict[str, An
                 refused.setdefault(member.name, reason)
     if not outside_links:  # again with every member known: a link may go through one that comes later
         for name, target in seen.links.items():
-            reason = None if name in refused else _link_refusal(dest, seen, name, target)
+            reason = None if name in refused else _link_refusal(dest, seen, name, target, complete=True)
             if reason:
                 refused[name] = reason
+        if not refused:
+            for reason in _disk_link_refusals(dest, seen):
+                refused.setdefault(reason.split(":", 1)[0], reason)
     if refused:
-        return {"refused": list(refused.values())}
+        answer: dict[str, Any] = {"refused": list(refused.values())}
+        if seen.unreadable:
+            answer["unreadable"] = seen.unreadable
+        return answer
     extracted = []
     modes: dict[str, int] = {}
     opened: set[str] = set()

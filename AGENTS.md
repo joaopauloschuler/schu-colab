@@ -57,8 +57,10 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   did not change (as rsync's quick check): a VM file changed with the same size and time is seen only with
   `--sha256` on `push` or `pull`. A source file that vanishes during the copy is skipped and listed under
   `vanished` (the command succeeds); one that cannot be read is an error that names it. Each file is written
-  under a temporary name and renamed, so a cut copy keeps the old file. `setup`, `serve`, `forward` and
-  `replay` still need SSH.
+  under a temporary name and renamed, so a cut copy keeps the old file. `pull` refuses a VM folder without its
+  owner's read and search bits (or a file without read); `next:` is the `chmod u+rX` to run there. Names are
+  compared case-sensitively, so on a case-insensitive local file system (vfat, ntfs) the outside-symlink check
+  of `pull` can be fooled. `setup`, `serve`, `forward` and `replay` still need SSH.
 
 ## Recipes
 
