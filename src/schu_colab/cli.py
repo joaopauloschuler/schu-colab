@@ -13,7 +13,7 @@ from typing import Any, NoReturn
 
 from schu_colab import (__version__, benchmark, costs, distill, doctor, files, forwards, guide, jobs, keepalive, logcommand,
                         machine_setup, presets_command, replay, services, sessions, ssh, steplog)
-from schu_colab.errors import SchuColabError
+from schu_colab.errors import SchuColabError, from_os_error
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
 COMMAND_MODULES = (doctor, guide, sessions, keepalive, costs, ssh, files, jobs, services, forwards, machine_setup,
@@ -147,7 +147,10 @@ def main(argv: list[str] | None = None) -> int:
     """Run ``schu-colab``; return the exit code (0 ok, 1 a failed check, 2 an error; ``run``: the remote exit code)."""
     argv = sys.argv[1:] if argv is None else argv
     try:
-        return _run(argv)
+        try:
+            return _run(argv)
+        except OSError as stray:  # a read or write here that the command did not turn into an error of its own
+            raise from_os_error(stray) from stray
     except SchuColabError as error:
         if "--json" in split_command(argv)[0]:
             _print_json({"ok": False, "error": error.message, "next": error.next_command})

@@ -53,7 +53,12 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   `push`, `pull` and `sync` there compare SHA-256 computed on both computers and copy only new and changed files,
   in one archive sent in parts of 32 MiB, checked by SHA-256 and deleted on both computers afterwards; `pull`
   refuses a symlink that points outside the folder it copies, and `sync` refuses patterns with `\` or
-  `[[:class:]]` (each an error with its `next:`). `setup`, `serve`, `forward` and `replay` still need SSH.
+  `[[:class:]]` (each an error with its `next:`). The VM side reuses the SHA-256 of a file whose size and time
+  did not change (as rsync's quick check): a VM file changed with the same size and time is seen only with
+  `--sha256` on `push` or `pull`. A source file that vanishes during the copy is skipped and listed under
+  `vanished` (the command succeeds); one that cannot be read is an error that names it. Each file is written
+  under a temporary name and renamed, so a cut copy keeps the old file. `setup`, `serve`, `forward` and
+  `replay` still need SSH.
 
 ## Recipes
 

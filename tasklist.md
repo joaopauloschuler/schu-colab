@@ -246,6 +246,43 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      a newer local file; `--exclude '[[:digit:]]*'` and a pulled symlink to `/etc/hostname` ended in their errors;
      nothing was left in `/content/.schu-colab/xfer` or the local temporary folder; the colab CLI history file grew
      109 KB over the whole check (first push 21.9 KB, second 8.9 KB, unchanged 2.3 KB).
+     Review fixes done 2026-12-04 21:07 (-03), Part B: (1) `packing.refusal` resolves each symlink target through
+     the symlinks on the disk and all those of the same archive (a second pass after every member is known, as a
+     pack of the VM sends `esc` before `q`), refuses a link that goes through more than 40 symlinks, and refuses on
+     both computers a member whose folder is a symlink or file of the same archive (`q -> .`, `esc -> q/..`,
+     `esc/victim`; a folder swapped for a symlink while it was packed). (2) `packing.unpack` gives folders their
+     modes after their contents and makes a folder on the way owner-writable while it is filled (then restores its
+     mode), so a read-only folder with files arrives whole and a destination left by a failed pull recovers.
+     (3) Each file and symlink is written as `.schu-colab-tmp-PID-HEX` in its folder and renamed over the old one;
+     the temporary goes on failure, no manifest lists one, and the next unpack into that folder deletes one older
+     than 1 h (left by a kill -9). (4) The survey answers the free bytes at the target and in
+     `/content/.schu-colab/xfer` and whether they are one disk; `kernel_files._vm_room(parts, files)` checks room
+     for the parts in xfer and for the files at the target (pull: the parts only). (5) Rule, on both computers: a
+     source path that vanishes while it is listed or packed is skipped and listed in `vanished` (text line and
+     `--json`, also `[]` on the SSH route), the command succeeds; any other `OSError` ends the transfer with an
+     error that names the path (on the VM `packing.main` answers `failed`; locally `kernel_files._local` and
+     `errors.from_os_error`, next `ls -la PATH`, or `df -h FOLDER` for a full disk). (6) `cli.main` also turns a
+     stray `OSError` into the usual error (one JSON document with `ok: false` and `next` under `--json`, exit 2), as
+     a last resort for reads and writes no command converts itself. (7) Each survey writes its own manifest
+     `/content/.schu-colab/xfer/ID.manifest.json.gz` (the SHA-256 cache in `/content/.schu-colab/manifests` stays
+     shared); it goes with the transfer's pack or unpack, or by a cell when the transfer fails; a transfer that
+     copies nothing leaves it for the next survey to delete after 1 h (no extra cell, 2 to 4 s each). (8) `pull`
+     deletes its plan and parts on the VM in a `finally` from the plan upload on. Still left for the 24 h prune: the
+     parts of a pack still running after its time limit or a Ctrl-C during its follow, the parts and plan of a push
+     whose local side stopped while the detached unpack started, anything after a kill -9 of the local process.
+     Differences from rsync that remain (module docstring of `kernel_files.py`, `AGENTS.md`): the VM's SHA-256
+     cache misses a file changed with the same size and mtime unless `--sha256` on `push` or `pull` (`sync` always
+     reuses it); vanished paths do not fail the command (rsync exit 24); an unreadable path fails it (rsync exit
+     23); a symlink loop is refused on `pull`. Tests: 7 new in `tests/test_kernel_files.py` (each failed on
+     `5b2a1da`), `tests/test_files.py` updated for `vanished`; whole run 835 passed in 55.9 s, against 828 in 51.4 s
+     for `5b2a1da` measured right after. Live on `sc-dev` (`--route kernel`): `pull` of a folder holding
+     `ro/` (0o555) with `ro/x.txt` and `ro/deep/` (0o555) with `y.txt` arrived whole with both modes (17.5 s); the
+     same pull into a local folder holding `a.txt` and an empty read-only `ro/` copied the 2 missing files; `pull`
+     of a folder with `q -> .` and `esc -> q/..` first went through (the sorted-order case above; that local copy
+     was deleted), and after the fix ended with `refused ... esc: a symlink to q/.., outside ...`, exit 2, nothing
+     written; `push --sha256` of 3 files (13.6 s) and `sync --delete` after one change and one removal (one file
+     sent, `gone.txt` deleted, 11.4 s) worked; `xfer` was empty afterwards and no temporary was left. The check's
+     files are deleted on both computers.
   2. **The 403 in the SSH error.** `ssh.py` reports the 403 with the colab CLI's text. Give it a kind as the 429
      has, say that `ssh NAME --reset` does not help (that is the 429 case), and name the fallback of item 1 as the
      next command; `doctor NAME` names it too.
@@ -283,6 +320,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      rsync walks it (`sync --exclude` and `--protect` patterns apply), and the manifest is made on the VM each time
      (with a SHA-256 cache kept there), so a new session gets a full upload because the VM is empty, not because a
      record was lost. See Step 34 item 1 for the rest.
+     Review fixes 2026-12-04 21:07 (-03): see the note under Step 34 item 1.
   3. **`replay` over the kernel route.** After Colab ended `qg-l4b`, creating `qg-l4c`, the setup and the push
      were repeated by hand (about 20 minutes). `replay` runs a saved run over SSH today.
   4. **A leftover `colab exec` process on the local computer.** One hung `colab exec` call stayed alive for about

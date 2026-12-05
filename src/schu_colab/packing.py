@@ -10,16 +10,24 @@ schu_colab.
 - A **manifest** (:func:`manifest`) maps each path under a root (relative, ``/``-separated; ``.`` for a single file)
   to ``["dir"]``, ``["link", TARGET]`` or ``["file", SHA256, SIZE, MTIME_NS, EXECUTABLE]``. A path a pattern matches
   is left out (a folder is not entered), and so are fifos, sockets and devices, as ``rsync -rlpt`` leaves them out.
-  A cache (an older manifest) gives the SHA-256 of a file whose size and modification time are unchanged.
+  A cache (an older manifest) gives the SHA-256 of a file whose size and modification time are unchanged. A path
+  that vanishes during the pass is left out and reported (rsync's "file has vanished"); any other ``OSError``, such
+  as an unreadable file, ends the pass and names the path. Temporaries of :func:`unpack` are never listed.
 - An **archive** (:func:`pack`) is a gzip-compressed tar of members built here (regular files, folders, symlinks;
-  never hard links), cut into parts of a fixed size as it is written (:class:`PartWriter`), each with its SHA-256.
-- :func:`unpack` checks every member before it writes anything (a plain relative path, no folder on the way that is
-  a symlink or a file, no folder replaced by a file or the other way, and, unless allowed, no symlink that points
-  outside the destination), then extracts them, replacing a file or symlink in the way.
+  never hard links), cut into parts of a fixed size as it is written (:class:`PartWriter`), each with its SHA-256. A
+  path that vanished since its manifest is left out and reported.
+- :func:`unpack` checks every member before it writes anything (:func:`refusal`: a plain relative path, no folder on
+  the way that is a symlink or a file, on the disk or earlier in the same archive, no folder replaced by a file or
+  the other way, and, unless allowed, no symlink that points outside the destination or through more than 40
+  symlinks, following the symlinks on the disk and all those of the archive), then writes each file or symlink under a temporary name in its folder and renames
+  it over the old one (a cut write keeps the old one), and gives folders their modes after their contents (a
+  read-only folder still receives its files), as rsync does.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import glob
 import gzip
 import hashlib
@@ -42,8 +50,14 @@ MARK = "schu-colab-packing"
 GZIP_LEVEL = 6
 #: How often a long manifest pass on the VM saves its cache, so a repeated cell does not hash again.
 SAVE_SECONDS = 60.0
-#: ``tarfile`` extraction without the safety filter: :func:`unpack` makes its own checks first.
-EXTRACT: dict[str, Any] = {"filter": "fully_trusted"} if hasattr(tarfile, "fully_trusted_filter") else {}
+#: The start of the name of a file or symlink :func:`unpack` is writing (renamed over its target when complete).
+TEMP_PREFIX = ".schu-colab-tmp-"
+#: A temporary older than this was left by an unpack that was killed: the next unpack into its folder deletes it.
+TEMP_KEEP_SECONDS = 3600.0
+#: The most symlinks :func:`refusal` follows to resolve one symlink target (Linux's limit).
+MAX_LINKS = 40
+#: The errors of a path that was listed and is gone (or is no longer a folder) when it is read.
+VANISHED = (FileNotFoundError, NotADirectoryError)
 
 Entry = list
 Manifest = dict
@@ -135,25 +149,45 @@ def entry(path: str, info: os.stat_result, old: Entry | None = None) -> Entry | 
 
 
 def manifest(root: str, patterns: Sequence[str] = (), cache: Manifest | None = None,
-             save: Callable[[Manifest], None] | None = None, clock: Callable[[], float] = time.monotonic) -> Manifest:
+             save: Callable[[Manifest], None] | None = None, clock: Callable[[], float] = time.monotonic,
+             vanished: list[str] | None = None) -> Manifest:
     """The manifest of the folder or file ``root`` (a symlink to a folder is followed; a missing root gives ``{}``).
-    ``save`` gets the manifest so far, with ``cache``, every :data:`SAVE_SECONDS`."""
+    ``save`` gets the manifest so far, with ``cache``, every :data:`SAVE_SECONDS`. A path that vanishes during the
+    pass is left out and appended to ``vanished``; any other ``OSError`` is raised (it names the path)."""
     cache = cache or {}
+    lost = vanished if vanished is not None else []
     if not os.path.isdir(root):
-        found = entry(root, os.lstat(root), cache.get(".")) if os.path.lexists(root) else None
+        try:
+            found = entry(root, os.lstat(root), cache.get(".")) if os.path.lexists(root) else None
+        except VANISHED:
+            lost.append(".")
+            found = None
         return {".": found} if found else {}
     out: Manifest = {}
     saved = [clock()]
 
     def scan(rel: str) -> None:
-        with os.scandir(os.path.join(root, rel) if rel else root) as listing:
-            items = sorted(listing, key=lambda item: item.name)
+        try:
+            with os.scandir(os.path.join(root, rel) if rel else root) as listing:
+                items = sorted(listing, key=lambda item: item.name)
+        except VANISHED:
+            if not rel:
+                raise
+            del out[rel]
+            lost.append(rel)
+            return
         for item in items:
-            path = f"{rel}/{item.name}" if rel else item.name
-            is_dir = item.is_dir(follow_symlinks=False)
-            if any(matches(pattern, path, is_dir) for pattern in patterns):
+            if item.name.startswith(TEMP_PREFIX):
                 continue
-            found = entry(item.path, item.stat(follow_symlinks=False), cache.get(path))
+            path = f"{rel}/{item.name}" if rel else item.name
+            try:
+                is_dir = item.is_dir(follow_symlinks=False)
+                if any(matches(pattern, path, is_dir) for pattern in patterns):
+                    continue
+                found = entry(item.path, item.stat(follow_symlinks=False), cache.get(path))
+            except VANISHED:
+                lost.append(path)
+                continue
             if found is None:
                 continue
             out[path] = found
@@ -256,32 +290,55 @@ class PartReader:
         return b"".join(chunks)
 
 
-def add(tar: tarfile.TarFile, path: str, arcname: str) -> None:
-    """Add the file, folder or symlink ``path`` as ``arcname``, with its mode and modification time (owner root)."""
-    info = os.lstat(path)
-    member = tarfile.TarInfo(arcname)
-    member.mtime, member.mode = info.st_mtime, stat.S_IMODE(info.st_mode)
-    if stat.S_ISLNK(info.st_mode):
-        member.type, member.linkname = tarfile.SYMTYPE, os.readlink(path)
+def add(tar: tarfile.TarFile, path: str, arcname: str) -> bool:
+    """Add the file, folder or symlink ``path`` as ``arcname``, with its mode and modification time (owner root);
+    False when ``path`` is gone (nothing added). A file read through a symlink that replaced it, or that changed size
+    while it was read, raises ``OSError`` naming ``path``."""
+    try:
+        info = os.lstat(path)
+        member = tarfile.TarInfo(arcname)
+        member.mtime, member.mode = info.st_mtime, stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode):
+            member.type, member.linkname = tarfile.SYMTYPE, os.readlink(path)
+        elif stat.S_ISDIR(info.st_mode):
+            member.type = tarfile.DIRTYPE
+        else:
+            handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    except VANISHED:
+        return False
+    except OSError as error:
+        if error.errno == errno.ELOOP:  # a symlink took the file's place since its lstat
+            raise OSError(errno.ELOOP, "became a symlink while it was packed; run the command again", path) from error
+        raise
+    if not member.isreg():
         tar.addfile(member)
-    elif stat.S_ISDIR(info.st_mode):
-        member.type = tarfile.DIRTYPE
-        tar.addfile(member)
-    else:
-        member.size = info.st_size
-        with open(path, "rb") as handle:
+        return True
+    with handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise OSError(errno.EIO, "is no longer a file; run the command again", path)
+        member.size, member.mtime, member.mode = opened.st_size, opened.st_mtime, stat.S_IMODE(opened.st_mode)
+        try:
             tar.addfile(member, handle)
+        except OSError as error:
+            if error.filename is not None:
+                raise
+            raise OSError(errno.EIO, f"changed size while it was packed ({error}); run the command again",
+                          path) from error
+    return True
 
 
 def pack(base: str, members: Sequence[Sequence[str]], writer: PartWriter) -> dict[str, Any]:
     """Write the archive of ``members`` (``[REL, ARCNAME]``: ``base/REL``, or ``base`` itself for ``.``) into
-    ``writer`` and close it; return its ``parts``, ``sha256`` and ``bytes``."""
+    ``writer`` and close it; return its ``parts``, ``sha256``, ``bytes`` and the RELs that ``vanished`` (left out)."""
+    vanished = []
     with tarfile.open(fileobj=writer, mode="w:gz", compresslevel=GZIP_LEVEL,
                       format=tarfile.PAX_FORMAT) as tar:
         for rel, arcname in members:
-            add(tar, base if rel == "." else os.path.join(base, rel), arcname)
+            if not add(tar, base if rel == "." else os.path.join(base, rel), arcname):
+                vanished.append(rel)
     writer.close()
-    return {"parts": writer.parts, "sha256": writer.whole.hexdigest(), "bytes": writer.total}
+    return {"parts": writer.parts, "sha256": writer.whole.hexdigest(), "bytes": writer.total, "vanished": vanished}
 
 
 def check_parts(folder: str, parts: Sequence[Sequence[Any]], whole: str) -> str | None:
@@ -307,51 +364,197 @@ def check_parts(folder: str, parts: Sequence[Sequence[Any]], whole: str) -> str 
 def _kind(path: str) -> int | None:
     try:
         return os.lstat(path).st_mode
-    except FileNotFoundError:
+    except VANISHED:
         return None
 
 
-def refusal(dest: str, member: tarfile.TarInfo, outside_links: bool) -> str | None:
-    """Why ``member`` must not be extracted into ``dest`` (None when it may)."""
+class Seen:
+    """The members of one archive :func:`refusal` has looked at: their kinds (``dir``, ``file``, ``link``), their
+    symlink targets and the folders on their way."""
+
+    def __init__(self) -> None:
+        self.kinds: dict[str, str] = {}
+        self.links: dict[str, str] = {}
+        self.on_way: set[str] = set()
+
+    def add(self, member: tarfile.TarInfo) -> None:
+        """Note ``member``."""
+        self.kinds[member.name] = "dir" if member.isdir() else "link" if member.issym() else "file"
+        if member.issym():
+            self.links[member.name] = member.linkname
+        parts = member.name.split("/")
+        self.on_way.update("/".join(parts[:depth]) for depth in range(1, len(parts)))
+
+
+def _link_refusal(dest: str, seen: Seen, name: str, target: str) -> str | None:
+    """Why the symlink ``name`` -> ``target`` must not be written into ``dest`` (None when it may): it leaves
+    ``dest``, or it goes through more than :data:`MAX_LINKS` symlinks (a loop), following the symlinks of the archive
+    (``seen``; they replace what is on the disk) and those on the disk, as the kernel resolves it once everything is
+    written."""
+    budget = [MAX_LINKS]
+
+    def walk(start: list[str], text: str) -> list[str] | None:
+        if text.startswith("/"):
+            return None
+        stack = list(start)
+        for part in text.split("/"):
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not stack:
+                    return None
+                stack.pop()
+                continue
+            stack.append(part)
+            rel = "/".join(stack)
+            if rel in seen.kinds:
+                link = seen.links.get(rel)
+            else:
+                mode = _kind(os.path.join(dest, rel))
+                link = os.readlink(os.path.join(dest, rel)) if mode is not None and stat.S_ISLNK(mode) else None
+            if link is not None:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise RecursionError
+                found = walk(stack[:-1], link)
+                if found is None:
+                    return None
+                stack = found
+        return stack
+
+    try:
+        inside = walk(name.split("/")[:-1], target) is not None
+    except RecursionError:
+        return f"{name}: a symlink to {target} that goes through more than {MAX_LINKS} symlinks"
+    return None if inside else f"{name}: a symlink to {target}, outside {dest}"
+
+
+def refusal(dest: str, member: tarfile.TarInfo, outside_links: bool, seen: Seen | None = None) -> str | None:
+    """Why ``member`` must not be extracted into ``dest`` (None when it may). ``seen`` holds the members of the same
+    archive before it, and gets ``member``."""
+    seen = seen if seen is not None else Seen()
+    try:
+        return _refusal(dest, member, outside_links, seen)
+    finally:
+        seen.add(member)
+
+
+def _refusal(dest: str, member: tarfile.TarInfo, outside_links: bool, seen: Seen) -> str | None:
     name = member.name
     parts = name.split("/")
     if name.startswith("/") or any(part in ("", ".", "..") for part in parts):
         return f"{name}: not a plain relative path"
     if not (member.isreg() or member.isdir() or member.issym()):
         return f"{name}: not a file, folder or symlink"
-    if member.issym() and not outside_links:
-        target = posixpath.normpath(posixpath.join(posixpath.dirname(name), member.linkname))
-        if member.linkname.startswith("/") or target == ".." or target.startswith("../"):
-            return f"{name}: a symlink to {member.linkname}, outside {dest}"
+    if name in seen.kinds:
+        return f"{name}: twice in the archive"
     path = dest
-    for part in parts[:-1]:
-        path = os.path.join(path, part)
+    for depth in range(1, len(parts)):
+        rel = "/".join(parts[:depth])
+        kind = seen.kinds.get(rel, "dir")
+        if kind != "dir":
+            return f"{name}: {rel} is a {'symlink' if kind == 'link' else 'file'} in the same archive, not a folder"
+        path = os.path.join(path, parts[depth - 1])
         mode = _kind(path)
         if mode is not None and not stat.S_ISDIR(mode):
             return f"{name}: {path} is a {'symlink' if stat.S_ISLNK(mode) else 'file'}, not a folder"
     mode = _kind(os.path.join(dest, name))
-    if mode is not None and stat.S_ISDIR(mode) != member.isdir():
+    if (mode is not None and stat.S_ISDIR(mode) != member.isdir()) or (name in seen.on_way and not member.isdir()):
         return f"{name}: a folder on one side and not on the other"
+    if member.issym() and not outside_links:
+        return _link_refusal(dest, seen, name, member.linkname)
     return None
+
+
+def _writable(folder: str, modes: dict[str, int]) -> None:
+    """Give the folder ``folder`` the owner's write and search bits while it is filled; ``modes`` keeps the mode it
+    gets back (a folder an earlier, failed unpack left read-only)."""
+    mode = stat.S_IMODE(os.stat(folder).st_mode)
+    if mode & 0o300 != 0o300:
+        modes.setdefault(folder, mode)
+        os.chmod(folder, mode | 0o300)
+
+
+def _clean(folder: str) -> None:
+    """Delete the temporaries in ``folder`` older than :data:`TEMP_KEEP_SECONDS` (left by a killed unpack)."""
+    now = time.time()
+    for name in os.listdir(folder):
+        if name.startswith(TEMP_PREFIX):
+            path = os.path.join(folder, name)
+            with contextlib.suppress(OSError):
+                if now - os.lstat(path).st_mtime > TEMP_KEEP_SECONDS:
+                    os.unlink(path)
+
+
+def _place(tar: tarfile.TarFile, member: tarfile.TarInfo, target: str) -> None:
+    """Write the file or symlink ``member`` under a temporary name beside ``target`` and rename it over ``target``;
+    the temporary goes when anything fails."""
+    temporary = os.path.join(os.path.dirname(target), f"{TEMP_PREFIX}{os.getpid()}-{os.urandom(4).hex()}")
+    try:
+        if member.issym():
+            os.symlink(member.linkname, temporary)
+        else:
+            source = tar.extractfile(member)
+            assert source is not None
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(temporary, flags, 0o600), "wb") as handle:
+                shutil.copyfileobj(source, handle, 1 << 20)
+            os.chmod(temporary, member.mode & 0o7777)
+            os.utime(temporary, (member.mtime, member.mtime))
+        os.replace(temporary, target)
+    except BaseException as error:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        if isinstance(error, OSError) and error.filename == temporary:
+            raise OSError(error.errno, error.strerror, target) from error
+        raise
 
 
 def unpack(dest: str, paths: Sequence[str], outside_links: bool) -> dict[str, Any]:
     """Extract the archive in the files ``paths`` into ``dest`` (made when missing): ``{"refused": [...]}`` and
-    nothing written when a member is refused (:func:`refusal`), else ``{"extracted": [names]}``."""
+    nothing written when a member is refused (:func:`refusal`), else ``{"extracted": [names]}``. Each file and
+    symlink replaces the old one by a rename; folders get their modes at the end, also on failure."""
     os.makedirs(dest, exist_ok=True)
-    with tarfile.open(fileobj=PartReader(paths), mode="r|gz") as tar:
-        refused = [reason for reason in (refusal(dest, member, outside_links) for member in tar) if reason]
-    if refused:
-        return {"refused": refused}
-    extracted = []
+    seen = Seen()
+    refused: dict[str, str] = {}
     with tarfile.open(fileobj=PartReader(paths), mode="r|gz") as tar:
         for member in tar:
-            target = os.path.join(dest, member.name)
-            mode = _kind(target)
-            if mode is not None and not stat.S_ISDIR(mode):
-                os.unlink(target)  # never write through a symlink in the way
-            tar.extract(member, dest, **EXTRACT)
-            extracted.append(member.name)
+            reason = refusal(dest, member, outside_links, seen)
+            if reason:
+                refused.setdefault(member.name, reason)
+    if not outside_links:  # again with every member known: a link may go through one that comes later
+        for name, target in seen.links.items():
+            reason = None if name in refused else _link_refusal(dest, seen, name, target)
+            if reason:
+                refused[name] = reason
+    if refused:
+        return {"refused": list(refused.values())}
+    extracted = []
+    modes: dict[str, int] = {}
+    opened: set[str] = set()
+    try:
+        with tarfile.open(fileobj=PartReader(paths), mode="r|gz") as tar:
+            for member in tar:
+                target = os.path.join(dest, member.name)
+                folder = os.path.dirname(target)
+                if folder not in opened:
+                    os.makedirs(folder, exist_ok=True)
+                    _writable(folder, modes)
+                    _clean(folder)
+                    opened.add(folder)
+                if member.isdir():
+                    if _kind(target) is None:
+                        os.mkdir(target, 0o700)
+                    else:
+                        _writable(target, modes)
+                    modes[target] = member.mode & 0o7777
+                else:
+                    _place(tar, member, target)
+                extracted.append(member.name)
+    finally:
+        for folder in sorted(modes, key=lambda path: path.count("/"), reverse=True):  # contents before folders
+            with contextlib.suppress(FileNotFoundError):
+                os.chmod(folder, modes[folder])
     return {"extracted": extracted}
 
 
@@ -395,15 +598,15 @@ def remove_transfer(folder: str, transfer: str) -> None:
 
 # -- the verbs run on the VM --------------------------------------------------------------------------
 
-def _free(path: str) -> int:
+def _existing(path: str) -> str:
     while not os.path.exists(path):
         path = os.path.dirname(path) or "/"
-    return shutil.disk_usage(path).free
+    return path
 
 
-def _prune(folder: str, seconds: float) -> None:
+def _prune(folder: str, seconds: float, pattern: str = "*") -> None:
     now = time.time()
-    for path in glob.glob(os.path.join(glob.escape(folder), "*")):
+    for path in glob.glob(os.path.join(glob.escape(folder), pattern)):
         try:
             if now - os.path.getmtime(path) > seconds:
                 os.remove(path)
@@ -412,12 +615,18 @@ def _prune(folder: str, seconds: float) -> None:
 
 
 def survey(spec: dict[str, Any]) -> dict[str, Any]:
-    """Verb ``survey``: make ``xfer`` and delete its files older than ``keep`` seconds; resolve ``path`` (into it,
-    as ``inside``, when it ends in ``/`` or is a folder); write its manifest (with ``patterns``) to ``out``, reusing
-    the one there unless ``fresh`` (None: fresh for a single file). Answers ``kind`` (``folder``, ``file``, ``none``,
-    ``other``), ``path``, ``free`` bytes there and the manifest's ``count`` and ``bytes``."""
-    os.makedirs(spec["xfer"], exist_ok=True)
-    _prune(spec["xfer"], spec["keep"])
+    """Verb ``survey``: make ``xfer`` and delete its files older than ``keep`` seconds (manifest outputs
+    ``*.manifest.json.gz`` older than ``outputs_keep``, default 3600); resolve ``path`` (into it, as ``inside``,
+    when it ends in ``/`` or is a folder); write its manifest (with ``patterns``) to ``out``, this survey's own file,
+    and to ``cache``, shared by the surveys of the same path, reusing the SHA-256 in ``out`` (a repeated cell) or
+    else in ``cache`` unless ``fresh`` (None: fresh for a single file). Answers ``kind`` (``folder``, ``file``,
+    ``none``, ``other``), ``path``, the ``free`` bytes there (measured at ``free_at``, the nearest folder that
+    exists), the ``xfer_free`` bytes in ``xfer``, whether both are on one disk (``same_disk``), the manifest's
+    ``count`` and ``bytes``, and the paths that ``vanished`` during the pass."""
+    xfer = spec["xfer"]
+    os.makedirs(xfer, exist_ok=True)
+    _prune(xfer, spec["keep"])
+    _prune(xfer, spec.get("outputs_keep", 3600), "*.manifest.json.gz")
     path = spec["path"]
     if spec.get("inside") and (path.endswith("/") or os.path.isdir(path)):
         path = posixpath.join(path, spec["inside"])
@@ -425,18 +634,24 @@ def survey(spec: dict[str, Any]) -> dict[str, Any]:
     kind = ("folder" if os.path.isdir(path) else "file" if os.path.isfile(path) or os.path.islink(path)
             else "none" if not os.path.lexists(path) else "other")
     fresh = spec["fresh"] if spec.get("fresh") is not None else kind == "file"
-    out = spec["out"]
+    out, shared = spec["out"], spec["cache"]
+    source = out if os.path.isfile(out) else None if fresh else shared
     cache = {}
-    if not fresh and os.path.isfile(out):
+    if source is not None and os.path.isfile(source):
         try:
-            cache = read_json(out)
+            cache = read_json(source)
         except (OSError, ValueError, EOFError):
             cache = {}
-    found = manifest(path, spec["patterns"], cache, lambda partial: write_json(out, partial)) \
-        if kind in ("folder", "file") else {}
+    vanished: list[str] = []
+    found = manifest(path, spec["patterns"], cache, lambda partial: write_json(out, partial),
+                     vanished=vanished) if kind in ("folder", "file") else {}
     write_json(out, found)
-    return {"kind": kind, "path": path, "free": _free(path), "count": len(found),
-            "bytes": sum(item[2] for item in found.values() if item[0] == "file")}
+    write_json(shared, found)
+    free_at = _existing(path)
+    return {"kind": kind, "path": path, "free": shutil.disk_usage(free_at).free, "free_at": free_at,
+            "xfer_free": shutil.disk_usage(xfer).free, "same_disk": os.stat(free_at).st_dev == os.stat(xfer).st_dev,
+            "count": len(found), "bytes": sum(item[2] for item in found.values() if item[0] == "file"),
+            "vanished": vanished}
 
 
 def pack_verb(spec: dict[str, Any]) -> dict[str, Any]:
@@ -480,8 +695,12 @@ VERBS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {"survey": survey
 
 
 def main(argv: Sequence[str]) -> int:
-    """Run the verb ``argv[0]`` with the JSON spec ``argv[1]`` and print :data:`MARK` and its JSON answer."""
-    answer = VERBS[argv[0]](json.loads(argv[1]))
+    """Run the verb ``argv[0]`` with the JSON spec ``argv[1]`` and print :data:`MARK` and its JSON answer; an
+    ``OSError`` answers ``{"failed": PATH, "reason": TEXT}``."""
+    try:
+        answer = VERBS[argv[0]](json.loads(argv[1]))
+    except OSError as error:
+        answer = {"failed": error.filename or "", "reason": error.strerror or str(error)}
     print(MARK, json.dumps(answer, separators=(",", ":")), flush=True)
     return 0
 

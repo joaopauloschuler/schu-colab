@@ -107,8 +107,9 @@ class Checksum:
 @dataclass
 class Transfer:
     """One ``push``/``pull``/``sync``: ``direction`` (``up`` to the VM, ``down`` from it), what moved
-    (path -> bytes), what was deleted there, how long, the SHA-256 check (None when not asked) and the ``route``
-    (``ssh``: rsync here; ``kernel``: :mod:`schu_colab.kernel_files`)."""
+    (path -> bytes), what was deleted there, how long, the SHA-256 check (None when not asked), the ``route``
+    (``ssh``: rsync here; ``kernel``: :mod:`schu_colab.kernel_files`) and the source paths that ``vanished`` while
+    they were copied (skipped; the kernel route only)."""
 
     command: str
     direction: str
@@ -121,6 +122,7 @@ class Transfer:
     seconds: float = 0.0
     checksum: Checksum | None = None
     route: str = "ssh"
+    vanished: list[str] = field(default_factory=list)
 
     @property
     def bytes(self) -> int:
@@ -139,7 +141,7 @@ class Transfer:
                 "source": self.source, "target": self.target, "kind": self.kind, "files": len(self.files),
                 "bytes": self.bytes, "seconds": self.seconds, "mb_per_s": self.mb_per_s, "moved": sorted(self.files),
                 "deleted": self.deleted, "sha256": self.checksum.as_dict() if self.checksum else None,
-                "route": self.route}
+                "route": self.route, "vanished": self.vanished}
 
 
 # -- command lines ----------------------------------------------------------------------------------
@@ -433,6 +435,9 @@ def render(result: dict[str, Any]) -> str:
             + (" (kernel route)" if result.get("route") == "kernel" else ""))
     if result["deleted"]:
         line += f"; deleted {len(result['deleted'])}: {', '.join(result['deleted'][:5])}"
+    if result.get("vanished"):
+        line += (f"; vanished during the copy (skipped) {len(result['vanished'])}: "
+                 f"{', '.join(result['vanished'][:5])}")
     check = result["sha256"]
     if check is not None:
         line += (f"\nsha256 ok ({check['checked']} file(s), {check['seconds']:.1f} s)" if check["ok"] else

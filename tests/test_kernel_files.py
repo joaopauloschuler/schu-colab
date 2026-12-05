@@ -46,10 +46,14 @@ def _write(root: Path, files: dict[str, str]) -> None:
         (root / rel).write_text(text, encoding="utf-8")
 
 
-def _left(tmp_path: Path, here_tmp: Path) -> list[str]:
-    """What a transfer left in the VM's transfer folder and the local temporary folder."""
+def _left(tmp_path: Path, here_tmp: Path, outputs: int = 0) -> list[str]:
+    """What a transfer left in the VM's transfer folder and the local temporary folder, but for the ``outputs``
+    manifests of the transfers that copied nothing (checked to be that many; the next survey after 1 h deletes
+    them)."""
     vm = tmp_path / "vm-xfer"
-    return sorted(path.name for path in [*(vm.iterdir() if vm.exists() else []), *here_tmp.iterdir()])
+    names = sorted(path.name for path in [*(vm.iterdir() if vm.exists() else []), *here_tmp.iterdir()])
+    assert len([name for name in names if name.endswith(".manifest.json.gz")]) == outputs
+    return [name for name in names if not name.endswith(".manifest.json.gz")]
 
 
 def _uploads(local: LocalKernel) -> list[str]:
@@ -87,7 +91,7 @@ def test_push_a_folder_then_only_the_changed_file_and_pull_it_back(local: LocalK
     assert pulled.kind == "folder" and pulled.checksum is not None and pulled.checksum.checked == 5
     assert _tree(back) == _tree(source) and pulled.checksum.ok
     assert kernel_files.pull(_session(), str(vm), back).files == {}
-    assert _left(tmp_path, here_tmp) == []
+    assert _left(tmp_path, here_tmp, outputs=2) == []  # the unchanged push and the unchanged pull
 
 
 def test_push_and_pull_a_file_keep_the_rsync_paths_and_check_sha256(local: LocalKernel, tmp_path: Path,
@@ -108,7 +112,7 @@ def test_push_and_pull_a_file_keep_the_rsync_paths_and_check_sha256(local: Local
     with pytest.raises(SchuColabError, match="does not exist on sc4") as missing:
         kernel_files.pull(_session(), str(vm / "nope"))
     assert missing.value.next_command.startswith("schu-colab run sc4 --route kernel -- ls -la ")
-    assert _left(tmp_path, here_tmp) == []
+    assert _left(tmp_path, here_tmp, outputs=1) == []  # the unchanged push
 
 
 def test_sync_deletes_only_when_asked_and_keeps_protected_and_excluded_paths(local: LocalKernel, tmp_path: Path,
@@ -220,9 +224,9 @@ def test_a_full_local_disk_or_vm_disk_is_refused(local: LocalKernel, tmp_path: P
     with pytest.raises(SchuColabError, match="needs 33.6 MB on the local disk .* 1.0 MB are free") as full:
         kernel_files.push(_session(), source, str(tmp_path / "vm" / "f.txt"))
     assert full.value.next_command.startswith("df -h ") and local.calls == 0
-    side = kernel_files.Side("folder", "/content/x", 10_000_000, {})
+    side = kernel_files.Side("folder", "/content/x", 10_000_000, {}, xfer_free=10_000_000, free_at="/content")
     with pytest.raises(SchuColabError, match="needs 100.0 MB on the disk of sc4 at /content/x") as vm_full:
-        kernel_files._vm_room(_session(), side, 100_000_000, "push")
+        kernel_files._vm_room(_session(), side, 60_000_000, 40_000_000, "push")
     assert vm_full.value.next_command == "schu-colab run sc4 --route kernel -- df -h /content"
 
 
@@ -295,3 +299,231 @@ def test_cli_push_reports_the_route_and_auto_takes_the_kernel_route_after_a_403(
     captured = capsys.readouterr()
     assert "(kernel route)" in captured.out and "Colab refuses SSH with HTTP 403" in captured.err
     assert (tmp_path / "back.txt").read_text(encoding="utf-8") == "text"
+
+
+def _archive(folder: Path, members: list[tuple[str, bytes, Any]], part_bytes: int = 1 << 20) -> list[str]:
+    """Pack ``members`` (``(NAME, TYPE, DATA or LINK TARGET)``) into parts in ``folder``; their paths."""
+    import io
+    import tarfile
+    folder.mkdir(parents=True, exist_ok=True)
+    writer = packing.PartWriter(str(folder), "t.part-", part_bytes)
+    with tarfile.open(fileobj=writer, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+        for name, kind, value in members:
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = kind, 0o755 if kind == tarfile.DIRTYPE else 0o644
+            if kind == tarfile.SYMTYPE:
+                info.linkname = value
+                tar.addfile(info)
+            elif kind == tarfile.DIRTYPE:
+                tar.addfile(info)
+            else:
+                info.size = len(value)
+                tar.addfile(info, io.BytesIO(value))
+    writer.close()
+    return [str(folder / name) for name, _, _ in writer.parts]
+
+
+def test_unpack_follows_the_links_the_same_archive_makes(tmp_path: Path) -> None:
+    import tarfile
+    dest = tmp_path / "box" / "dest"
+    dest.mkdir(parents=True)
+    escape = _archive(tmp_path / "a1", [("q", tarfile.SYMTYPE, "."), ("esc", tarfile.SYMTYPE, "q/.."),
+                                         ("esc/victim", tarfile.REGTYPE, b"x")])
+    refused = packing.unpack(str(dest), escape, outside_links=False)["refused"]
+    assert any(reason.startswith("esc: a symlink to q/.., outside") for reason in refused)
+    assert any(reason.startswith("esc/victim: esc is a symlink in the same archive") for reason in refused)
+    assert sorted(os.listdir(tmp_path / "box")) == ["dest"] and os.listdir(dest) == []
+    assert any("esc/victim" in reason for reason in packing.unpack(str(dest), escape, outside_links=True)["refused"])
+    later = _archive(tmp_path / "a0", [("esc", tarfile.SYMTYPE, "q/.."), ("ok.txt", tarfile.REGTYPE, b"ok"),
+                                        ("q", tarfile.SYMTYPE, ".")])  # sorted, as a pack of the VM sends them
+    assert packing.unpack(str(dest), later, outside_links=False)["refused"] == [
+        f"esc: a symlink to q/.., outside {dest}"]
+    swapped = _archive(tmp_path / "a2", [("link", tarfile.SYMTYPE, "real"), ("link/child", tarfile.REGTYPE, b"c")])
+    assert packing.unpack(str(dest), swapped, outside_links=True)["refused"] == [
+        "link/child: link is a symlink in the same archive, not a folder"]
+    loop = _archive(tmp_path / "a3", [("a", tarfile.SYMTYPE, "b"), ("b", tarfile.SYMTYPE, "a"),
+                                       ("c", tarfile.SYMTYPE, "a/..")])
+    assert packing.unpack(str(dest), loop, False)["refused"] == [
+        f"{name}: a symlink to {target} that goes through more than 40 symlinks"
+        for name, target in (("c", "a/.."), ("a", "b"), ("b", "a"))]
+    late = _archive(tmp_path / "a4", [("d/f", tarfile.REGTYPE, b"f"), ("d", tarfile.SYMTYPE, "e")])
+    assert packing.unpack(str(dest), late, outside_links=True)["refused"] == [
+        "d: a folder on one side and not on the other"]
+    fine = _archive(tmp_path / "a5", [("sub", tarfile.DIRTYPE, None), ("sub/up", tarfile.SYMTYPE, ".."),
+                                       ("top", tarfile.SYMTYPE, "sub/up/sub")])
+    assert packing.unpack(str(dest), fine, outside_links=False) == {"extracted": ["sub", "sub/up", "top"]}
+    assert os.readlink(dest / "top") == "sub/up/sub"
+
+
+def test_pull_of_a_read_only_folder_with_files_and_a_destination_an_earlier_failure_left(
+        local: LocalKernel, tmp_path: Path, here_tmp: Path) -> None:
+    vm = tmp_path / "vm"
+    _write(vm, {"a.txt": "a", "ro/x.txt": "x", "ro/deep/y.txt": "y"})
+    (vm / "ro" / "deep").chmod(0o555)
+    (vm / "ro").chmod(0o555)
+    back, left = tmp_path / "back", tmp_path / "left"
+    (left / "ro").mkdir(parents=True)  # what a pull of 5b2a1da left: a.txt, and ro/ read-only and empty
+    (left / "a.txt").write_text("a", encoding="utf-8")
+    (left / "ro").chmod(0o555)
+    try:
+        pulled = kernel_files.pull(_session(), str(vm), back)
+        assert sorted(pulled.files) == ["a.txt", "ro/deep/y.txt", "ro/x.txt"]
+        assert _tree(back) == _tree(vm) and (back / "ro").stat().st_mode & 0o777 == 0o555
+        assert (back / "ro" / "deep").stat().st_mode & 0o777 == 0o555
+        again = kernel_files.pull(_session(), str(vm), left)
+        assert sorted(again.files) == ["ro/deep/y.txt", "ro/x.txt"] and _tree(left) == _tree(vm)
+        assert (left / "ro").stat().st_mode & 0o777 == 0o555
+    finally:
+        for root in (vm, back, left):
+            for folder in [root, *root.rglob("*")]:
+                if folder.is_dir() and not folder.is_symlink():
+                    folder.chmod(0o755)
+    assert _left(tmp_path, here_tmp) == []
+
+
+def test_a_write_cut_part_way_keeps_the_old_file_and_leaves_no_temporary(tmp_path: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    import tarfile
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    (dest / "a.bin").write_bytes(b"old")
+    (dest / "l").symlink_to("a.bin")
+    parts = _archive(tmp_path / "parts", [("l", tarfile.SYMTYPE, "b"), ("a.bin", tarfile.REGTYPE, os.urandom(60_000))],
+                     part_bytes=4096)
+    opened = []
+    real_open = packing.PartReader.read
+
+    def read(self: packing.PartReader, size: int = -1) -> bytes:
+        if len(opened) > 1 and len(self.paths) < len(parts) // 2:
+            raise OSError(28, "No space left on device")
+        return real_open(self, size)
+
+    real_init = packing.PartReader.__init__
+
+    def init(self: packing.PartReader, paths: Any) -> None:
+        opened.append(self)
+        real_init(self, paths)
+
+    monkeypatch.setattr(packing.PartReader, "read", read)
+    monkeypatch.setattr(packing.PartReader, "__init__", init)
+    with pytest.raises(OSError, match="No space left"):
+        packing.unpack(str(dest), parts, outside_links=True)
+    assert (dest / "a.bin").read_bytes() == b"old" and sorted(os.listdir(dest)) == ["a.bin", "l"]
+    assert os.readlink(dest / "l") == "b"  # replaced whole, by a rename
+    stale = dest / f"{packing.TEMP_PREFIX}1-dead"
+    stale.write_bytes(b"left by a kill -9")
+    os.utime(stale, (time.time() - 7200,) * 2)
+    fresh = dest / f"{packing.TEMP_PREFIX}2-busy"
+    fresh.write_bytes(b"another unpack writing now")
+    assert set(packing.manifest(str(dest))) == {"a.bin", "l"}  # never listed, so never copied or deleted
+    monkeypatch.undo()
+    assert packing.unpack(str(dest), parts, outside_links=True)["extracted"] == ["l", "a.bin"]
+    assert sorted(os.listdir(dest)) == [fresh.name, "a.bin", "l"]  # the stale one went, the fresh one stays
+
+
+def test_the_vm_free_space_is_measured_where_the_parts_go_and_where_the_files_go(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    measured: list[str] = []
+    real = shutil.disk_usage
+
+    def usage(path: str) -> Any:
+        measured.append(path)
+        return real(path)._replace(free=5_000_000 if "xfer" in path else 9_000_000)
+
+    monkeypatch.setattr(packing.shutil, "disk_usage", usage)
+    xfer = tmp_path / "xfer"
+    answer = packing.survey({"path": str(tmp_path / "new" / "dir"), "inside": None, "patterns": [], "fresh": None,
+                             "out": str(xfer / "t.manifest.json.gz"), "cache": str(tmp_path / "m" / "c.json.gz"),
+                             "xfer": str(xfer), "keep": 60})
+    assert measured == [str(tmp_path), str(xfer)] and answer["free"] == 9_000_000
+    assert answer["xfer_free"] == 5_000_000 and answer["same_disk"] is True and answer["free_at"] == str(tmp_path)
+    apart = kernel_files.Side("folder", "/content/x", 500_000_000, {}, xfer_free=100_000_000, same_disk=False,
+                              free_at="/content")
+    with pytest.raises(SchuColabError, match=f"needs 50.0 MB on the disk of sc4 at {kernel_files.XFER_DIR}") as parts:
+        kernel_files._vm_room(_session(), apart, 50_000_000, 100_000_000, "push")
+    assert parts.value.next_command == f"schu-colab run sc4 --route kernel -- df -h {kernel_files.XFER_DIR}"
+    kernel_files._vm_room(_session(), apart, 30_000_000, 400_000_000, "push")  # each disk has room for its part
+    with pytest.raises(SchuColabError, match="needs 500.0 MB on the disk of sc4 at /content/x"):
+        kernel_files._vm_room(_session(), apart, 30_000_000, 500_000_000, "push")
+    shared = kernel_files.Side("folder", "/content/x", 500_000_000, {}, xfer_free=500_000_000, same_disk=True,
+                               free_at="/content")
+    with pytest.raises(SchuColabError, match="needs 450.0 MB on the disk of sc4 at /content/x"):
+        kernel_files._vm_room(_session(), shared, 200_000_000, 250_000_000, "push")
+
+
+def test_a_path_that_vanishes_is_skipped_and_reported_and_an_unreadable_one_is_an_error(
+        local: LocalKernel, tmp_path: Path, here_tmp: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    source, vm = tmp_path / "here", tmp_path / "vm"
+    _write(source, {"a.txt": "a", "b.txt": "b", "c.txt": "c", "sub/d.txt": "d"})
+    real_digest, real_manifest = packing.digest, packing.manifest
+
+    def digest(path: str) -> str:
+        if path.endswith("b.txt"):
+            os.remove(path)
+        return real_digest(path)
+
+    def manifest(root: str, *args: Any, **kwargs: Any) -> Any:
+        found = real_manifest(root, *args, **kwargs)
+        if root == str(source):
+            os.remove(source / "c.txt")
+            shutil.rmtree(source / "sub")
+        return found
+
+    monkeypatch.setattr(packing, "digest", digest)
+    monkeypatch.setattr(packing, "manifest", manifest)
+    pushed = kernel_files.push(_session(), source, str(vm), sha256=True)
+    assert pushed.vanished == ["b.txt", "c.txt", "sub", "sub/d.txt"] and sorted(pushed.files) == ["a.txt"]
+    assert pushed.checksum is not None and pushed.checksum.ok and pushed.checksum.checked == 1
+    assert sorted(os.listdir(vm)) == ["a.txt"] and pushed.as_dict()["vanished"] == pushed.vanished
+    assert "vanished during the copy (skipped) 4: b.txt, c.txt, sub, sub/d.txt" in \
+        kernel_files.files.render(pushed.as_dict())
+    monkeypatch.setattr(packing, "digest", real_digest)
+    monkeypatch.setattr(packing, "manifest", real_manifest)
+    _write(source, {"secret.txt": "s"})
+    (source / "secret.txt").chmod(0)
+    try:
+        with pytest.raises(SchuColabError, match="cannot read .*secret.txt") as unreadable:
+            kernel_files.push(_session(), source, str(vm))
+        assert unreadable.value.next_command == f"ls -la {source / 'secret.txt'}"
+        assert cli.main(["push", "sc4", str(source), str(vm), "--route", "kernel", "--json"]) == 2
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["ok"] is False and "secret.txt" in answer["error"] and answer["next"].startswith("ls -la ")
+    finally:
+        (source / "secret.txt").chmod(0o644)
+    assert _left(tmp_path, here_tmp) == []
+
+
+def test_cli_main_turns_a_stray_oserror_into_one_json_document(monkeypatch: pytest.MonkeyPatch,
+                                                              capsys: pytest.CaptureFixture[str]) -> None:
+    def broken(args: Any, argv: Any, parser: Any = None) -> Any:
+        raise PermissionError(13, "Permission denied", "/some/place")
+
+    monkeypatch.setattr(cli, "execute", broken)
+    assert cli.main(["list", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": False, "error": "/some/place: Permission denied", "next": "ls -la /some/place"}
+    assert cli.main(["list"]) == 2
+    assert capsys.readouterr().err == "error: /some/place: Permission denied\nnext: ls -la /some/place\n"
+
+
+def test_each_survey_has_its_own_output_and_a_failed_pull_leaves_nothing_on_the_vm(
+        local: LocalKernel, tmp_path: Path, here_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    vm = tmp_path / "vm"
+    _write(vm, {"a.txt": "a"})
+    kernel_files.pull(_session(), str(vm), tmp_path / "one")
+    kernel_files.pull(_session(), str(vm), tmp_path / "two")
+    outputs = [args[4] for args in local.copies if args[1] == "download" and "manifest" in args[4]]
+    assert len(outputs) == 2 and outputs[0] != outputs[1]
+    assert _left(tmp_path, here_tmp) == []  # each output went with its pack's parts
+    real = kernel.copy_file
+
+    def failing(name: str, verb: str, source: str, target: str, **kwargs: Any) -> None:
+        real(name, verb, source, target, **kwargs)
+        if target.endswith(".plan.json.gz"):
+            raise SchuColabError("colab upload failed 4 times", "schu-colab status sc4")
+
+    monkeypatch.setattr(kernel, "copy_file", failing)
+    with pytest.raises(SchuColabError, match="failed 4 times"):
+        kernel_files.pull(_session(), str(vm), tmp_path / "three")
+    assert _left(tmp_path, here_tmp) == []

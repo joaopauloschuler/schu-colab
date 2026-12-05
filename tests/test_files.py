@@ -134,7 +134,8 @@ def test_cli_json_output(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Capture
     assert document == {"command": "sync", "ok": True, "direction": "up", "session": "sc4", "source": "/l",
                         "target": "/content/r", "kind": "folder", "files": 1, "bytes": 5, "seconds": 2.0,
                         "mb_per_s": 0.0, "moved": ["a"], "deleted": ["b"],
-                        "sha256": {"ok": True, "checked": 1, "mismatched": [], "seconds": 0.1}, "route": "ssh"}
+                        "sha256": {"ok": True, "checked": 1, "mismatched": [], "seconds": 0.1}, "route": "ssh",
+                        "vanished": []}
 
 
 def test_a_checksum_mismatch_fails_the_command(monkeypatch: pytest.MonkeyPatch,
