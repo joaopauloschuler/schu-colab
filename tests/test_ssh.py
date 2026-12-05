@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from schu_colab import Result, Session, cli, doctor, ledger, process, sessions, ssh
-from schu_colab.errors import SchuColabError
+from schu_colab.errors import GONE, SchuColabError
 from schu_colab.process import CommandResult, StreamResult
 
 SC3 = sessions.SessionInfo("sc3", "m-s-abc", {"Hardware": "CPU", "Shape": "Standard", "Variant": "DEFAULT"})
@@ -74,6 +74,8 @@ def vm(monkeypatch: pytest.MonkeyPatch) -> FakeVm:
     monkeypatch.setattr(ssh, "stream_command", fake.stream_command)
     monkeypatch.setattr(ssh, "find_program", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(ssh.sessions, "session_status", fake.status)
+    monkeypatch.setattr(ssh.sessions, "list_sessions",
+                        lambda note_missing=True: [fake.status(name) for name in fake.listed])
     return fake
 
 
@@ -187,6 +189,19 @@ def test_a_second_drop_is_returned_not_retried_again(vm: FakeVm) -> None:
     session, _ = _quiet()
     with pytest.raises(SchuColabError, match="does not run commands"):
         session.run("nproc")
+
+
+def test_a_drop_whose_reconnect_finds_the_session_unlisted_ends_with_the_gone_error(
+        vm: FakeVm, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ssh.watch, "CONFIRM_PAUSE", 0.0)
+    vm.master = True
+    vm.drops = 1
+    vm.listed = ()
+    session, _ = _quiet()
+    with pytest.raises(SchuColabError) as ended:
+        session.run("sleep 600")
+    assert ended.value.kind == GONE and ended.value.next_command == "schu-colab cost sc3"
+    assert "the session sc3 has ended: Colab no longer lists it" in ended.value.message
 
 
 def test_a_remote_255_with_the_master_up_is_not_rerun(vm: FakeVm) -> None:

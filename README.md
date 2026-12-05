@@ -49,6 +49,7 @@ schu-colab cost gpu1
 | `new NAME --gpu L4\|G4\|T4\|A100\|H100\|CPU [--high-mem]` | creates a session, retried while Colab has no capacity |
 | `list` | lists sessions with hardware, rate and units so far |
 | `status NAME` | shows one session |
+| `watch NAME` | blocks until Colab no longer lists NAME; exits 69 and says when it ended (runs no cell) |
 | `stop NAME` | stops exactly NAME, with its keepalive, SSH connection and forwards |
 | `keepalive NAME` | keeps the kernel active from the local computer; `--status`, `--stop` |
 | `cost [NAME]` | hours and compute units per session, the total and the balance |

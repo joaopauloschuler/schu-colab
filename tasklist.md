@@ -501,21 +501,90 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      use a fake tree). Tests: `tests/test_localprocs.py` 33, `tests/test_doctor.py` 17, `tests/test_keepalive.py`
      45, `tests/test_kernel.py` 23, `tests/test_reset.py` 58 (176 passed in 9.9 s); whole run 893 passed in 58.3 s
      (865 in 61.2 s at `ab0e68a`). No live check.
-- [ ] **Step 36 — a session that Colab ends by itself.** Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
+- [~] **Step 36 — a session that Colab ends by itself.** Items 1, 2 and 4 done (Part E); 3 and 5 are Part F. Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
   after 12.56 h (created 2026-12-03 17:17, last seen running 2026-12-04 05:50); the cause is unknown. A coding
   agent's wait on a job of that session did not return for about 4 hours, and all job logs on the VM were lost.
   The owner states that an L4 session is limited to 24 hours of continuous run. Five items:
   1. **`job wait` ends when the session is gone.** While it polls, `job wait` (and `run`, `serve`) checks that
      the session is still listed and running; when it is not, it exits with a code of its own and a message that
      says the session ended, when it was last seen, and that the job's log on the VM is lost.
+     Done 2026-12-04 23:10 (-03), Part E. Before (read in the code at `459ab8f`, the kernel cases also run against
+     fakes): no loop of schu-colab hangs without bound, but none said that the session had ended. Over the kernel
+     route `colab exec` says "appears to be lost (404/401)" on the first cell after Colab ends a session (and drops
+     its own record of it); `kernel.exec_cell` then raised kind `gone` with `colab exec says the session NAME is
+     lost` and `next: schu-colab list` (exit 2). When the colab CLI had already dropped the record (`colab stop`,
+     an earlier "lost", or a token refresh that finds no assignment) it prints `Session 'NAME' not found.`: four
+     calls and 21 s of pauses, then `the kernel of NAME did not complete a cell in 4 colab exec calls` with `next:
+     schu-colab status NAME`; a cell that hangs is cut at its limit, so that took about 11 min (4 x 160 s + 21 s).
+     Over SSH a call through a master whose VM is gone fails with 255 within 60 s (`ServerAliveInterval=15`,
+     `ServerAliveCountMax=4`), the reconnect checks `colab sessions` and ended with `no session named 'NAME'`,
+     `next: schu-colab list` (exit 2). `job wait`, `job logs --follow`, `setup`, `replay`, `serve`, `distill`/
+     `benchmark --wait` all go through these. The 4-hour wait of 2026-12-04 is not explained by this code nor by
+     the example helper (its `follow` gives up after 8 calls of at most 90 s); what that agent ran is not known.
+     Now: `src/schu_colab/watch.py` `Presence` is held by `jobs.wait`, `jobs.follow`, `kernel.follow` (so `run` over
+     the kernel route and `setup`) and `services.serve`; `replay` and `distill`/`benchmark --wait` use `jobs.wait`
+     and `jobs.follow`. After a poll that answered it reads `colab sessions` once `watch.CHECK_EVERY` (60 s) has
+     passed; after a poll that failed it reads it at once; a session missing from two listings 5 s apart
+     (`CONFIRM_PAUSE`), or listed with another endpoint than at the first read, has ended. `kernel.exec_cell` and
+     `kernel.copy_file` read `colab sessions` after every failed try (a hung cell now ends after one try, about
+     3 min) and turn "appears to be lost" and "not found" into the same error; `Session.run` does after a failed
+     reconnect. The error: kind `gone` (`errors.GONE`), exit 69 (`errors.GONE_EXIT`, EX_UNAVAILABLE; not 1, 2 or
+     124), text `the session NAME has ended: Colab no longer lists it; Colab ended it between T1 (last seen
+     answering) and T2 (first seen missing). The log /content/.schu-colab/jobs/ID/log on the Colab machine is lost
+     with it; schu-colab keeps no copy of it on this computer. ...`, `next: schu-colab cost NAME`, and `schu-colab
+     new NAME --gpu HW` named; `--json` adds `kind`, `session`, `last_seen`, `missing_since`, `stopped`,
+     `still_listed`. A stop by `schu-colab stop` in another process is named as such. The lost-files sentence is one
+     function, `watch.lost_files` (Part F changes it when a local copy exists). When `colab sessions` fails too, the
+     session is not known to have ended: the loop says so once on stderr, polls again every 30 s, and gives up
+     after 30 min without an answer from either (kind `colab-unreachable`, exit 2). `status NAME` (and so every
+     command's first check) raises the same error for a session the ledger has. The JSON error document of every
+     command now carries `kind` when the error has one. Also: `process.last_line`, through which every error quotes
+     a program's output, redacts `...token=VALUE` (`process.redact`): a failed `colab upload` printed its whole URL
+     with `colab-runtime-proxy-token=` on stderr. Tests: `tests/test_watch.py` (17, 0.4 s; fake clocks), 1 new in
+     `tests/test_ssh.py`, fakes of `colab sessions` added to `tests/conftest.py` (`LocalKernel.list_sessions`,
+     `ended`), `tests/test_jobs.py`, `tests/test_kernel.py`, `tests/test_kernel_files.py`; whole run 924 passed in
+     61.6 s (906 in 62.6 s at `459ab8f`). Live on the second CPU session `sc-gone` (created for this check, ended by
+     it): a 10-minute job `sleep 600` over the kernel route, `job wait sc-gone ten --route kernel` and `watch
+     sc-gone --every 20s` in two local processes, then `colab stop -s sc-gone` called directly (no `stop` event in
+     the ledger) at 23:08:36, done at 23:08:38. The wait returned at 23:08:48 (10 s after) with exit 69 and the
+     text above (T1 23:08:33, T2 23:08:42); the watch at 23:08:59 (21 s after) with exit 69 (T1 23:08:08 from the
+     ledger, whose `seen` lines are at most one a minute). This proves the path of a session that leaves Colab's
+     list without a `stop` event; it does not prove the first-cell "appears to be lost" of a real end (`colab stop`
+     also drops the colab CLI's record, so the wait saw "not found"; the unit tests cover "lost"), nor the SSH
+     route live (SSH is refused with HTTP 403 on these sessions).
   2. **A watch command.** One command (for example `watch NAME`) that blocks and exits when the session stops
      answering or leaves the list, for a caller that works through other tools. The agent ran
      `sleep 2700; schu-colab cost NAME` in the background three times in its place.
+     Done 2026-12-04 23:10 (-03), Part E: `schu-colab watch NAME [--every 1m] [--timeout DURATION] [--json]`
+     (`watch.watch`, in `cli.COMMAND_MODULES`). Decided: it reads only `colab sessions` (one HTTP call to Colab per
+     `--every`, at least 10 s) and runs no cell, so it is no kernel activity: it neither keeps the session from
+     being ended nor extends its billing (the help says so). It cannot tell "listed but dead" from alive; the next
+     command that reaches the session can (its kernel answers 404/401). It blocks while Colab lists NAME with the
+     endpoint it had at the start and ends with the error and exit 69 of item 1 (`--json`: that one document);
+     exit 124 when `--timeout` passes while NAME still runs; `colab sessions` failing is said once and tolerated
+     for 30 min. `AGENTS.md` (both copies) and `README.md` name it. Live: see item 1.
   3. **Age and time left.** `status`, `list` and `cost` show the session's age and the hours left before the
      24-hour limit; `job start` and `new --reuse` warn when less than a stated margin is left. Confirm the limit
      per accelerator first (the owner named it for the L4).
   4. **The end time.** `cost` printed `ended by Colab (time unknown)`. Record the last time the session answered
      (every schu-colab command that reaches it updates it) and print "ended by Colab between T1 and T2".
+     Done 2026-12-04 23:10 (-03), Part E. `seen` was written by `sessions.list_sessions` (each listed session),
+     `Session.run` (a command over SSH that did not fail with 255), `kernel.exec_cell` (a cell that answered) and
+     `kernel.copy_file`, at most one per session per `ledger.SEEN_EVERY` (60 s, kept) however often a loop polls;
+     now also an rsync that succeeded (`files.run_rsync`) and the VM side of `ssh --reset` (`reset.end_on_vm`). New
+     ledger event `missing` (`ledger.record_missing`, from every listing): a session schu-colab created and never
+     stopped that `colab sessions` no longer lists, or lists on another machine; once per session, undone by a
+     later `seen` (a listing that missed it). `stop` does not write it (`list_sessions(note_missing=False)` after
+     `colab stop`). `cost` prints `START -> T1 ended by Colab between T1 and T2, counted to the first`
+     (`costs.ended_text`; JSON `state` is now `ended by Colab`, with `last_seen` and `missing_since`), `list` adds a
+     line per such session last seen within 24 h (`sessions.ENDED_LIST_HOURS`; JSON `ended`), `status NAME` exits
+     69 with the item 1 text. What is charged did not change: the hours stop at T1, the last time schu-colab saw the
+     session alive (the rule of `costs.build_report` since the ledger exists), so `cost` gives the lower bound and
+     the true bill lies between T1 and T2. A ledger written before this change gets its T2 at the first listing
+     after it: on this computer `qg-l4b` shows `between 2026-12-04 05:50 and 2026-12-04 23:06`, a true but wide
+     span. Live: `cost sc-gone` printed `2026-12-04 23:07 -> 2026-12-04 23:08 ended by Colab between 2026-12-04
+     23:08 and 2026-12-04 23:08, counted to the first | 0.02 h`; `list` printed `sc-dev` and two `ended by Colab
+     between ...` lines (`qg-l4b`, `sc-gone`); `sc-gone` is no longer listed.
   5. **Job logs kept on the local computer.** When a job ends, or at each `job wait` poll, copy the new part of
      its log to a folder on the local computer (off by default for large logs; a size limit), so a session that
      ends does not take the log with it.

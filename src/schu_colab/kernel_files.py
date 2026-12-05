@@ -72,7 +72,7 @@ from pathlib import Path
 from typing import Any
 
 from schu_colab import files, kernel, packing
-from schu_colab.errors import SchuColabError, from_os_error
+from schu_colab.errors import GONE, SchuColabError, from_os_error
 from schu_colab.files import Checksum, Transfer
 from schu_colab.kernel import KernelSession
 from schu_colab.process import last_line
@@ -220,7 +220,7 @@ def _leftovers(session: KernelSession, transfer: str) -> Iterator[list[bool]]:
     try:
         yield handed
     except SchuColabError as error:
-        if not handed[0] and error.kind != kernel.GONE:
+        if not handed[0] and error.kind != GONE:
             _remove_on_vm(session, transfer)
         raise
 

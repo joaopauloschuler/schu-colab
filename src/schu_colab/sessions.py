@@ -11,12 +11,12 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from schu_colab import ledger
 from schu_colab.doctor import COLAB_INSTALL_FIX
-from schu_colab.errors import SchuColabError
+from schu_colab.errors import GONE_EXIT, SchuColabError
 from schu_colab.process import CommandResult, find_program, last_line, run_command
 
 #: The ``--gpu`` choices; CPU means ``colab new`` without ``--gpu``.
@@ -37,6 +37,8 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SESSION_LINE = re.compile(r"\s*\[(?P<name>[^\]]+)\]\s+(?P<endpoint>[^\s|]+)\s*(?P<rest>.*)$")
 _FIELD = re.compile(r"\|\s*(?P<key>[^:|]+?)\s*:\s*(?P<value>[^|]*?)\s*(?=\||$)")
 
+#: ``list`` shows a session Colab ended for this long after it was last seen.
+ENDED_LIST_HOURS = 24.0
 #: Approximate Colab compute units per hour, keyed by (hardware, shape).
 #: Measured: L4 1.94 (schu-video-generator's L4 runs, docs/HOWTO-restyle-with-ltx-on-colab.md there);
 #: CPU Standard 0.08 and CPU High-RAM 0.26 (`colab usage` with that session the only one, owner's
@@ -117,25 +119,35 @@ def check_name(name: str) -> None:
                              "schu-colab list")
 
 
-def list_sessions() -> list[SessionInfo]:
-    """Every session ``colab sessions`` lists (this only reads Colab; the ledger gets a ``seen`` line per session)."""
+def list_sessions(note_missing: bool = True) -> list[SessionInfo]:
+    """Every session ``colab sessions`` lists (this only reads Colab). The ledger gets a ``seen`` line per listed
+    session and, with ``note_missing``, a ``missing`` line per session schu-colab created and never stopped that is not
+    listed (:func:`schu_colab.ledger.record_missing`)."""
     result = run_command([colab_program(), "sessions"], SESSIONS_SECONDS)
     if not result.ok:
         raise SchuColabError(f"`colab sessions` failed: {last_line(result.output)}", "schu-colab doctor")
     found = parse_sessions(result.output)
-    ledger.record_seen({session.name: session.endpoint for session in found})
+    listed = {session.name: session.endpoint for session in found}
+    ledger.record_seen(listed)
+    if note_missing:
+        ledger.record_missing(listed)
     return found
 
 
-def _find(name: str) -> SessionInfo | None:
-    return next((session for session in list_sessions() if session.name == name), None)
+def _find(name: str, note_missing: bool = True) -> SessionInfo | None:
+    return next((session for session in list_sessions(note_missing) if session.name == name), None)
 
 
 def session_status(name: str) -> SessionInfo:
-    """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it."""
+    """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it: of kind
+    :data:`schu_colab.errors.GONE` (:func:`schu_colab.watch.ended_error`) when the ledger has it."""
+    from schu_colab.watch import ended_error  # watch imports this module
+
     check_name(name)
     session = _find(name)
     if session is None:
+        if name in ledger.latest_runs(ledger.read()):
+            raise ended_error(name)
         raise SchuColabError(f"no session named {name!r}", "schu-colab list")
     return session
 
@@ -236,7 +248,7 @@ def stop_session(name: str) -> dict[str, Any]:
     session = session_status(name)
     end_master(name)
     result = run_command([colab_program(), "stop", "-s", name], STOP_SECONDS)
-    if _find(name) is not None:
+    if _find(name, note_missing=False) is not None:
         raise SchuColabError(f"session {name!r} is still listed after `colab stop`: {last_line(result.output)}",
                              f"schu-colab stop {name}")
     ledger.record_stop(name)
@@ -266,10 +278,21 @@ def format_session(session: dict[str, Any]) -> str:
     return f"{'⚠ ' if session['gpu'] else '  '}{session['name']:<16} " + " | ".join(parts)
 
 
+def format_ended(item: dict[str, Any]) -> str:
+    """One session Colab ended (a :class:`schu_colab.costs.SessionCost` as JSON) as one text line."""
+    from schu_colab.costs import ended_text  # cost imports this module
+
+    approx = "~" if item["approximate"] else ""
+    units = f", {approx}{item['units']:.2f} units" if item["units"] is not None else ""
+    return (f"  {item['name']:<16} {item['hardware'] or '?'} | {item['shape'] or '?'} | {ended_text(item)} (no longer "
+            f"listed) | {item['hours']:.2f} h{units}")
+
+
 def _format_list(result: dict[str, Any]) -> str:
+    ended = [format_ended(item) for item in result["ended"]]
     if not result["sessions"]:
-        return "no sessions"
-    lines = [format_session(session) for session in result["sessions"]]
+        return "\n".join(["no sessions", *ended])
+    lines = [format_session(session) for session in result["sessions"]] + ended
     if any(session["gpu"] for session in result["sessions"]):
         lines.append("⚠ = GPU session (bills by the hour until stopped); ~ = approximate rate")
     return "\n".join(lines)
@@ -300,7 +323,11 @@ def with_hours(listed: list[SessionInfo]) -> list[dict[str, Any]]:
 
 
 def _run_list(args: argparse.Namespace) -> dict[str, Any]:
-    return {"command": "list", "ok": True, "sessions": with_hours(list_sessions())}
+    from schu_colab.costs import recently_ended  # cost imports this module
+
+    listed = list_sessions()
+    return {"command": "list", "ok": True, "sessions": with_hours(listed),
+            "ended": [asdict(item) for item in recently_ended(listed)]}
 
 
 def _run_status(args: argparse.Namespace) -> dict[str, Any]:
@@ -322,10 +349,15 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     new.add_argument("--reuse", action="store_true", help="return NAME if it already exists with this hardware")
     new.set_defaults(handler=_run_new, render=_format_new)
     listing = subparsers.add_parser("list", parents=[parent], help="list sessions with hardware, shape and cost",
-                                    description="List every Colab session (only reads).")
+                                    description="List every Colab session (only reads), then the sessions schu-colab "
+                                                "created and never stopped that Colab no longer lists and that were "
+                                                f"last seen within {ENDED_LIST_HOURS:g} h: 'ended by Colab between T1 "
+                                                "and T2' (T1 last seen answering, T2 first seen missing).")
     listing.set_defaults(handler=_run_list, render=_format_list)
     status = subparsers.add_parser("status", parents=[parent], help="show one session",
-                                   description="Show the session NAME (only reads).")
+                                   description="Show the session NAME (only reads). When Colab no longer lists a "
+                                               "session schu-colab created, it says when the session ended (as "
+                                               f"`list`) and exits {GONE_EXIT}.")
     status.add_argument("name", metavar="NAME")
     status.set_defaults(handler=_run_status, render=lambda result: format_session(result["session"]))
     stop = subparsers.add_parser("stop", parents=[parent], help="stop the session NAME",

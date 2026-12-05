@@ -71,11 +71,11 @@ HELD_SECONDS = doctor.LEFTOVER_SECONDS
 _DURATION = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?)([smh]?)")
 
 
-def parse_duration(text: str) -> float:
-    """Seconds of ``30s``, ``7m``, ``1h`` or a bare number of minutes."""
+def parse_duration(text: str, help_command: str = "schu-colab keepalive --help") -> float:
+    """Seconds of ``30s``, ``7m``, ``1h`` or a bare number of minutes (``help_command`` is the error's next command)."""
     match = _DURATION.fullmatch(text.strip())
     if not match:
-        raise SchuColabError(f"not a duration: {text!r} (use e.g. 30s, 7m, 1h)", "schu-colab keepalive --help")
+        raise SchuColabError(f"not a duration: {text!r} (use e.g. 30s, 7m, 1h)", help_command)
     return float(match[1]) * {"s": 1, "m": 60, "h": 3600, "": 60}[match[2]]
 
 

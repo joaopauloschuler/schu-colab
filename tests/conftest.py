@@ -181,9 +181,14 @@ class LocalKernel:
     a file as a local copy (the VM's paths are paths on this computer). ``drop`` lists calls (counted from 0) whose
     answer is lost after the cell ran or the copy failed; ``calls`` counts calls, ``overlaps`` calls that ran while
     another did, ``copies`` the upload and download calls, ``code_sizes`` the bytes of each cell's code, ``history``
-    what the colab CLI would write to its history file (each cell's code and output, each copy's two paths)."""
+    what the colab CLI would write to its history file (each cell's code and output, each copy's two paths).
+    ``colab sessions`` (:meth:`list_sessions`) lists every session a call named, except those in ``ended``, whose
+    calls fail as colab 0.8.0 fails them; ``listings`` counts the listings."""
 
     def __init__(self) -> None:
+        self.names: set[str] = set()
+        self.ended: set[str] = set()
+        self.listings = 0
         self.calls = 0
         self.drop: set[int] = set()
         self.running = 0
@@ -205,9 +210,18 @@ class LocalKernel:
         shutil.copyfile(source, target)
         return CommandResult(0, f"[colab] {word}ed '{source}' to '{target}'\n")
 
+    def list_sessions(self, note_missing: bool = True) -> list[Any]:
+        from schu_colab.sessions import SessionInfo
+        self.listings += 1
+        return [SessionInfo(name, f"ep-{name}") for name in sorted(self.names - self.ended)]
+
     def run_command(self, args: list[str], timeout_seconds: float) -> CommandResult:
         assert args[1] in ("upload", "download") or (args[1:3] == ["exec", "-s"] and "--timeout" in args)
         self.args.append(args)
+        self.names.add(args[3])
+        if args[3] in self.ended:  # what colab 0.8.0 prints for a session whose VM answers 404, or that it dropped
+            return CommandResult(1, f"[colab] Session '{args[3]}' appears to be lost (404/401). Cleaning up.\n"
+                                 if args[1] == "exec" else f"[colab] Session '{args[3]}' not found.\n")
         with self.guard:
             call = self.calls
             self.calls += 1
@@ -241,6 +255,7 @@ def local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalKernel:
     monkeypatch.setattr(kernel, "run_command", fake.run_command)
     monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
     monkeypatch.setattr(kernel.sessions, "session_status", lambda name: None)
+    monkeypatch.setattr(kernel.sessions, "list_sessions", fake.list_sessions)
     monkeypatch.setattr(jobs, "RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setattr(jobs, "COMMANDS_DIR", str(tmp_path / "commands"))

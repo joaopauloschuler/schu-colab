@@ -1,10 +1,12 @@
 """``schu-colab cost``: hours and compute units per session, from the ledger and ``colab sessions``.
 
 A session's hours run from its ``new`` event to its ``stop``, to now while ``colab sessions`` lists
-it, or (when Colab no longer lists it and schu-colab never stopped it) to the last time schu-colab saw
-it alive. Units are hours times :data:`schu_colab.sessions.COST_PER_HOUR`. A listed session with no
-``new`` in the ledger has an unknown start; it gets no hours. The balance comes from ``colab usage``.
-This only reads and reports; it stops nothing.
+it, or (when Colab no longer lists it and schu-colab never stopped it: "ended by Colab between T1 and
+T2") to T1, the last time schu-colab saw it alive; T2 is the first time schu-colab saw it missing
+(the ledger's ``missing`` event), so the true end, and its bill, lie between the two. Units are
+hours times :data:`schu_colab.sessions.COST_PER_HOUR`. A listed session with no ``new`` in the
+ledger has an unknown start; it gets no hours. The balance comes from ``colab usage``. This only
+reads and reports; it stops nothing.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ from schu_colab.process import find_program, last_line, run_command
 USAGE_SECONDS = 60.0
 STOPPED = "stopped"
 RUNNING = "running"
-ENDED_BY_COLAB = "ended by Colab (time unknown)"
+ENDED_BY_COLAB = "ended by Colab"
 UNKNOWN_START = "unknown start"
 _BALANCE = re.compile(r"balance:\s*(?P<value>-?[\d.,]+)", re.IGNORECASE)
 _RATE = re.compile(r"usage rate:\s*(?P<value>-?[\d.,]+)", re.IGNORECASE)
@@ -39,8 +41,10 @@ class JobCost:
 
 @dataclass(frozen=True)
 class SessionCost:
-    """One session: ``state`` is stopped, running, ended by Colab (time unknown) or unknown start.
-    ``hours`` and ``units`` are None when they cannot be known; ``approximate`` when the rate is."""
+    """One session: ``state`` is stopped, running, ended by Colab or unknown start. ``hours`` and ``units`` are None
+    when they cannot be known; ``approximate`` when the rate is. For a session ended by Colab, ``end`` is
+    ``last_seen`` (the last time seen alive, where its hours stop) and ``missing_since`` the first time seen missing
+    (None in a ledger written before ``missing`` events existed)."""
 
     name: str
     hardware: str
@@ -53,6 +57,8 @@ class SessionCost:
     units: float | None
     approximate: bool
     jobs: list[JobCost] = field(default_factory=list)
+    last_seen: str | None = None
+    missing_since: str | None = None
 
 
 @dataclass(frozen=True)
@@ -122,9 +128,11 @@ def _session_cost(run: ledger.Run, state: str, end: datetime, since: datetime | 
     per_hour, approximate = rate(run.hardware, run.shape)
     jobs = [JobCost(str(job.get("id", "")), job.get("seconds")) for job in run.jobs
             if since is None or ledger.parse_time(job["time"]) >= since]
+    ended = state == ENDED_BY_COLAB
     return SessionCost(run.name, run.hardware, run.shape, state, ledger.stamp(run.start), ledger.stamp(end),
                        round(hours, 3), per_hour, _round(per_hour * hours if per_hour is not None else None, 3),
-                       approximate, jobs)
+                       approximate, jobs, ledger.stamp(run.last_alive) if ended else None,
+                       ledger.stamp(run.missing) if ended and run.missing else None)
 
 
 def match_listed(runs: list[ledger.Run], listed: list[sessions.SessionInfo]) -> dict[str, ledger.Run]:
@@ -151,7 +159,7 @@ def build_report(events: list[dict[str, Any]], listed: list[sessions.SessionInfo
         elif alive.get(run.name) is run:
             state, end = RUNNING, now
         else:
-            state, end = ENDED_BY_COLAB, run.last_seen or run.start
+            state, end = ENDED_BY_COLAB, run.last_alive
         if since is not None and end < since:
             continue
         costs.append(_session_cost(run, state, end, since))
@@ -184,6 +192,16 @@ def cost(name: str | None = None, since: str | datetime | None = None) -> CostRe
     return build_report(ledger.read(), listed, ledger.utc_now(), name, since, usage, notes)
 
 
+def recently_ended(listed: list[sessions.SessionInfo], now: datetime | None = None,
+                   hours: float = sessions.ENDED_LIST_HOURS) -> list[SessionCost]:
+    """The sessions schu-colab created and never stopped that Colab no longer lists (``listed``: what it lists now)
+    and that were last seen alive within ``hours`` before ``now``."""
+    now = now or ledger.utc_now()
+    report = build_report(ledger.read(), listed, now)
+    return [item for item in report.sessions if item.state == ENDED_BY_COLAB and item.last_seen is not None
+            and (now - ledger.parse_time(item.last_seen)).total_seconds() <= hours * 3600]
+
+
 def hours_so_far(listed: list[sessions.SessionInfo], now: datetime | None = None) -> dict[str, tuple[float, float | None]]:
     """Hours and units so far of each listed session schu-colab created (by name); others are left out."""
     now = now or ledger.utc_now()
@@ -203,6 +221,13 @@ def _when(text: str | None) -> str:
     return ledger.parse_time(text).astimezone().strftime("%Y-%m-%d %H:%M") if text else "?"
 
 
+def ended_text(item: dict[str, Any]) -> str:
+    """``ended by Colab between T1 and T2`` for a session Colab ended (a :class:`SessionCost` as JSON)."""
+    if item["missing_since"] is None:
+        return f"ended by Colab after {_when(item['last_seen'])} (first seen missing: not recorded)"
+    return f"ended by Colab between {_when(item['last_seen'])} and {_when(item['missing_since'])}"
+
+
 def format_report(document: dict[str, Any]) -> str:
     """The report as text: one line per session (and its jobs), the total, and the account balance."""
     lines = []
@@ -211,6 +236,8 @@ def format_report(document: dict[str, Any]) -> str:
         where = f"{item['hardware'] or '?'} {item['shape'] or '?'}"
         if item["state"] == UNKNOWN_START:
             span = "unknown start (not created by schu-colab); still listed"
+        elif item["state"] == ENDED_BY_COLAB:
+            span = f"{_when(item['start'])} -> {_when(item['end'])} {ended_text(item)}, counted to the first"
         else:
             span = f"{_when(item['start'])} -> {_when(item['end'])} {item['state']}"
         lines.append(f"{item['name']:<16} {where:<14} {span} | {_number(item['hours'])} h | "
@@ -244,8 +271,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                                                 "`colab sessions`, plus the balance from `colab usage`. A "
                                                 "listed session schu-colab did not create shows as 'unknown start', "
                                                 "without hours. One it created and never stopped, which Colab no longer "
-                                                "lists, shows as 'ended by Colab (time unknown)' and counts up to the "
-                                                "last time schu-colab saw it.")
+                                                "lists, shows as 'ended by Colab between T1 and T2' (T1: the last "
+                                                "time schu-colab saw it alive; T2: the first time it saw it missing) "
+                                                "and counts up to T1, so its true hours lie between the two.")
     command.add_argument("name", metavar="NAME", nargs="?", help="only this session")
     command.add_argument("--since", metavar="DATE", help="count from this date or time (ISO; local time without a zone)")
     command.set_defaults(handler=_run_cost, render=format_report)

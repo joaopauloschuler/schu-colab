@@ -51,7 +51,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from schu_colab import jobs, ledger, localprocs, sessions
+from schu_colab import jobs, ledger, localprocs, sessions, watch
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, last_line, run_command
 from schu_colab.ssh import DEFAULT_CWD, NO_CWD, RUN_SECONDS, Result, Say, remote_command, short_hash
@@ -65,8 +65,9 @@ LOCK_POLL = 0.2
 LOCK_NOTICE = 5.0
 #: The :class:`SchuColabError` kind raised when the lock is not free in time.
 BUSY = "kernel-busy"
-#: The :class:`SchuColabError` kind raised when ``colab exec`` says the session is gone.
-GONE = "gone"
+#: The marks of a ``colab`` call that found no session: ``colab exec`` got HTTP 404/401 from the VM ("appears to be
+#: lost", and the colab CLI drops its record of the session), or the colab CLI has no record of it ("not found").
+LOST_MARKS = ("appears to be lost", "' not found")
 #: How many calls one cell gets, and the pauses between them (seconds, here, without the lock).
 CELL_TRIES = 4
 RETRY_PAUSES = (4.0, 7.0, 10.0)
@@ -183,6 +184,17 @@ def run_session_call(args: list[str], seconds: float) -> CommandResult:
     return run_command(args, seconds)
 
 
+def _raise_when_unlisted(name: str, sleep: Callable[[float], None]) -> None:
+    """After a ``colab`` call on session ``name`` that failed: raise :func:`schu_colab.watch.ended_error` when
+    ``colab sessions`` no longer lists it (or lists another machine under its name); return when it does or cannot be
+    read (then the call is tried again as before)."""
+    state, found = watch.listing(name, sleep=sleep)
+    if state == "missing":
+        raise watch.ended_error(name)
+    if state == "other":
+        raise watch.ended_error(name, reason=f"Colab lists another machine under the name {name} ({found})")
+
+
 # -- one cell -----------------------------------------------------------------------------------------
 
 def cell_source(code: str, token: str) -> str:
@@ -210,8 +222,10 @@ def exec_cell(name: str, code: str, seconds: float, say: Say = _say_on_stderr,
               sleep: Callable[[float], None] = time.sleep) -> str:
     """Run the Python ``code`` (safe to run twice; at most ``seconds`` long) as one cell on session ``name`` and
     return what it printed. Each try holds :func:`session_lock` for its one ``colab exec`` call; a try whose marks
-    are missing is repeated after a pause, up to :data:`CELL_TRIES` tries. Raises :class:`SchuColabError` when the
-    code raised, when ``colab exec`` says the session is gone (kind :data:`GONE`), or when no try completed."""
+    are missing is repeated after a pause, up to :data:`CELL_TRIES` tries, unless ``colab sessions`` no longer lists
+    the session. Raises :class:`SchuColabError` when the code raised, when the session has ended (kind
+    :data:`schu_colab.errors.GONE`: ``colab exec`` says it is lost, or Colab no longer lists it), or when no try
+    completed."""
     token = secrets.token_hex(4)
     colab = sessions.colab_program()
     reason = ""
@@ -230,10 +244,10 @@ def exec_cell(name: str, code: str, seconds: float, say: Say = _say_on_stderr,
             if answer is not None:
                 ledger.record_seen({name: ""})
                 return answer
-            if "appears to be lost" in result.output:
-                raise SchuColabError(f"colab exec says the session {name} is lost: {last_line(result.output)}",
-                                     "schu-colab list", kind=GONE)
+            if any(mark in result.output for mark in LOST_MARKS):
+                raise watch.lost_or_unreachable(name, f"colab exec says: {last_line(result.output)}", sleep)
             reason = f"exit {result.returncode}: {last_line(result.output) or 'no output'}"
+            _raise_when_unlisted(name, sleep)
             if attempt + 1 < CELL_TRIES:
                 pause = RETRY_PAUSES[min(attempt, len(RETRY_PAUSES) - 1)]
                 say(f"a colab exec cell on {name} did not complete ({reason}); trying again in {pause:g} s")
@@ -249,8 +263,10 @@ def copy_file(name: str, verb: str, source: str, target: str, seconds: float = C
     """Copy one file with ``colab upload -s NAME SOURCE TARGET`` (``verb`` ``upload``: a local file to the VM) or
     ``colab download -s NAME SOURCE TARGET`` (``download``: a VM file here). Each try holds :func:`session_lock` and is
     cut after ``seconds``; a try that fails is repeated after a pause, up to :data:`CELL_TRIES` tries (a copy writes
-    the whole target again). Raises :class:`SchuColabError` when the session is gone (kind :data:`GONE`), the VM file
-    is missing, or no try completed."""
+    the whole target again), unless ``colab sessions`` no longer lists the session. Raises :class:`SchuColabError`
+    when the session has ended (kind :data:`schu_colab.errors.GONE`), the VM file is missing, or no try completed.
+    Error and retry messages quote the colab CLI through :func:`schu_colab.process.last_line`, which redacts the
+    runtime's proxy token that a failed upload prints in its URL."""
     colab = sessions.colab_program()
     done = {"upload": "[colab] Uploaded", "download": "[colab] Downloaded"}[verb]
     reason = ""
@@ -261,12 +277,12 @@ def copy_file(name: str, verb: str, source: str, target: str, seconds: float = C
             ledger.record_seen({name: ""})
             return
         if f"Session '{name}' not found" in result.output:
-            raise SchuColabError(f"colab {verb} says there is no session {name}: {last_line(result.output)}",
-                                 "schu-colab list", kind=GONE)
+            raise watch.lost_or_unreachable(name, f"colab {verb} says: {last_line(result.output)}", sleep)
         if "File or directory not found" in result.output:
             raise SchuColabError(f"colab {verb} of {source} to {target} on {name} found no such file or folder on "
                                  f"the VM: {last_line(result.output)}", f"schu-colab doctor {name}")
         reason = f"exit {result.returncode}: {last_line(result.output) or 'no output'}"
+        _raise_when_unlisted(name, sleep)
         if attempt + 1 < CELL_TRIES:
             pause = RETRY_PAUSES[min(attempt, len(RETRY_PAUSES) - 1)]
             say(f"colab {verb} of {source} on {name} did not complete ({reason}); trying again in {pause:g} s")
@@ -340,6 +356,20 @@ def start_detached(name: str, line: str, job_id: str, cwd: str | None = None, ro
                        sleep)
 
 
+def _read_log(name: str, job_id: str, offset: int, folder: str, say: Say, sleep: Callable[[float], None]
+              ) -> jobs.LogChunk:
+    """One log read of :func:`follow` (one cell)."""
+    answer = run_snippet(name, jobs.logs_script(job_id, offset, jobs.KERNEL_LOG_CHUNK, folder, packed=True),
+                         SNIPPET_SECONDS, say, sleep)
+    if answer.exit != 0:
+        raise SchuColabError(f"reading {folder}/{job_id}/log on {name} failed (exit {answer.exit}): "
+                             f"{last_line(answer.stderr)}", f"schu-colab doctor {name}")
+    chunk = jobs.parse_logs(job_id, offset, answer.stdout)
+    if chunk is None:
+        raise SchuColabError(f"the folder {folder}/{job_id} is gone from {name}", f"schu-colab status {name}")
+    return chunk
+
+
 def follow(name: str, job_id: str, root: str | None = None, out: Callable[[str], None] | None = None,
            seconds: float | None = None, say: Say = _say_on_stderr, sleep: Callable[[float], None] = time.sleep,
            clock: Callable[[], float] = time.monotonic) -> tuple[int | None, str]:
@@ -347,20 +377,20 @@ def follow(name: str, job_id: str, root: str | None = None, out: Callable[[str],
     ``name`` until it has ended and the whole log is read, giving each new piece to ``out``; return its exit code
     (None when ``seconds`` passed first) and the whole text read. Each read is one short cell; the pause between
     reads is here and grows while nothing new arrives. A command that cannot end any more
-    (:func:`schu_colab.jobs.stuck`) raises :class:`SchuColabError` once its log is read."""
+    (:func:`schu_colab.jobs.stuck`) raises :class:`SchuColabError` once its log is read; a session that has ended
+    raises :func:`schu_colab.watch.ended_error` (:class:`schu_colab.watch.Presence`)."""
     folder = root or jobs.RUNS_DIR
     deadline = None if seconds is None else clock() + seconds
     offset, pause, text = 0, FOLLOW_PAUSE, []
     starting_since: float | None = None
+    presence = watch.Presence(name, watch.lost_files(jobs.job_dir(job_id, folder)), say, sleep, clock)
     while True:
-        answer = run_snippet(name, jobs.logs_script(job_id, offset, jobs.KERNEL_LOG_CHUNK, folder, packed=True),
-                             SNIPPET_SECONDS, say, sleep)
-        if answer.exit != 0:
-            raise SchuColabError(f"reading {folder}/{job_id}/log on {name} failed (exit {answer.exit}): "
-                                 f"{last_line(answer.stderr)}", f"schu-colab doctor {name}")
-        chunk = jobs.parse_logs(job_id, offset, answer.stdout)
-        if chunk is None:
-            raise SchuColabError(f"the folder {folder}/{job_id} is gone from {name}", f"schu-colab status {name}")
+        try:
+            chunk = _read_log(name, job_id, offset, folder, say, sleep)
+        except SchuColabError as error:
+            presence.failed(error)
+            continue
+        presence.answered()
         if chunk.text:
             text.append(chunk.text)
             if out is not None:

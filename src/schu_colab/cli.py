@@ -12,12 +12,12 @@ from collections.abc import Iterator
 from typing import Any, NoReturn
 
 from schu_colab import (__version__, benchmark, costs, distill, doctor, files, forwards, guide, jobs, keepalive, logcommand,
-                        machine_setup, presets_command, replay, services, sessions, ssh, steplog)
-from schu_colab.errors import SchuColabError, from_os_error
+                        machine_setup, presets_command, replay, services, sessions, ssh, steplog, watch)
+from schu_colab.errors import GONE, GONE_EXIT, SchuColabError, from_os_error
 
 #: The modules that register a subcommand (each has ``add_parser(subparsers, parent)``).
-COMMAND_MODULES = (doctor, guide, sessions, keepalive, costs, ssh, files, jobs, services, forwards, machine_setup,
-                   presets_command, distill, benchmark, logcommand, replay)
+COMMAND_MODULES = (doctor, guide, sessions, watch, keepalive, costs, ssh, files, jobs, services, forwards,
+                   machine_setup, presets_command, distill, benchmark, logcommand, replay)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -149,7 +149,8 @@ def _run(argv: list[str]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run ``schu-colab``; return the exit code (0 ok, 1 a failed check, 2 an error; ``run``: the remote exit code)."""
+    """Run ``schu-colab``; return the exit code (0 ok, 1 a failed check, 2 an error, :data:`GONE_EXIT` when the Colab
+    session has ended; ``run``: the remote exit code)."""
     argv = sys.argv[1:] if argv is None else argv
     try:
         try:
@@ -158,10 +159,11 @@ def main(argv: list[str] | None = None) -> int:
             raise from_os_error(stray) from stray
     except SchuColabError as error:
         if "--json" in split_command(argv)[0]:
-            _print_json({"ok": False, "error": error.message, "next": error.next_command})
+            kind = {"kind": error.kind} if error.kind else {}
+            _print_json({"ok": False, "error": error.message, "next": error.next_command, **kind, **error.details})
         else:
             print(f"error: {error.message}\nnext: {error.next_command}", file=sys.stderr)
-        return 2
+        return GONE_EXIT if error.kind == GONE else 2
     except KeyboardInterrupt:
         return 130
     except Terminated as ended:

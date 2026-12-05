@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from schu_colab import ledger
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, find_program, last_line, run_command
 from schu_colab.ssh import DEFAULT_CWD, LOGIN, SSH_FAILED, Session
@@ -237,6 +238,7 @@ def run_rsync(session: Session, args: list[str], what: str) -> Moved:
     if result.returncode != 0:
         raise SchuColabError(f"rsync could not {what} (exit code {result.returncode}): {last_line(result.output)}",
                              f"schu-colab doctor {session.name}")
+    ledger.record_seen({session.name: ""})
     return parse_moved(result.output)
 
 

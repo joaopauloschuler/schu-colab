@@ -507,10 +507,19 @@ def follow(session: VmSession, job_id: str, offset: int = 0, out: Callable[[str]
            sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic) -> LogChunk:
     """Read the log from ``offset`` until the job has ended and the whole log is read, giving each piece
     to ``out``; return the last chunk (its ``next_offset`` is the end of the log). A job that cannot end any more
-    (:func:`stuck`: lost, or never started) raises :class:`SchuColabError` once its log is read."""
+    (:func:`stuck`: lost, or never started) raises :class:`SchuColabError` once its log is read; a session that has
+    ended raises :func:`schu_colab.watch.ended_error` (:class:`schu_colab.watch.Presence`)."""
+    from schu_colab import watch  # watch imports sessions, which imports ssh, which imports this module
     starting_since: float | None = None
+    presence = watch.Presence(session.name, watch.lost_files(job_dir(job_id, root_of(job_id))), sleep=sleep,
+                              clock=clock)
     while True:
-        chunk = logs(session, job_id, offset)
+        try:
+            chunk = logs(session, job_id, offset)
+        except SchuColabError as error:
+            presence.failed(error)
+            continue
+        presence.answered()
         if chunk.text and out is not None:
             out(chunk.text)
         if chunk.complete:
@@ -530,14 +539,23 @@ def follow(session: VmSession, job_id: str, offset: int = 0, out: Callable[[str]
 def wait(session: VmSession, job_id: str, timeout: float | None = None, sleep: Callable[[float], None] = time.sleep,
          clock: Callable[[], float] = time.monotonic) -> JobStatus:
     """Poll job ``job_id`` until it is done (or ``timeout`` seconds pass: then it is still running).
-    A job that is gone, lost or starting for :data:`NEVER_STARTED_SECONDS` raises :class:`SchuColabError`."""
+    A job that is gone, lost or starting for :data:`NEVER_STARTED_SECONDS` raises :class:`SchuColabError`; a session
+    that has ended raises :func:`schu_colab.watch.ended_error` (:class:`schu_colab.watch.Presence`)."""
+    from schu_colab import watch  # watch imports sessions, which imports ssh, which imports this module
     deadline = None if timeout is None else clock() + timeout
     polls = 0
     starting_since: float | None = None
+    presence = watch.Presence(session.name, watch.lost_files(job_dir(job_id, root_of(job_id))), sleep=sleep,
+                              clock=clock)
     while True:
-        job = status(session, job_id)
-        if job.state == "gone":
-            raise _gone(session, job_id)
+        try:
+            job = status(session, job_id)
+            if job.state == "gone":  # no folder: on this machine, or on another one Colab now lists under the name
+                raise _gone(session, job_id)
+        except SchuColabError as error:
+            presence.failed(error, retry=deadline is None or clock() < deadline)
+            continue
+        presence.answered()
         if job.state == "lost":
             raise SchuColabError(f"job {job_id} on {session.name} ended without an exit code (its watcher was killed)",
                                  f"schu-colab job logs {session.name} {job_id}", kind=LOST)
@@ -712,7 +730,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     logs_parser.set_defaults(handler=_run_logs, render=lambda result: "")
     wait_parser = verb("wait", "wait for a job to end; exit with its exit code",
                        f"Poll job ID until it ends and exit with its exit code; exit {WAIT_TIMED_OUT} when "
-                       "--timeout passes first (the job goes on; --json says timed_out).")
+                       "--timeout passes first (the job goes on; --json says timed_out); exit 69 when the session has "
+                       "ended (`colab sessions`, read once a minute and after a failed poll, no longer lists it; "
+                       "--json: kind gone). `logs --follow` ends the same way.")
     wait_parser.add_argument("id", metavar="ID")
     wait_parser.add_argument("--timeout", type=float, metavar="SECONDS", help="stop waiting after this long")
     wait_parser.set_defaults(handler=_run_wait, render=_render_wait)

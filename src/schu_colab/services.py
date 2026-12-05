@@ -21,7 +21,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from schu_colab import forwards, jobs
+from schu_colab import forwards, jobs, watch
 from schu_colab.errors import SchuColabError
 from schu_colab.jobs import JobStatus
 
@@ -154,8 +154,14 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
     jobs.start(session, command, cwd, name, files={"port": str(port)})
     polls = 0
     next_note = began + PROGRESS_SECONDS
+    presence = watch.Presence(session.name, watch.lost_files(jobs.job_dir(name)), sleep=sleep, clock=clock)
     while True:
-        service = probe(session, name, port)
+        try:
+            service = probe(session, name, port)
+        except SchuColabError as error:
+            presence.failed(error, retry=clock() - began < limit)
+            continue
+        presence.answered()
         if service.answers:
             service = replace(service, seconds=round(clock() - began, 1))
             if not forward:

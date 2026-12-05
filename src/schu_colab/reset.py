@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from schu_colab import forwards, kernel, localprocs, sessions
+from schu_colab import forwards, kernel, ledger, localprocs, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line
 from schu_colab.ssh import LOCALHOST, REFUSED, Say, Session, end_master
@@ -311,6 +311,7 @@ def end_on_vm(name: str, wall: Callable[[], float] = time.time) -> dict[str, Any
             elif found is not None:
                 offset = round(found.pop("vm_time") - (sent + wall()) / 2, 1)
                 del found["expired"]
+                ledger.record_seen({name: ""})
                 return {"ok": True, "tries": attempt, "clock_offset_seconds": offset, **found}
             elif result.returncode == 124:
                 errors.append(f"`colab exec` gave no result within {VM_SECONDS:g} s (the kernel may be busy running a "

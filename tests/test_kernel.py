@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from schu_colab import cli, jobs, kernel, localprocs, routes, ssh
-from schu_colab.errors import SchuColabError
+from schu_colab.errors import GONE, SchuColabError
 from schu_colab.process import CommandResult
+from schu_colab.sessions import SessionInfo
 
 if TYPE_CHECKING:
     from conftest import LocalKernel
@@ -79,9 +80,11 @@ def test_a_lost_session_and_a_raising_cell_are_not_repeated(monkeypatch: pytest.
     assert local.calls == 1
     monkeypatch.setattr(kernel, "run_command", lambda args, timeout: CommandResult(
         1, "[colab] Session 'sc4' appears to be lost (404/401). Cleaning up.\n"))
+    local.ended.add("sc4")
     with pytest.raises(SchuColabError) as error:
         kernel.exec_cell("sc4", "pass", 10.0, say=lambda line: None, sleep=_no_pause)
-    assert error.value.kind == kernel.GONE and error.value.next_command == "schu-colab list"
+    assert error.value.kind == GONE and error.value.next_command == "schu-colab cost sc4"
+    assert "appears to be lost" in error.value.message and "Colab ended it" in error.value.message
 
 
 def test_every_call_has_a_time_limit_and_holds_the_lock_only_while_it_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -97,6 +100,7 @@ def test_every_call_has_a_time_limit_and_holds_the_lock_only_while_it_runs(monke
 
     monkeypatch.setattr(kernel, "run_command", run_command)
     monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
+    monkeypatch.setattr(kernel.sessions, "list_sessions", lambda note_missing=True: [SessionInfo("sc4", "ep")])
     with pytest.raises(SchuColabError):
         kernel.exec_cell("sc4", "pass", 20.0, say=lambda line: None, sleep=_no_pause)
     assert seen == [20.0 + kernel.STARTUP_SECONDS] * kernel.CELL_TRIES

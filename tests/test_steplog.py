@@ -27,14 +27,14 @@ DECISIONS = {
     "cost": None, "run": "step", "ssh": None, "push": "step", "pull": None, "sync": "step", "job start": "step",
     "job status": None, "job list": None, "job logs": None, "job wait": None, "job kill": "step", "serve": "step",
     "services": None, "forward": None, "setup": "step", "presets": None, "distill": "step", "benchmark": "step",
-    "log": None, "replay": None,
+    "log": None, "replay": None, "watch": None,
 }
 ARGV = {"doctor": [], "guide": [], "list": [], "cost": [], "presets": [], "log": [], "replay": ["f.yaml", "s1"],
         "new": ["s1", "--gpu", "L4"], "serve": ["s1", "--port", "1", "--", "true"], "run": ["s1", "--", "true"],
         "job start": ["s1", "--", "true"], "job list": ["s1"], "push": ["s1", "x"], "sync": ["s1", "a", "b"],
         "pull": ["s1", "/x"], "forward": ["s1", "80"], "distill": ["s1", "prune", "--", "--out", "o"],
         "benchmark": ["s1", "--", "--out", "o"], "status": ["s1"], "stop": ["s1"], "keepalive": ["s1"],
-        "ssh": ["s1"], "services": ["s1"]}
+        "ssh": ["s1"], "services": ["s1"], "watch": ["s1"]}
 
 
 def _verbs(parser: argparse.ArgumentParser) -> dict[str, list[str]]:

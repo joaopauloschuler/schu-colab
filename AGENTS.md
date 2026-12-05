@@ -38,6 +38,16 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   see `schu-colab doctor NAME`; the keepalive never breaks the lock). **It keeps the session billing**:
   end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
+- **Colab can end a session by itself** (an L4 after 12.56 h on 2026-12-04; every file on its VM, job logs
+  included, went with it). Every command that waits on a session (`job wait`, `job logs --follow`, `run`, `setup`,
+  `replay`, `serve`) then ends with **exit 69** and an error that says when the session was last seen answering and
+  first seen missing, which job log is lost, and `next: schu-colab cost NAME` (`--json`: `kind: gone`,
+  `last_seen`, `missing_since`). They read `colab sessions` once a minute while they wait and at once when a poll
+  fails; when `colab sessions` fails too they keep waiting, say so once on stderr, and give up after 30 min (exit
+  2). `schu-colab watch NAME` blocks until Colab no longer lists NAME, then exits 69 the same way; it runs no cell,
+  so it neither keeps the session alive nor extends its billing (use it instead of `sleep N; schu-colab cost NAME`
+  in the background). `cost`, `list` and `status` say `ended by Colab between T1 and T2`; `cost` counts the hours
+  up to T1.
 - Every error prints `next:` with the command to run next.
 - **SSH refused with "Already-active SSH session (HTTP 429)"**: Colab allows one SSH connection per session
   and can keep counting one whose network path died. `schu-colab ssh NAME --reset` tries a new connection and,
@@ -140,7 +150,8 @@ under pip constraints that keep every package of the image (torch, transformers,
 schu-colab push gpu1 ./proj /content/proj
 schu-colab job start gpu1 --cwd /content/proj --id work -- python3 run.py
 schu-colab job logs gpu1 work --follow             # Ctrl-C leaves the job running
-schu-colab job wait gpu1 work                       # exits with the job's exit code
+schu-colab job wait gpu1 work                       # exits with the job's exit code; 69 if the session ended
+schu-colab watch gpu1 --every 1m                    # in the background: exits 69 when Colab ends gpu1
 schu-colab pull gpu1 /content/proj/out ./out
 ```
 
@@ -246,4 +257,5 @@ print(cost("gpu1").total_units)
 ## JSON
 
 Every command takes `--json` and prints one JSON document with an `ok` key; an error is
-`{"ok": false, "error": ..., "next": ...}`. `run` and `job wait` exit with the remote exit code.
+`{"ok": false, "error": ..., "next": ...}`, with `kind` when a caller can act on it (`gone`: the session has
+ended, exit 69). `run` and `job wait` exit with the remote exit code.

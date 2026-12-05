@@ -31,7 +31,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
-from schu_colab import doctor, ledger, sessions
+from schu_colab import doctor, ledger, sessions, watch
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult, StreamResult, find_program, last_line, run_command, stream_command
 
@@ -287,8 +287,10 @@ class Session:
         ``command`` is a shell line or a list of words. ``timeout`` (default :data:`RUN_SECONDS`)
         stops the local ssh (exit 124); the remote command may go on running. ``echo`` copies
         stdout and stderr here as they arrive. When the call fails with 255 and the master is gone,
-        it reconnects once and runs the command again. ``repeatable`` (the command is safe to run
-        twice) changes nothing here; :meth:`schu_colab.kernel.KernelSession.run` uses it.
+        it reconnects once and runs the command again; when that fails and Colab no longer lists the
+        session, it raises :func:`schu_colab.watch.ended_error` (kind :data:`schu_colab.errors.GONE`).
+        ``repeatable`` (the command is safe to run twice) changes nothing here;
+        :meth:`schu_colab.kernel.KernelSession.run` uses it.
         """
         line = remote_command(command, cwd)
         start = time.monotonic()
@@ -296,7 +298,10 @@ class Session:
         result = self._call(line, timeout or RUN_SECONDS, echo)
         if result.returncode == SSH_FAILED and not self.master_up():
             self.say(f"ssh to {self.name} dropped ({last_line(result.stderr)}); reconnecting once")
-            self.connect()
+            try:
+                self.connect()
+            except SchuColabError as error:
+                watch.Presence(self.name, say=self.say).failed(error, retry=False)
             result = self._call(line, timeout or RUN_SECONDS, echo)
         if result.returncode != SSH_FAILED:
             ledger.record_seen({self.name: ""})

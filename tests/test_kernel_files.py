@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from schu_colab import cli, kernel, kernel_files, packing, ssh
-from schu_colab.errors import SchuColabError
+from schu_colab.errors import GONE, SchuColabError
 from schu_colab.process import CommandResult
+from schu_colab.sessions import SessionInfo
 
 if TYPE_CHECKING:
     from conftest import LocalKernel
@@ -245,14 +246,17 @@ def test_copy_file_holds_the_lock_repeats_a_failed_copy_and_knows_a_gone_session
 
     monkeypatch.setattr(kernel, "run_command", run_command)
     monkeypatch.setattr(kernel.sessions, "colab_program", lambda: "/usr/bin/colab")
+    listed = [SessionInfo("sc4", "ep")]
+    monkeypatch.setattr(kernel.sessions, "list_sessions", lambda note_missing=True: listed)
     pauses: list[float] = []
     kernel.copy_file("sc4", "upload", "a", "/content/a", 30.0, say=lambda line: None, sleep=pauses.append)
     assert [args for args, _ in seen] == [["/usr/bin/colab", "upload", "-s", "sc4", "a", "/content/a"]] * 3
     assert {timeout for _, timeout in seen} == {30.0} and pauses == list(kernel.RETRY_PAUSES[:2])
     monkeypatch.setattr(kernel, "run_command", lambda args, timeout: CommandResult(1, "[colab] Session 'sc4' not found."))
+    listed.clear()
     with pytest.raises(SchuColabError) as gone:
         kernel.copy_file("sc4", "download", "/content/a", "a", say=lambda line: None, sleep=pauses.append)
-    assert gone.value.kind == kernel.GONE
+    assert gone.value.kind == GONE
 
 
 def test_packing_refuses_paths_that_escape_and_folders_in_the_way(tmp_path: Path) -> None:

@@ -14,8 +14,9 @@ from typing import Any
 
 import pytest
 
-from schu_colab import JobStatus, Result, cli, jobs
+from schu_colab import JobStatus, Result, cli, jobs, sessions
 from schu_colab.errors import SchuColabError
+from schu_colab.sessions import SessionInfo
 from schu_colab.ssh import remote_command
 
 
@@ -42,6 +43,7 @@ class LocalVm:
 def vm(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
     monkeypatch.setattr(jobs, "DEFAULT_CWD", str(tmp_path))
+    monkeypatch.setattr(sessions, "list_sessions", lambda note_missing=True: [SessionInfo("sc5", "ep-sc5")])
     local = LocalVm()
     yield local
     for job in jobs.jobs(local):  # no job outlives its test

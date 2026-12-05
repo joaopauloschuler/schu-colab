@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import codecs
+import re
 import shutil
 import subprocess
 import sys
@@ -121,13 +122,23 @@ def _pump(stream: IO[bytes] | None, collected: list[str], echo: IO[str] | None) 
 
 #: The box-drawing characters the ``colab`` CLI (rich) draws around its messages.
 _BOX_CHARACTERS = "│╭╮╰╯─ \t"
+#: A ``token=VALUE`` pair (``colab-runtime-proxy-token=``, ``access_token=``, ...) as in a URL's query.
+_TOKEN = re.compile(r"(?i)([\w.-]*token=)[^\s&;'\"<>]+")
+REDACTED = "REDACTED"
+
+
+def redact(text: str) -> str:
+    """``text`` with the value of every ``...token=VALUE`` pair replaced by :data:`REDACTED` (a failed ``colab
+    upload`` prints its whole URL, the runtime's proxy token included)."""
+    return _TOKEN.sub(rf"\1{REDACTED}", text)
 
 
 def last_line(text: str) -> str:
-    """The last line of ``text`` with words in it, without rich's box drawing (empty when there is none)."""
+    """The last line of ``text`` with words in it, without rich's box drawing and with :func:`redact` applied
+    (empty when there is none); errors quote program output only through this."""
     lines = [line.strip(_BOX_CHARACTERS) for line in text.splitlines()]
     lines = [line for line in lines if line]
-    return lines[-1] if lines else ""
+    return redact(lines[-1]) if lines else ""
 
 
 def _read_all(handle: IO[bytes]) -> str:

@@ -4,9 +4,15 @@ Events (``event`` key, every one with ``name`` and ``time``, an ISO 8601 UTC tim
 
 - ``new``: schu-colab created the session (``hardware``, ``shape``, ``endpoint``);
 - ``stop``: schu-colab stopped it;
-- ``seen``: schu-colab saw it alive (``colab sessions`` listed it, or a command ran on it); at most
-  one per session per :data:`SEEN_EVERY` seconds;
+- ``seen``: schu-colab saw it alive (``colab sessions`` listed it, or a command ran on it: a command through the SSH
+  master, a kernel-route cell, ``colab upload``/``download``, an rsync); at most one per session per
+  :data:`SEEN_EVERY` seconds, however often the commands poll;
+- ``missing``: ``colab sessions`` no longer listed a session schu-colab created and never stopped (or listed another
+  machine under its name); once per session (``endpoint``: the machine it had);
 - ``job``: schu-colab saw a job end (``id``, ``seconds``, ``started`` as VM epoch seconds).
+
+A session that Colab ended by itself has no ``stop``: it ended between its last ``seen`` (or ``new``) and its
+``missing``.
 
 Each line is written with one ``write`` on a file opened with ``O_APPEND``, under an exclusive
 ``flock``, so parallel schu-colab processes never interleave lines. The ledger only records; it
@@ -131,6 +137,15 @@ def record_seen(names: dict[str, str], now: datetime | None = None) -> None:
             append(event)
 
 
+def record_missing(listed: dict[str, str], now: datetime | None = None) -> None:
+    """Record a ``missing`` event for each session schu-colab created and never stopped that is not in ``listed``
+    (what ``colab sessions`` lists now: name to endpoint), or is listed on another machine, unless it already has
+    one after its last ``seen``."""
+    for run in latest_runs(read()).values():
+        if run.stop is None and run.missing is None and (run.name not in listed or not run.same_vm(listed[run.name])):
+            append({"event": "missing", "name": run.name, "endpoint": run.endpoint, "time": stamp(now or utc_now())})
+
+
 def record_jobs(name: str, ended: Iterable[tuple[str, float | None, float | None]], now: datetime | None = None) -> None:
     """Record the ended jobs ``(id, seconds, started)`` of session ``name`` not recorded yet (checked
     against the ledger's last :data:`RECENT_BYTES`)."""
@@ -151,7 +166,8 @@ def _time(event: dict[str, Any]) -> datetime:
 @dataclass
 class Run:
     """One session schu-colab created: its ``new`` event, its ``stop`` (if any), the last time it was seen
-    alive, and the jobs seen ending on it."""
+    alive, the first time it was seen missing after that (None while it was not, or when it answered again), and the
+    jobs seen ending on it."""
 
     name: str
     hardware: str
@@ -160,7 +176,13 @@ class Run:
     start: datetime
     stop: datetime | None = None
     last_seen: datetime | None = None
+    missing: datetime | None = None
     jobs: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def last_alive(self) -> datetime:
+        """The last time schu-colab saw it alive: its last ``seen`` or ``job`` event, else its ``new``."""
+        return self.last_seen or self.start
 
     def same_vm(self, endpoint: str) -> bool:
         """Whether a session with ``endpoint`` can be this run (an unknown endpoint on either side matches)."""
@@ -187,8 +209,15 @@ def runs(events: Iterable[dict[str, Any]]) -> list[Run]:
             run.stop = moment
             del open_runs[name]
         elif kind == "seen" and run.same_vm(str(event.get("endpoint", ""))):
-            run.last_seen = moment
+            run.last_seen, run.missing = moment, None
+        elif kind == "missing" and run.missing is None:
+            run.missing = moment
         elif kind == "job":
             run.jobs.append(event)
-            run.last_seen = moment
+            run.last_seen, run.missing = moment, None
     return found
+
+
+def latest_runs(events: Iterable[dict[str, Any]]) -> dict[str, Run]:
+    """The latest :class:`Run` of each session name in ``events``."""
+    return {run.name: run for run in runs(events)}
