@@ -15,7 +15,8 @@ the next step; a ``serve`` step's server goes on running. The first failing step
 Ctrl-C stops it naming the job that goes on running.
 
 The route (:mod:`schu_colab.routes`): the replay reaches NAME once, before its first step (``auto`` tries SSH and
-takes the kernel route after an HTTP 403), and uses that session for its own checks and waits. Every step that takes
+takes the kernel route after an HTTP 403), and uses that session for its own checks and waits (a wait whose SSH
+session Colab refuses with 403 later reaches NAME again, as its step did). Every step that takes
 ``--route`` gets ``--route kernel`` once the replay reaches NAME over the kernel route, else the replay's own
 ``--route`` (none for ``auto``); a ``--route`` recorded in the file is replaced. A step without a kernel route
 (``serve``, ``distill``, ``benchmark``: they need SSH) is a warning before the first step and stops the replay when
@@ -36,10 +37,10 @@ from typing import TYPE_CHECKING, Any
 from schu_colab import replayfile, routes, snapshots, steplog
 from schu_colab.errors import SchuColabError
 from schu_colab.sessions import SessionInfo
-from schu_colab.ssh import DEFAULT_CWD
+from schu_colab.ssh import DEFAULT_CWD, REFUSED_403
 
 if TYPE_CHECKING:
-    from schu_colab.jobs import VmSession
+    from schu_colab.jobs import JobStatus, VmSession
 
 #: The steps whose ``--id`` names the job they start.
 ID_STEPS = ("job start", "distill prune", "distill train", "distill evaluate", "distill benchmark", "benchmark")
@@ -58,6 +59,18 @@ class Reach:
         if self.session is None:
             self.session = routes.open_session(self.name, self.chosen)
         return self.session
+
+    def wait(self, job_id: str) -> JobStatus:
+        """:func:`schu_colab.jobs.wait` for ``job_id``, on the route its step took: with ``auto``, when Colab
+        refuses the held SSH session with HTTP 403, the session is reached again (the kernel route), as a step does."""
+        from schu_colab import jobs
+        try:
+            return jobs.wait(self(), job_id)
+        except SchuColabError as error:
+            if error.kind != REFUSED_403 or self.chosen != "auto" or self().route != "ssh":
+                raise
+        self.session = routes.open_session(self.name, self.chosen)
+        return jobs.wait(self.session, job_id)
 
     @property
     def kernel(self) -> bool:
@@ -276,7 +289,7 @@ def replay(path: str, name: str, start: int = 1, dry_run: bool = False, json_out
            new_ids: bool = False, route: str | None = None) -> dict[str, Any]:
     """Check and run (or with ``dry_run`` only check) the steps of the replay file ``path`` from step ``start`` on
     the session ``name`` over ``route`` (see the module docstring)."""
-    from schu_colab import cli, jobs
+    from schu_colab import cli
     reach = Reach(name, route)
     planned, warnings, total = plan(path, name, start, dry_run, new_ids, reach)
     known = reach.session.route if reach.session is not None else reach.chosen
@@ -297,7 +310,9 @@ def replay(path: str, name: str, start: int = 1, dry_run: bool = False, json_out
             result.update(ok=False, steps=done, next=f"schu-colab replay {shlex.quote(path)} {name} --from "
                                                      f"{item.number} --route auto",
                           error=f"{_ssh_only_text(item, name, reach)}. Replay from step {item.number} on a day "
-                                f"Colab allows SSH, or skip it with --from {item.number + 1}")
+                                "Colab allows SSH" + (f", or skip it with --from {item.number + 1}"
+                                                      if item.number < total else
+                                                      "; it is the last step, so nothing remains after it"))
             return result
         say(f"step {item.number}/{total}: schu-colab {shlex.join(item.argv)}")
         began = time.monotonic()
@@ -308,7 +323,7 @@ def replay(path: str, name: str, start: int = 1, dry_run: bool = False, json_out
             outcome = cli.execute(args, item.argv)
             if args.command == "job" and outcome.get("ok"):
                 say(f"waiting for job {outcome['id']}")
-                job = jobs.wait(reach(), outcome["id"])
+                job = reach.wait(outcome["id"])
                 outcome = {**outcome, **job.as_dict(), "ok": job.exit_code == 0, "exit": int(job.exit_code or 0)}
         except SchuColabError as error:
             outcome = {"ok": False, "error": error.message}

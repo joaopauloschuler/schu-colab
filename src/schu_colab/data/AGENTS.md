@@ -27,6 +27,8 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
 - **An L4 is not always free.** On HTTP 503 `new` tries up to 4 times (pauses of 30, 60 and 120 s),
   then fails; try later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
+- **Spell options in full** (`--route`, not `--rout`): schu-colab refuses abbreviations, so the command log and
+  `replay` read every option by its one spelling.
 - **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
   GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
   most `--hours`, default 8; skipped when another `colab exec`, `colab upload` or `colab download` of NAME
@@ -60,6 +62,16 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   in use). The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
   this computer, with no limit and no switch to turn it off: each cell adds 2 to 4 KB, and a log read adds about
   1.3 times its gzip-compressed size (a 1 MB training log about 0.3 MB). schu-colab never deletes that file.
+  What lands there: a `run` or `job start` command line in plain text (its cell holds it) and its output (a log
+  read gzip-compressed and base64-encoded: not readable with grep, but decodable); for `setup`, the job id, the
+  start lines, the VM path of the script, the script's fixed first 200 bytes (status) and its log (compressed so;
+  the `###` lines name each item, a `run` line by its first 60 characters). Not the setup script: `colab upload`
+  sends it as a file (a 0600 temporary file here, deleted afterwards) to
+  `/content/.schu-colab/commands/`, writing only the two paths; the start cell deletes that file, and the
+  job's `cmd` keeps the script on the VM as over SSH. A credential in a recipe stays out of that file unless a
+  `run` line's first 60 characters or an item's output show it. schu-colab's own command log
+  (`~/.local/share/schu-colab/log/`, mode 0600) keeps every logged command line and the compiled setup
+  script on both routes.
   `push`, `pull` and `sync` there compare SHA-256 computed on both computers and copy only new and changed files,
   in one archive sent in parts of 32 MiB, checked by SHA-256 and deleted on both computers afterwards; `pull`
   refuses a symlink that points outside the folder it copies, and `sync` refuses patterns with `\` or
@@ -74,7 +86,8 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   on over the other); short cells read its log, so its `###` lines arrive late (the pause between reads grows to
   10 s while the log is quiet). `replay` reaches NAME
   once and gives its steps `--route kernel`; `serve`, `forward`, `distill` and `benchmark` still need SSH, and a
-  replay stops at such a step, naming `--from N`. `log NAME` marks steps that took the kernel route; saved files
+  replay stops at such a step, naming `--from N`; a replay's wait for a job follows its step to the kernel route
+  when Colab refuses SSH in the middle of the replay. `log NAME` marks steps that took the kernel route; saved files
   leave `--route` out, and a saved `.sh` calls `schu-colab`, so its steps take the kernel route by themselves.
 
 ## Recipes

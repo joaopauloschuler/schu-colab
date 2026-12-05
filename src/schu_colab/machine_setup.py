@@ -7,15 +7,20 @@ come, and ends with a timing summary. The VM keeps a marker per finished item, s
 setup again skips what is done (``force`` runs everything).
 
 Both routes (:mod:`schu_colab.routes`) run the same script as the same job, with the same markers, so a setup cut
-over one route goes on over the other. Over the kernel route the job is started by one repeatable cell and its log
-is read by :func:`schu_colab.kernel.follow` (short cells, the pause between them growing to 10 s while the log does
-not grow); no cell lasts as long as an item.
+over one route goes on over the other. Over SSH the start lines, script included, are one argument of ``ssh``; over
+the kernel route the script goes to the VM as a file (``colab upload`` of a temporary file here, to
+:data:`schu_colab.jobs.COMMANDS_DIR`), one repeatable cell starts the job from it (and deletes it), and its log is
+read by :func:`schu_colab.kernel.follow` (short cells, the pause between them growing to 10 s while the log does not
+grow); no cell holds the script, and no cell lasts as long as an item. The colab CLI copies every cell into its
+history file on this computer; ``colab upload`` writes only the two paths there. One size limit holds on both routes
+(:func:`ssh_argument_bytes`), so a recipe never works over one route only.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import secrets
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -30,8 +35,6 @@ from schu_colab.setupscript import ItemTime
 if TYPE_CHECKING:
     from schu_colab.jobs import VmSession
 
-#: The longest shell script sent as one job (one ssh argument, or one cell over the kernel route).
-SCRIPT_MAX = 100_000
 #: Log lines shown when the setup fails.
 TAIL_LINES = 15
 
@@ -99,7 +102,8 @@ def setup(session: VmSession, recipes: Sequence[Recipe], only: Sequence[str] = (
 def compile_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: bool = False,
                    name: str = "NAME") -> str:
     """The setup script for ``recipes`` (the sections in ``only``, or all); nothing to set up, an unknown section
-    or a script over :data:`SCRIPT_MAX` bytes raises :class:`SchuColabError` (``name``: the session, for the fix)."""
+    or a script too long to start over SSH (:func:`ssh_argument_bytes`) raises :class:`SchuColabError` (``name``:
+    the session, for the fix)."""
     if not recipes:
         raise SchuColabError("nothing to set up: give a recipe file or --preset",
                              f"schu-colab setup {name} recipes/example.yaml")
@@ -108,10 +112,22 @@ def compile_script(recipes: Sequence[Recipe], only: Sequence[str] = (), force: b
         raise SchuColabError(f"--only {unknown[0]!r} is not a section ({', '.join(SECTIONS)})",
                              f"schu-colab setup {name} RECIPE --only hf")
     script = setupscript.setup_script(recipes, only, force)
-    if len(script.encode("utf-8")) > SCRIPT_MAX:
-        raise SchuColabError(f"the setup script is over {SCRIPT_MAX} bytes; split the recipe",
+    size = ssh_argument_bytes(script, job_id(recipes))
+    if size > jobs.ARG_MAX:
+        raise SchuColabError(f"the setup script is {len(script.encode('utf-8')):,} bytes: started over SSH it is one "
+                             f"argument of {size:,} bytes, over the {jobs.ARG_MAX:,} bytes Linux passes in one "
+                             "argument (the kernel route keeps the same limit). Split the recipe into smaller recipe "
+                             "files and set them up one after another, or one section at a time with --only",
                              f"schu-colab setup {name} RECIPE --only apt")
     return script
+
+
+def ssh_argument_bytes(script: str, job: str) -> int:
+    """The bytes of the one argument (its closing NUL included) that starts the setup ``script`` as the job ``job``
+    over SSH (the start lines hold the script twice, quoted); at most :data:`schu_colab.jobs.ARG_MAX`."""
+    from schu_colab.ssh import remote_command  # ssh imports this module
+    lines = jobs.start_script(job, script, jobs.JOBS_DIR, once="0" * 16)  # the length of secrets.token_hex(8)
+    return len(remote_command(lines).encode("utf-8")) + 1
 
 
 def compile_args(args: argparse.Namespace) -> tuple[list[Recipe], str]:
@@ -129,12 +145,16 @@ def run_setup_script(session: VmSession, recipes: Sequence[Recipe], script: str,
     first) on either route and return the :class:`SetupReport` when it has ended."""
     began = clock()
     name = job_id(recipes)
-    jobs.remove(session, name)
-    jobs.start(session, script, None, name)
     lines = _Lines(out)
     if session.route == "kernel":
+        jobs.remove(session, name, jobs.commands_folder_script())
+        path = f"{jobs.COMMANDS_DIR}/{name}-{secrets.token_hex(4)}.sh"
+        kernel.upload_text(session.name, f"{script}\n", path, session.say, session.sleep)
+        jobs.start(session, script, None, name, command_file=path)
         kernel.follow(session.name, name, jobs.root_of(name), lines, None, session.say, session.sleep, session.clock)
     else:
+        jobs.remove(session, name)
+        jobs.start(session, script, None, name)
         jobs.follow(session, name, 0, lines)
     job = jobs.status(session, name)
     items, total = setupscript.parse_timings(lines.text)
@@ -213,7 +233,14 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "(the kernel route, said on stderr and in the summary; --json: route): one short cell starts it "
                     "and short cells read its log, so an item may take hours; the markers are the same on both "
                     "routes, so a setup cut over one route goes on over the other. The job runs with the kernel's "
-                    "environment there, not an SSH login's.")
+                    "environment there, not an SSH login's. There the script goes to the VM by colab upload of a "
+                    "temporary file (mode 0600, deleted afterwards) to /content/.schu-colab/commands/, deleted by the "
+                    "cell that starts the job: the colab CLI's history file "
+                    "(~/.config/colab-cli/history/NAME.jsonl) gets the upload's two paths and the cells (job id, start "
+                    "lines, the script's fixed first 200 bytes, the job's log gzip-compressed and base64-encoded, "
+                    "whose ### lines name each item, a run line by its first 60 characters), not the script. A script "
+                    "whose start over SSH is one argument over 131,072 bytes (about 64 KB of script) is refused "
+                    "before anything runs, on both routes: split the recipe.")
     parser.add_argument("name", metavar="NAME")
     add_route_option(parser)
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")

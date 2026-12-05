@@ -21,7 +21,12 @@ COMMAND_MODULES = (doctor, guide, sessions, keepalive, costs, ssh, files, jobs, 
 
 
 class _Parser(argparse.ArgumentParser):
-    """An argparse parser whose usage errors become :class:`SchuColabError` (so ``--json`` covers them)."""
+    """An argparse parser whose usage errors become :class:`SchuColabError` (so ``--json`` covers them) and that
+    takes options only in full: the command log, ``log --save`` and ``replay`` find options by their words."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
 
     def error(self, message: str) -> NoReturn:
         raise SchuColabError(message, f"{self.prog} --help")

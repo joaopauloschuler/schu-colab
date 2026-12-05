@@ -21,6 +21,7 @@ purpose (:mod:`schu_colab.routes`). The API, from the bottom up:
   cell), under the same lock and a local time limit, repeated like a cell when it fails. The colab CLI 0.8.0 reads
   the whole file into memory and sends it base64-encoded in one request, so callers send large data in parts
   (:mod:`schu_colab.kernel_files`); each call appends one short line (no content) to the history file below.
+  :func:`upload_text` sends a text this way (a setup script), so that no cell holds it.
 - :func:`run_snippet` -- a shell line that is safe to run twice, in one cell (``bash -c`` in a process group of its
   own, killed at its time limit); returns its exit code, stdout and stderr (as JSON text, not base64: the colab CLI
   appends every cell's code and output to its history file on this computer, ``~/.config/colab-cli/history/NAME.jsonl``,
@@ -272,6 +273,19 @@ def copy_file(name: str, verb: str, source: str, target: str, seconds: float = C
             sleep(pause)
     raise SchuColabError(f"colab {verb} of {source} to {target} on {name} failed {CELL_TRIES} times "
                          f"(last: {reason})", f"schu-colab status {name}")
+
+
+def upload_text(name: str, text: str, target: str, say: Say = _say_on_stderr,
+                sleep: Callable[[float], None] = time.sleep) -> None:
+    """Write ``text`` to the VM file ``target`` (its folder must exist) with :func:`copy_file`, through a temporary
+    file here (mode 0600, deleted also on failure): the colab CLI's history file gets the two paths, not ``text``."""
+    descriptor, local = tempfile.mkstemp(prefix="schu-colab-upload-")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        copy_file(name, "upload", local, target, say=say, sleep=sleep)
+    finally:
+        os.unlink(local)
 
 
 # -- shell lines --------------------------------------------------------------------------------------

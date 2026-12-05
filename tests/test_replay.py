@@ -308,3 +308,47 @@ def test_with_route_and_without_route_touch_only_the_words_before_the_command() 
     assert replayfile.without_route(argv) == ["run", "s2", "--", "x", "--route", "y"]
     assert replay.with_route(argv, "kernel") == ["run", "s2", "--route", "kernel", "--", "x", "--route", "y"]
     assert replay.with_route(["push", "s2", "a", "--route=kernel"], "auto") == ["push", "s2", "a"]
+
+
+def test_a_stop_at_the_last_step_says_nothing_remains_after_it(refused: dict[str, Any], tmp_path: Path,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write(tmp_path, [{"command": _run("echo", "one")}, {"command": ["serve", "{name}", "--port", "80", "--", "srv"]}])
+    assert cli.main(["replay", str(path), "s2"]) == 1
+    out = capsys.readouterr().out
+    assert "Replay from step 2 on a day Colab allows SSH; it is the last step, so nothing remains after it" in out
+    assert "--from 3" not in out and f"next: schu-colab replay {path} s2 --from 2 --route auto" in out
+
+
+def test_the_wait_of_a_job_step_follows_the_route_of_its_step(vm: dict[str, Any], tmp_path: Path,
+                                                             monkeypatch: pytest.MonkeyPatch,
+                                                             capsys: pytest.CaptureFixture[str]) -> None:
+    """SSH works when the replay reaches the session, then Colab refuses it with 403 before the job step: the step
+    goes over the kernel route, and so does the replay's wait for its job."""
+    from schu_colab import kernel, ssh
+    monkeypatch.setattr(kernel.KernelSession, "prepare", lambda self: None)
+    routes_seen: list[str] = []
+    connects: list[int] = []
+
+    def connect(self: Any) -> None:  # the replay's own connect works; every later one is refused
+        connects.append(1)
+        if len(connects) > 1:
+            raise SchuColabError("Colab refuses SSH with HTTP 403", "x", kind=ssh.REFUSED_403)
+
+    def start(session: Any, command: Any, cwd: Any = None, job_id: Any = None, files: Any = None) -> JobStatus:
+        routes_seen.append(f"start {session.route}")
+        return JobStatus("j1", "running", cmd=str(command))
+
+    def wait(session: Any, job_id: str) -> JobStatus:
+        routes_seen.append(session.route)
+        if session.route == "ssh":
+            session.connect()  # the held SSH session reconnects and is refused
+        return JobStatus(job_id, "done", 0, seconds=1.0)
+
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", connect)
+    monkeypatch.setattr(jobs, "start", start)
+    monkeypatch.setattr(jobs, "wait", wait)
+    path = _write(tmp_path, [{"command": ["job", "start", "{name}", "--id", "j1", "--", "sleep 1"]}])
+    assert cli.main(["replay", str(path), "s2", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] and routes_seen == ["start kernel", "ssh", "kernel"]
+    assert steplog.merged(steplog.read_lines("s2"))[0]["route"] == "kernel"

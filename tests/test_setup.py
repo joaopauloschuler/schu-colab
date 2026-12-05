@@ -763,9 +763,15 @@ def test_setup_over_the_kernel_route_runs_the_job_and_shares_its_markers_with_th
     assert "### " in captured.out.splitlines()[0] and "next: schu-colab job logs sc7 setup-k" in captured.out
     assert (root / "models" / "c.json").is_symlink() and not (root / "ran.txt").exists()
     assert (Path(jobs.JOBS_DIR) / "setup-k" / "exit").read_text(encoding="utf-8").strip() == "1"
+    script = machine_setup.compile_script([load_recipe(recipe)])
+    assert (Path(jobs.JOBS_DIR) / "setup-k" / "cmd").read_text(encoding="utf-8") == f"{script}\n"  # as over SSH
+    [upload] = [args for args in local.copies if args[1] == "upload"]
+    assert Path(upload[5]).parent == Path(jobs.COMMANDS_DIR) and not Path(upload[4]).exists()  # local file deleted
+    assert list(Path(jobs.COMMANDS_DIR).iterdir()) == []  # the start deleted the uploaded script
+    assert not any("echo ran" in entry or "c.json" in entry for entry in local.history)  # no cell holds the script
+    assert max(local.code_sizes) < 8000
 
     (root / "apt-fails").unlink()  # the SSH route runs the same script as the same job: it goes on from the markers
-    script = machine_setup.compile_script([load_recipe(recipe)])
     over_ssh = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, cwd=root)
     states = {item.what: item.state for item in setupscript.parse_timings(over_ssh.stdout)[0]}
     assert states == {"hf tool": "done", "apt ffmpeg": "done", "pip numpy": "skipped",
@@ -802,3 +808,34 @@ def test_remove_script_deletes_only_ended_jobs(tmp_path: Path) -> None:
 
     assert (remove("ended"), remove("live"), remove("nope")) == ("removed", "running", "gone")
     assert sorted(path.name for path in root.iterdir()) == ["live"]
+
+
+def test_the_script_limit_is_the_argument_that_starts_it_over_ssh() -> None:
+    """The longest script is the one whose SSH start fits in one argument: Linux runs it at the limit and refuses one
+    byte more (E2BIG), and compile_script refuses exactly the scripts past it, on both routes."""
+    from schu_colab.ssh import remote_command
+
+    def recipe(length: int) -> Recipe:
+        return parse_recipe({"run": ["echo " + "a" * length]}, "big")
+
+    def size(length: int) -> int:
+        recipes = [recipe(length)]
+        return machine_setup.ssh_argument_bytes(setupscript.setup_script(recipes), machine_setup.job_id(recipes))
+
+    low, high = 0, jobs.ARG_MAX
+    while low < high:  # the longest run line that fits
+        middle = (low + high + 1) // 2
+        low, high = (middle, high) if size(middle) <= jobs.ARG_MAX else (low, middle - 1)
+    fits = machine_setup.compile_script([recipe(low)])
+    assert 60_000 < len(fits) < 66_000  # the script is twice in the argument
+    line = remote_command(jobs.start_script("setup-big", fits, jobs.JOBS_DIR, once="0" * 16))
+    assert len(line.encode("utf-8")) + 1 == size(low) <= jobs.ARG_MAX
+    assert subprocess.run(["true", line], timeout=30).returncode == 0
+    with pytest.raises(OSError) as refused:
+        subprocess.run(["true", line + "a" * (jobs.ARG_MAX - size(low) + 1)], timeout=30)
+    assert refused.value.errno == 7  # E2BIG
+    with pytest.raises(SchuColabError) as error:
+        machine_setup.compile_script([recipe(low + 1)], name="sc7")
+    assert f"the setup script is {len(fits) + 1:,} bytes: started over SSH it is one argument of " \
+           f"{size(low + 1):,} bytes, over the 131,072 bytes Linux passes in one argument" in error.value.message
+    assert "Split the recipe into smaller recipe files" in error.value.message

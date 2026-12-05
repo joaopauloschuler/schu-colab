@@ -133,10 +133,14 @@ is `# text` is labelled by that text in the log.
 - Items run section by section: `apt`, `pip`, `git`, `hf`, `url`, `run` (the downloads beside the
   first three, see below). Within a section the presets' items come first, in the order given, then
   the recipe files' items. An item that appears more than once is applied once.
-- `setup` sends one bash script (at most 100,000 bytes) and runs it as the detached job
+- `setup` sends one bash script and runs it as the detached job
   `setup-<recipe names>` (joined with `-`; `setup-<hash>` when that is longer than 64 characters) in
   `/content`. An ended job of that id is removed first. A running one with the same script is
-  followed instead of started again; a running one with a different script is an error.
+  followed instead of started again; a running one with a different script is an error. Over SSH
+  the lines that start the job hold the script twice, quoted, in one argument, and Linux passes at most
+  131,072 bytes in one argument: a script of about 64 KB is the most (less when it has many `'`).
+  A longer one is refused before anything runs, on both routes, with its size; split the recipe into
+  smaller recipe files and set them up one after another (or one section at a time with `--only`).
 - The `hf` and then the `url` downloads run in the background while `apt`, `pip` and `git` run; then
   `setup` waits for the downloads and runs the `run` lines.
 - `--only SECTION` (repeatable) applies only those sections.
@@ -151,6 +155,21 @@ is `# text` is labelled by that text in the log.
   while the log does not grow), so an item may run for hours; the job runs with the kernel's
   environment rather than an SSH login's. stderr says `route: kernel`, the summary line names the
   route, and `--json` has `route`.
+- The colab CLI's history file over the kernel route. The colab CLI appends every cell's code and
+  output to `~/.config/colab-cli/history/NAME.jsonl` on this computer, and one line per `colab upload`
+  with the two paths only. So `setup` sends the script as a file: it writes it to a temporary file here
+  (mode 0600, deleted also when the upload fails) and `colab upload`s it to
+  `/content/.schu-colab/commands/setup-<names>-<hex>.sh`; the start cell copies it to the job's `cmd`
+  (the same bytes as over SSH) and deletes it (a start cut before its end leaves it, and the next
+  `setup` there deletes files older than 24 h). Written to the history file: the job id, the start
+  lines, that VM path, the local temporary path, status lines (with the script's first 200 bytes, its
+  fixed header) and the job's log, gzip-compressed and base64-encoded (not plain text, but anyone who
+  reads the file can decode it). The log holds the `###` lines, which name each item (a `run` line by
+  its first 60 characters, a `git` item by its repository's name, a `url` item by its file name), and
+  whatever the items print. Not written there: the script, so a `git` URL with `user:token@`, a signed
+  `url` or a token later in a `run` line stays out unless an item prints it. On the VM the job's `cmd`
+  keeps the script, as over SSH. schu-colab's command log (`~/.local/share/schu-colab/log/`, mode 0600)
+  keeps the compiled script on both routes, for `log --save` and `replay`.
 
 ### Markers and reruns
 

@@ -56,6 +56,11 @@ RUN_ID_PATTERN = re.compile(r"run-[0-9]{6}-[0-9a-f]{8}")
 RUN_KEEP_HOURS = 24
 #: A job id: letters, digits, ``.``, ``_`` and ``-``; starts with a letter or digit.
 ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+#: Where the kernel route uploads a job's command as a file (``colab upload``), so that no cell holds its text.
+COMMANDS_DIR = "/content/.schu-colab/commands"
+#: The most bytes of one argument (its closing NUL included) that Linux passes to a program (``MAX_ARG_STRLEN``):
+#: the SSH route sends a whole start script as one argument of ``ssh`` and of the VM's ``bash -c``.
+ARG_MAX = 131_072
 #: The most log bytes one :func:`logs` call returns, over SSH and over the kernel route (where the colab CLI copies
 #: each cell's output into its history file on this computer, so the bytes go gzip-compressed).
 LOG_CHUNK = 4 * 1024 * 1024
@@ -130,9 +135,12 @@ def command_line(command: str | Sequence[str]) -> str:
 
 
 def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping[str, str] | None = None,
-                 once: str = "") -> str:
+                 once: str = "", command_file: str = "") -> str:
     """The shell lines that make the job folder, write ``files`` (name to text) into it, start the runner
     detached and print the job's ``pid``.
+
+    With ``command_file`` (a VM file holding ``command`` and a newline, the bytes these lines would write) the job's
+    ``cmd`` is copied from that file and ``command`` is not in the lines; the file is deleted when they end.
 
     Every fd of the detached runner is redirected and the ``&`` follows a plain line, so the ssh
     channel closes as soon as these lines end (they wait up to 10 s for the runner's ``pid`` and exit
@@ -145,7 +153,7 @@ def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping
     - it holds the same ``cmd`` and its runner is alive: they print that job's ``pid`` and succeed;
     - otherwise they exit :data:`ID_TAKEN`.
     """
-    write_cmd = f"printf '%s\\n' {shlex.quote(command)}"
+    write_cmd = f"cat {shlex.quote(command_file)}" if command_file else f"printf '%s\\n' {shlex.quote(command)}"
     wait_pid = 'i=0; while [ ! -s "$d/pid" ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done'
     not_started = f"echo 'job {job_id}: its runner wrote no pid within 10 s' >&2; exit {NOT_STARTED}"
     mark = shlex.quote(once)
@@ -160,6 +168,7 @@ def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping
             "  else"] if once else []
     indent = "  " if once else ""
     return "\n".join([
+        *([f"trap {shlex.quote('rm -f ' + shlex.quote(command_file))} EXIT"] if command_file else []),
         f"mkdir -p {shlex.quote(root)} || exit {NO_FOLDER}",
         f"d={shlex.quote(job_dir(job_id, root))}",
         'if mkdir "$d" 2>/dev/null; then',
@@ -183,6 +192,13 @@ def start_script(job_id: str, command: str, root: str = JOBS_DIR, files: Mapping
         f'[ -s "$d/pid" ] || {{ {not_started}; }}',
         'cat "$d/pid"',
     ])
+
+
+def commands_folder_script(hours: int = RUN_KEEP_HOURS) -> str:
+    """The shell line that makes :data:`COMMANDS_DIR` (``colab upload`` needs the folder) and deletes the files in it
+    older than ``hours`` (left by a start cut before its end); it fails only when the folder cannot be made."""
+    folder = shlex.quote(COMMANDS_DIR)
+    return f"mkdir -p {folder} && {{ find {folder} -type f -mmin +{hours * 60} -delete 2>/dev/null; true; }}"
 
 
 def prune_script(root: str = RUNS_DIR, hours: int = RUN_KEEP_HOURS) -> str:
@@ -435,12 +451,12 @@ def _gone(session: VmSession, job_id: str) -> SchuColabError:
 
 
 def start(session: VmSession, command: str | Sequence[str], cwd: str | None = None,
-          job_id: str | None = None, files: Mapping[str, str] | None = None) -> JobStatus:
+          job_id: str | None = None, files: Mapping[str, str] | None = None, command_file: str = "") -> JobStatus:
     """Start ``command`` detached on the VM in ``cwd`` (default ``/content``) and return its status.
 
     ``files`` (name to text) are written into the job folder first. Starting the same command under
     an id whose job still runs returns that job (so a retried start is safe); another command under
-    a taken id raises :class:`SchuColabError`.
+    a taken id raises :class:`SchuColabError`. ``command_file``: see :func:`start_script`.
     """
     from schu_colab import steplog  # the command log notes the job as soon as it runs
     job_id = check_id(job_id) if job_id else new_id()
@@ -448,8 +464,8 @@ def start(session: VmSession, command: str | Sequence[str], cwd: str | None = No
         raise SchuColabError(f"job ids of the form run-HHMMSS-xxxxxxxx ({job_id}) belong to `run`; choose another",
                              f"schu-colab job start {session.name} --id my-job -- COMMAND...")
     line = command_line(command)
-    run_script(session, start_script(job_id, line, JOBS_DIR, files, once=secrets.token_hex(8)), f"starting job {job_id}",
-               cwd or DEFAULT_CWD)
+    run_script(session, start_script(job_id, line, JOBS_DIR, files, secrets.token_hex(8), command_file),
+               f"starting job {job_id}", cwd or DEFAULT_CWD)
     steplog.job_started(job_id, line)
     return status(session, job_id)
 
@@ -552,10 +568,12 @@ def kill(session: VmSession, job_id: str) -> JobStatus:
     return status(session, job_id)
 
 
-def remove(session: VmSession, job_id: str) -> str:
+def remove(session: VmSession, job_id: str, before: str = "") -> str:
     """Delete the folder of job ``job_id`` when it has ended, so its id can be used again; return
-    ``removed``, ``gone`` (there was none) or ``running`` (left alone)."""
-    return run_script(session, remove_script(check_id(job_id), root_of(job_id)), f"removing job {job_id}").strip()
+    ``removed``, ``gone`` (there was none) or ``running`` (left alone). ``before``: a shell line run first in the same
+    call (its failure fails the call)."""
+    script = remove_script(check_id(job_id), root_of(job_id))
+    return run_script(session, f"{before} || exit 1\n{script}" if before else script, f"removing job {job_id}").strip()
 
 
 # -- commands ---------------------------------------------------------------------------------------

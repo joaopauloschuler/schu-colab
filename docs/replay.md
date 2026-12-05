@@ -58,8 +58,8 @@ only files you trust.
 ### The route
 
 - `replay` reaches NAME once, before the first step, over `--route auto|ssh|kernel` (default `SCHU_COLAB_ROUTE`, else `auto`: SSH, and the kernel route through `colab exec` when Colab refuses SSH with HTTP 403).
-- Its own checks and job waits use that connection. Each step that has a kernel route (`setup`, `run`, `job start`, `push`, `sync`) gets `--route kernel` once the replay reaches NAME over the kernel route, else the replay's `--route`; a `--route` written in the file is replaced.
-- `serve`, `distill` and `benchmark` have no kernel route (a port forward, and rsync of the shipped scripts, need SSH). Over the kernel route they are a warning before the first step, and the replay stops when it reaches one, naming `--from N --route auto` (on a day SSH works) and `--from N+1` (to skip it).
+- Its own checks and job waits use that connection; when Colab refuses it with HTTP 403 during a `job start` step's wait (`auto`), the wait reaches NAME again as the step did, over the kernel route. Each step that has a kernel route (`setup`, `run`, `job start`, `push`, `sync`) gets `--route kernel` once the replay reaches NAME over the kernel route, else the replay's `--route`; a `--route` written in the file is replaced.
+- `serve`, `distill` and `benchmark` have no kernel route (a port forward, and rsync of the shipped scripts, need SSH). Over the kernel route they are a warning before the first step, and the replay stops when it reaches one, naming `--from N --route auto` (on a day SSH works) and `--from N+1` (to skip it; for the last step, that nothing remains after it).
 - `log NAME` marks a step that took the kernel route with `(kernel route)`; `--json` has `route`.
 - Saved files leave `--route` out, as they leave out `--json`. A saved `.sh` calls `schu-colab` for each step, so each step takes `SCHU_COLAB_ROUTE`, else `auto`, and goes through `colab exec` by itself when SSH is refused; a `serve`, `distill` or `benchmark` step then fails with the HTTP 403 error and stops the script. A saved `.py` runs inside the VM and needs neither route.
 

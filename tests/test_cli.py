@@ -81,6 +81,16 @@ def test_usage_error_as_json(capsys: pytest.CaptureFixture[str]) -> None:
     assert document == {"ok": False, "error": "unrecognized arguments: --bogus", "next": "schu-colab --help"}
 
 
+@pytest.mark.parametrize("argv", [["run", "s1", "--rout", "kernel", "--", "x"], ["setup", "s1", "--for"],
+                                  ["job", "start", "s1", "--i", "j", "--", "x"], ["--js", "doctor"]])
+def test_options_are_spelled_in_full(argv: list[str]) -> None:
+    """No abbreviations: every word that the command log, ``log --save`` and ``replay`` look for (``--route``,
+    ``--json``, ``--id``, ``--out``, ...) has one spelling; the words after ``--`` are never parsed."""
+    with pytest.raises(SchuColabError, match="unrecognized arguments: --"):
+        cli.parse(argv)
+    assert cli.parse(["run", "s1", "--", "x", "--rout"])[1].passed == ["x", "--rout"]
+
+
 def test_user_error_from_a_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def broken() -> list[doctor.Check]:
         raise SchuColabError("no session named 'x'", "schu-colab list")

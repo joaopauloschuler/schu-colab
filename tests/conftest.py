@@ -180,7 +180,8 @@ class LocalKernel:
     """A fake ``colab exec``, ``colab upload`` and ``colab download``: runs the cell file with this Python, and copies
     a file as a local copy (the VM's paths are paths on this computer). ``drop`` lists calls (counted from 0) whose
     answer is lost after the cell ran or the copy failed; ``calls`` counts calls, ``overlaps`` calls that ran while
-    another did, ``copies`` the upload and download calls, ``code_sizes`` the bytes of each cell's code."""
+    another did, ``copies`` the upload and download calls, ``code_sizes`` the bytes of each cell's code, ``history``
+    what the colab CLI would write to its history file (each cell's code and output, each copy's two paths)."""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -191,12 +192,14 @@ class LocalKernel:
         self.printed: list[int] = []
         self.copies: list[list[str]] = []
         self.code_sizes: list[int] = []
+        self.history: list[str] = []
         self.guard = threading.Lock()
 
     def _copy(self, args: list[str]) -> CommandResult:
         verb, source, target = args[1], args[4], args[5]
         word = "Upload" if verb == "upload" else "Download"
         self.copies.append(args)
+        self.history.append(f"{verb} {source} {target}")
         if not Path(source).is_file() or not Path(target).parent.is_dir():
             return CommandResult(1, f"[colab] {word} failed: File or directory not found: {source}\n")
         shutil.copyfile(source, target)
@@ -214,7 +217,9 @@ class LocalKernel:
             if args[1] != "exec":
                 copied = self._copy(args)
                 return CommandResult(1, "[colab] Upload failed: Connection reset\n") if call in self.drop else copied
-            self.code_sizes.append(Path(args[args.index("-f") + 1]).stat().st_size)  # also copied into the history file
+            code = Path(args[args.index("-f") + 1]).read_text(encoding="utf-8")
+            self.code_sizes.append(len(code.encode("utf-8")))
+            self.history.append(code)
             done = subprocess.run([sys.executable, args[args.index("-f") + 1]], capture_output=True, text=True,
                                   timeout=timeout_seconds, check=False)
         finally:
@@ -222,7 +227,8 @@ class LocalKernel:
                 self.running -= 1
         if call in self.drop:
             return CommandResult(1, "RuntimeError: Connection was lost\n")
-        self.printed.append(len(done.stdout + done.stderr))  # what the colab CLI would copy into its history file
+        self.printed.append(len(done.stdout + done.stderr))
+        self.history.append(done.stdout + done.stderr)
         return CommandResult(done.returncode, done.stdout + done.stderr)
 
 
@@ -237,6 +243,7 @@ def local(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> LocalKernel:
     monkeypatch.setattr(kernel.sessions, "session_status", lambda name: None)
     monkeypatch.setattr(jobs, "RUNS_DIR", str(tmp_path / "runs"))
     monkeypatch.setattr(jobs, "JOBS_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setattr(jobs, "COMMANDS_DIR", str(tmp_path / "commands"))
     monkeypatch.setattr(kernel, "DEFAULT_CWD", str(tmp_path))
     monkeypatch.setattr(jobs, "DEFAULT_CWD", str(tmp_path))
     monkeypatch.setattr(kernel, "FOLLOW_MAX_PAUSE", 0.2)

@@ -381,6 +381,31 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      tomli-w, `hf` hf-internal-testing/tiny-random-gpt2 `config.json`, `url` CPython v3.12.0 `LICENSE` (13,936
      bytes, sha256 checked) and one `run` line: 6 items done, VM 12 s, 25.6 s here; the second `setup` skipped the
      5 items (VM 0 s, 13.8 s here).
+     Review fixes 2026-12-04 22:41 (-03): over the kernel route the setup script goes to the VM as a file
+     (`kernel.upload_text`: a 0600 temporary file here, deleted also on failure, `colab upload` to
+     `/content/.schu-colab/commands/setup-<names>-<hex>.sh`, the folder made by the `jobs.remove` cell); the start
+     cell copies it to the job's `cmd` (`jobs.start_script(command_file=)`, the same bytes as over SSH, so a job
+     started over one route is still followed over the other) and deletes it on exit; files older than 24 h there
+     are deleted by the next kernel-route `setup`. The start cell no longer holds the script (it held it twice,
+     quoted twice more: about 427 KB of history per try for a 98 KB script). `run` and `job start` keep their
+     command in the cell: schu-colab's command log keeps that line on this computer on both routes anyway, and an
+     upload would add a few seconds per command; `AGENTS.md`, `setup --help` and `docs/recipes.md` say what is
+     and is not written to the colab CLI's history file. The size limit is now the real one, on both routes:
+     `SCRIPT_MAX` (100,000 bytes) is gone; `machine_setup.ssh_argument_bytes` measures the one argument that starts
+     the job over SSH (the script twice, quoted) against `jobs.ARG_MAX` = 131,072 (Linux `MAX_ARG_STRLEN`), about
+     64.7 KB of script; the error gives both sizes and says to split the recipe. Options must be spelled in full
+     (`cli._Parser` sets `allow_abbrev=False`), so a logged `--rout kernel` cannot exist and `without_route`,
+     `--json` dropping, `--id`/`--out`/`--minutes` lookups of the command log all see the one spelling (an old log
+     line with an abbreviation now fails `replay`'s parse check instead of passing). Tests: `tests/test_cli.py` 4
+     (abbreviations refused, words after `--` untouched), `tests/test_jobs.py` 1 (a start from a command file: same
+     `cmd`, file deleted, repeat needs no file, the 24 h cleanup), `tests/test_setup.py` 1 (the limit found by
+     search; real exec of `true` with the argument at the limit runs and one byte more fails with E2BIG; the
+     error text) and the kernel-route test extended (no cell or output holds the recipe's text, the uploaded file
+     and the local temporary file are gone). Whole run 906 passed in 62.6 s. Live on `sc-dev`: `setup sc-dev
+     --route kernel` of a one-`run`-line recipe echoing a made-up marker (13.2 s here): `grep -c` of the marker in
+     `~/.config/colab-cli/history/sc-dev.jsonl` 0 before and after; the VM path is there twice (the upload line and
+     the start cell); `/content/.schu-colab/commands/` empty afterwards; the job's `cmd` has the SHA-256 of the
+     local script plus newline; no temporary file left here.
   2. **`push` and `sync` without rsync.** The helper keeps a manifest on the local computer (size, modification
      time and SHA-1 per file of `git ls-files -co --exclude-standard`), uploads one tar.gz of the new and changed
      files with `colab upload`, unpacks it on the VM and removes there the files that left the list. A new session
@@ -425,6 +450,13 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      running anything, exit 1, with the warning, the error and `next: ... --from 2 --route auto`. The check's files
      are deleted on the VM (`/content/sc-live`, the `hf` download) and here; the markers of the check's items stay
      in `/content/.schu-colab/setup/` on `sc-dev`.
+     Review fixes 2026-12-04 22:41 (-03): a stop at a `serve`, `distill` or `benchmark` step that is the file's last
+     step says that nothing remains after it instead of naming `--from N+1`. The replay's wait for a `job start`
+     step follows the step's route: with `auto`, when Colab refuses the held SSH session with HTTP 403 during the
+     wait, `Reach.wait` reaches NAME again through `routes.open_session` (the kernel route) and waits there.
+     Saved files: see item 1 (options are spelled in full, so `without_route` sees every `--route`). Tests:
+     `tests/test_replay.py` 2 (the last-step text; a job step after a 403 that arrives between the replay's connect
+     and the step: the step and then the wait go over the kernel route, `ok: true`).
   4. **A leftover `colab exec` process on the local computer.** One hung `colab exec` call stayed alive for about
      50 minutes and one later cell hung while it lived (see Step 34 item 3). Every `colab exec` schu-colab starts
      gets a timeout and is killed when it passes it; `doctor NAME` lists `colab exec` processes of that session

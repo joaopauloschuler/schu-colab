@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import os
 import shlex
 import subprocess
 import time
@@ -205,6 +206,28 @@ def test_a_start_cut_before_its_runner_is_completed_by_its_repeat(tmp_path: Path
     third = _bash(script)  # one more repeat finds the pid and starts nothing
     assert third.returncode == 0 and third.stdout == again.stdout
     assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
+
+
+def test_a_start_from_a_command_file_writes_the_same_cmd_and_deletes_the_file(tmp_path: Path) -> None:
+    command = f"echo 'it''s' >> {tmp_path}/runs"
+    over_ssh = jobs.start_script("a", command, str(tmp_path / "jobs"), once="m1")
+    assert _bash(over_ssh).returncode == 0
+    upload = tmp_path / "commands" / "b.sh"
+    upload.parent.mkdir()
+    upload.write_text(f"{command}\n", encoding="utf-8")
+    from_file = jobs.start_script("b", command, str(tmp_path / "jobs"), once="m2", command_file=str(upload))
+    assert "it''s" not in from_file and "runs" not in from_file
+    started = _bash(from_file)
+    assert started.returncode == 0 and started.stdout.strip().isdigit() and not upload.exists()
+    assert (tmp_path / "jobs" / "b" / "cmd").read_bytes() == (tmp_path / "jobs" / "a" / "cmd").read_bytes()
+    assert _bash(from_file).stdout == started.stdout  # a repeated start cell needs the file no more
+    old = tmp_path / "commands" / "old.sh"
+    old.write_text("x", encoding="utf-8")
+    os.utime(old, (time.time() - 25 * 3600,) * 2)
+    fresh = tmp_path / "commands" / "fresh.sh"
+    fresh.write_text("x", encoding="utf-8")
+    assert _bash(jobs.commands_folder_script().replace(jobs.COMMANDS_DIR, str(tmp_path / "commands"))).returncode == 0
+    assert sorted(path.name for path in (tmp_path / "commands").iterdir()) == ["fresh.sh"]
 
 
 def test_a_runner_without_a_pid_is_a_failed_start(tmp_path: Path) -> None:
