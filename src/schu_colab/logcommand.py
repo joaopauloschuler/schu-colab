@@ -24,7 +24,7 @@ from schu_colab.sessions import check_name
 def _step(number: int, line: dict[str, Any]) -> dict[str, Any]:
     step = {"step": number, "time": line["time"], "command": line.get("command"), "argv": line.get("argv", []),
             "state": steplog.state(line), "ok": line.get("ok"), "seconds": line.get("seconds")}
-    for key in ("exit", "error", "interrupted", "job", "job_state", "job_exit", "train_steps"):
+    for key in ("exit", "error", "interrupted", "job", "job_state", "job_exit", "train_steps", "route"):
         if line.get(key) is not None:
             step[key] = line[key]
     return step
@@ -134,6 +134,8 @@ def _render(result: dict[str, Any]) -> str:
             extra += f"  ({job}{', exit ' + str(step['job_exit']) if step.get('job_exit') is not None else ''})"
         if "train_steps" in step:
             extra += f"  (took {step['train_steps']} steps)"
+        if step.get("route") == "kernel":
+            extra += "  (kernel route)"
         lines.append(f"  {step['step']:>3}  {step['state'].upper() if step['state'] != 'ok' else 'ok':<11} {took:>8}  "
                      f"schu-colab {shlex.join(step['argv'])}{extra}")
         for key in ("error", "interrupted"):

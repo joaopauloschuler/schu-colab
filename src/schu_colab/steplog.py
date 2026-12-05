@@ -11,7 +11,8 @@ so a command that was killed still has its first line. Line kinds (``kind``):
   (``vm_line``), written as soon as the job is started;
 - ``end`` (``of``): ``ok`` (null: interrupted, with ``interrupted`` saying how), ``seconds``, ``error``, ``exit``,
   ``job``, ``out``, ``vm_line`` (``run``: the remote line), ``target`` (``push``, ``sync``: the path written on the
-  VM), ``train_steps``; for ``new``, its ``run`` and ``machine``;
+  VM), ``train_steps``, ``route`` (``ssh`` or ``kernel``: how a command with ``--route`` reached the VM); for ``new``,
+  its ``run`` and ``machine``;
 - ``result`` (``of``): what ``log --save`` found later: ``job_state`` and ``job_exit`` of a detached job,
   ``train_steps``.
 
@@ -492,6 +493,8 @@ def finish(pending: Pending | None, result: dict[str, Any] | None, error: BaseEx
                 end["error"] = getattr(error, "message", None) or f"{type(error).__name__}: {error}"
         if "exit" in result:
             end["exit"] = result["exit"]
+        if result.get("route"):
+            end["route"] = result["route"]
         if line["kind"] == "new" and end["ok"]:
             end["run"] = current_run(line["name"])
             end["machine"] = {"gpu": args.gpu, "high_mem": bool(args.high_mem)}
@@ -515,15 +518,16 @@ def finish(pending: Pending | None, result: dict[str, Any] | None, error: BaseEx
         _warn(failure)
 
 
-def fetch_train_steps(name: str, out: str, started: float | None, ended: float | None) -> int | None:
-    """The ``steps`` of ``OUT/train.json`` on the session, when the file was written between ``started`` and
-    ``ended`` (VM epoch seconds, a 2 s margin) — that is, by that job; None when either time is unknown, the file
-    is from another time, or it cannot be read."""
+def fetch_train_steps(name: str, out: str, started: float | None, ended: float | None,
+                      session: Any = None) -> int | None:
+    """The ``steps`` of ``OUT/train.json`` on the session (``session``: an open one of either route, default SSH),
+    when the file was written between ``started`` and ``ended`` (VM epoch seconds, a 2 s margin) — that is, by that
+    job; None when either time is unknown, the file is from another time, or it cannot be read."""
     if started is None or ended is None:
         return None
     from schu_colab.ssh import Session
-    result = Session(name).run(["python3", "-c", TRAIN_STEPS, posixpath.join(out, "train.json")],
-                               timeout=FETCH_SECONDS)
+    result = (session or Session(name)).run(["python3", "-c", TRAIN_STEPS, posixpath.join(out, "train.json")],
+                                            timeout=FETCH_SECONDS, repeatable=True)
     if not result.ok or not result.stdout.strip():
         return None
     try:
@@ -539,9 +543,10 @@ def refresh(name: str, run: LogRun, numbers: set[int] | None = None) -> None:
     not logged (one call lists them) and the step counts of its time-budgeted ``distill train`` jobs that ended
     well, of the log steps ``numbers`` only when given; log what is found (``result`` lines) and fold it into
     ``run``. Nothing is asked when nothing is missing or when the run has ended; a session that does not answer
-    leaves things as they are."""
+    leaves things as they are. The session is reached as ``run`` reaches it by default (the kernel route after an
+    SSH refusal with HTTP 403)."""
     from schu_colab import jobs
-    from schu_colab.ssh import Session
+    from schu_colab.routes import open_session
     chosen = [step for number, step in enumerate(run.steps, 1) if numbers is None or number in numbers]
     open_jobs = [step for step in chosen if step.get("job") and step["command"] in JOB_COMMANDS
                  and "exit" not in step and step.get("job_state") not in ("done", "lost")]
@@ -550,7 +555,8 @@ def refresh(name: str, run: LogRun, numbers: set[int] | None = None) -> None:
     if not (open_jobs or trains) or current_run(name) != run.key:
         return
     try:
-        listed = {job.id: job for job in jobs.jobs(Session(name))}
+        session = open_session(name, None)
+        listed = {job.id: job for job in jobs.jobs(session)}
         for step in {step["id"]: step for step in [*open_jobs, *trains]}.values():
             job = listed.get(step["job"])
             found: dict[str, Any] = {}
@@ -558,7 +564,7 @@ def refresh(name: str, run: LogRun, numbers: set[int] | None = None) -> None:
                 found.update(job_state=job.state, job_exit=job.exit_code)
             if step in trains and job is not None and job.state == "done" and job.exit_code == 0:
                 out = step.get("out") or out_of(step["argv"])
-                steps = fetch_train_steps(name, out, job.started, job.ended) if out else None
+                steps = fetch_train_steps(name, out, job.started, job.ended, session) if out else None
                 if steps is not None:
                     found["train_steps"] = steps
             if job is not None and job.state == "running":

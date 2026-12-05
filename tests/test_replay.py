@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from schu_colab import cli, jobs, replayfile, sessions, steplog
+from schu_colab.errors import SchuColabError
 from schu_colab.jobs import JobStatus
 from schu_colab.sessions import SessionInfo
 from schu_colab.ssh import Result
@@ -237,3 +238,73 @@ def test_training_folders_with_checkpoints_and_ended_services_are_refused_in_one
     vm["checked"], vm["checks"] = "ckpt\t/content/o\n", []
     assert cli.main(["replay", str(resumed), "s2", "--dry-run"]) == 0  # --resume continues them
     assert vm["checks"] == []
+
+
+@pytest.fixture
+def refused(vm: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Colab refuses SSH to ``s2`` with HTTP 403 (counted in ``connects``); the kernel route's ``run`` and its listing
+    check are faked (``ran`` gets ``("kernel", command)``)."""
+    from schu_colab import kernel, ssh
+    vm["connects"] = 0
+
+    def connect(self: Any) -> None:
+        vm["connects"] += 1
+        raise SchuColabError("Colab refuses SSH with HTTP 403", "x", kind=ssh.REFUSED_403)
+
+    def run(self: Any, command: Any, cwd: Any = None, timeout: Any = None, echo: bool = False,
+            repeatable: bool = False) -> Result:
+        vm["ran"].append(("kernel", command))
+        return Result(0, "", "", 0.1)
+
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", connect)
+    monkeypatch.setattr(kernel.KernelSession, "prepare", lambda self: None)
+    monkeypatch.setattr(kernel.KernelSession, "run", run)
+    return vm
+
+
+def test_after_a_403_every_step_with_a_kernel_route_gets_it_and_serve_stops_the_replay(
+        refused: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write(tmp_path, [{"command": ["run", "{name}", "--route", "ssh", "--", "echo", "one"]},
+                             {"command": ["job", "start", "{name}", "--", "sleep 1"]},
+                             {"command": ["serve", "{name}", "--port", "80", "--", "srv"]},
+                             {"command": _run("echo", "never")}])
+    assert cli.main(["replay", str(path), "s2"]) == 1
+    captured = capsys.readouterr()
+    assert refused["connects"] == 1  # the replay tries SSH once; the steps are told the route
+    assert "route: kernel (colab exec) to s2: Colab refuses SSH with HTTP 403" in captured.err
+    assert "warning: step 3 (serve) has no kernel route (it needs SSH for a port forward), and this replay reaches " \
+           "s2 over the kernel route (Colab refuses SSH with HTTP 403): the replay stops there" in captured.out
+    assert "step 1/4: schu-colab run s2 --route kernel -- echo one" in captured.out
+    assert "step 2/4: schu-colab job start s2 --route kernel -- 'sleep 1'" in captured.out
+    assert "step 3/4" not in captured.out and refused["ran"] == [("kernel", ["echo", "one"])]
+    assert refused["waited"] == ["j1"]
+    assert "Replay from step 3 on a day Colab allows SSH, or skip it with --from 4" in captured.out
+    assert f"next: schu-colab replay {path} s2 --from 3 --route auto" in captured.out
+    logged = steplog.merged(steplog.read_lines("s2"))
+    assert [step["argv"] for step in logged] == [["run", "s2", "--route", "kernel", "--", "echo", "one"],
+                                                 ["job", "start", "s2", "--route", "kernel", "--", "sleep 1"]]
+    assert [step.get("route") for step in logged] == ["kernel", "kernel"]
+
+
+def test_the_replay_route_replaces_a_recorded_one_and_kernel_is_known_before_any_step(
+        refused: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _write(tmp_path, [{"command": ["run", "{name}", "--route=kernel", "--", "a"]},
+                             {"command": ["benchmark", "{name}", "--", "--model", "m"]}])
+    assert cli.main(["replay", str(path), "s2", "--dry-run", "--route", "kernel", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["route"] == "kernel" and result["steps"][0]["argv"] == ["run", "s2", "--route", "kernel", "--", "a"]
+    assert "step 2 (benchmark) has no kernel route (it needs SSH for rsync of its shipped scripts)" in \
+           result["warnings"][0] and "--route kernel or SCHU_COLAB_ROUTE=kernel" in result["warnings"][0]
+    assert refused["connects"] == 0 and refused["ran"] == []
+    assert cli.main(["replay", str(path), "s2", "--dry-run", "--json"]) == 0  # auto: the recorded route goes
+    result = json.loads(capsys.readouterr().out)
+    assert result["route"] == "auto" and result["steps"][0]["argv"] == ["run", "s2", "--", "a"]
+    assert refused["connects"] == 0 and result["warnings"] == []  # a dry run asks nothing it does not need
+
+
+def test_with_route_and_without_route_touch_only_the_words_before_the_command() -> None:
+    from schu_colab import replay
+    argv = ["run", "s2", "--route", "ssh", "--", "x", "--route", "y"]
+    assert replayfile.without_route(argv) == ["run", "s2", "--", "x", "--route", "y"]
+    assert replay.with_route(argv, "kernel") == ["run", "s2", "--route", "kernel", "--", "x", "--route", "y"]
+    assert replay.with_route(["push", "s2", "a", "--route=kernel"], "auto") == ["push", "s2", "a"]

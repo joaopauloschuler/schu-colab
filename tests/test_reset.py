@@ -511,8 +511,8 @@ def test_the_403_error_says_reset_does_not_help_and_names_the_kernel_route(here:
         ssh.Session("sc3", say=lambda line: None).run("true")
     assert error.value.kind == ssh.REFUSED_403
     assert "HTTP 403" in error.value.message and "`schu-colab ssh sc3 --reset` does not help" in error.value.message
-    assert "`run`, `job`, `push`, `pull` and `sync` reach sc3 without SSH" in error.value.message
-    assert "setup, serve, forward, replay and the ssh login need SSH" in error.value.message
+    assert "`run`, `job`, `push`, `pull`, `sync`, `setup` and `replay` reach sc3 without SSH" in error.value.message
+    assert "serve, forward, distill, benchmark and the ssh login need SSH" in error.value.message
     assert error.value.next_command == "schu-colab run sc3 --route kernel -- COMMAND..."
     check = ssh.check_connection("sc3")
     assert not check.ok and check.fix == "schu-colab run sc3 --route kernel -- COMMAND..."

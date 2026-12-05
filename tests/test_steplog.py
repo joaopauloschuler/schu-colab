@@ -385,6 +385,7 @@ def test_save_reads_job_states_and_step_counts_while_the_run_lasts(fake_vm: dict
                                                                               ended=2.0)]
 
     monkeypatch.setattr("schu_colab.jobs.jobs", listed)
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     monkeypatch.setattr("schu_colab.ssh.Session.run", lambda self, command, **kwargs: Result(
         0, json.dumps({"steps": 77, "mtime": 98.5}) + "\n", "", 0.1))
     target = tmp_path / "run.yaml"
@@ -549,6 +550,7 @@ def test_refresh_asks_only_about_the_chosen_steps(monkeypatch: pytest.MonkeyPatc
     run = steplog.LogRun(1, "k", "k", None, None, [train, _line(["run", "s1", "--", "a"], 1, id="r")])
     asked: list[str] = []
     monkeypatch.setattr(steplog, "current_run", lambda name: "k")
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     monkeypatch.setattr("schu_colab.jobs.jobs", lambda session: asked.append(session.name) or [])
     steplog.refresh("s1", run, {2})
     assert asked == []
@@ -595,3 +597,25 @@ def test_log_lists_sessions_and_runs_and_saves_with_care(remote: list[Any], tmp_
     assert cli.main(["log", "s1", "--run", "2"]) == 2
     assert cli.main(["log", "nobody"]) == 2
     assert [step["command"] for step in _steps()] == ["run"]  # log itself is not logged
+
+
+def test_a_step_over_the_kernel_route_is_logged_with_its_route_and_saved_without_it(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from schu_colab import kernel
+    monkeypatch.setattr(kernel.KernelSession, "prepare", lambda self: None)
+    monkeypatch.setattr(kernel.KernelSession, "run", lambda self, command, cwd=None, timeout=None, echo=False,
+                        repeatable=False: Result(0, "", "", 0.1))
+    assert cli.main(["run", "s1", "--route", "kernel", "--", "echo", "hi"]) == 0
+    [step] = _steps()
+    assert step["route"] == "kernel" and step["vm_line"] == "cd /content || exit 3; echo hi"
+    capsys.readouterr()
+    assert cli.main(["log", "s1"]) == 0
+    assert "schu-colab run s1 --route kernel -- echo hi  (kernel route)" in capsys.readouterr().out
+    for name in ("r.yaml", "r.sh", "r.py"):
+        assert cli.main(["log", "s1", "--save", str(tmp_path / name)]) == 0
+    assert yaml.safe_load((tmp_path / "r.yaml").read_text(encoding="utf-8"))["steps"][0]["command"] == \
+        ["run", "{name}", "--", "echo", "hi"]
+    shell = (tmp_path / "r.sh").read_text(encoding="utf-8")
+    assert 'schu-colab run "$name" -- echo hi\n' in shell and "--route" not in shell.split("set -euo")[1]
+    assert "(SCHU_COLAB_ROUTE, else auto: SSH, and colab exec when Colab refuses SSH with HTTP 403)" in shell
+    assert "cd /content || exit 3; echo hi" in (tmp_path / "r.py").read_text(encoding="utf-8")

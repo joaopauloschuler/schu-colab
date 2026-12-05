@@ -13,7 +13,9 @@ The YAML file::
       replay_with:                            # substitutions in the words after `--` (optional)
       - {replace: [--minutes, '1'], with: [--steps, '342']}
 
-A word of the recorded command that is literally ``{name}`` (or ``{{name}}`` ...) is saved with one more pair of
+A saved command leaves out ``--json`` and ``--route`` (how a step reached the VM, not what it did): a replay
+chooses the route of its own (``replay --route``), and the shell file's steps take ``$SCHU_COLAB_ROUTE``, else
+``auto``. A word of the recorded command that is literally ``{name}`` (or ``{{name}}`` ...) is saved with one more pair of
 braces, and a replay takes one pair off, so only the session name's slot becomes the session. The shell file runs
 the same commands with ``bash FILE NAME``, without the checks of ``replay``.
 """
@@ -120,14 +122,28 @@ def _braced(word: str) -> bool:
     return match is not None and len(match.group(1)) == len(match.group(2))
 
 
+def without_route(argv: list[str]) -> list[str]:
+    """``argv`` without its ``--route ROUTE`` (or ``--route=ROUTE``) before ``--``."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    kept, index = [], 0
+    while index < end:
+        if argv[index] == "--route":
+            index += 2
+            continue
+        if not argv[index].startswith("--route="):
+            kept.append(argv[index])
+        index += 1
+    return kept + argv[end:]
+
+
 def saved_command(line: dict[str, Any]) -> list[str]:
     """A logged argument list with the session name as :data:`PLACEHOLDER` (other ``{name}`` words get one more pair
-    of braces) and ``--json`` (output only) left out."""
+    of braces), and ``--json`` (output only) and ``--route`` (:func:`without_route`) left out."""
     argv = ["{" + word + "}" if _braced(word) else word for word in line["argv"]]
     if isinstance(line.get("name_at"), int) and 0 <= line["name_at"] < len(argv):
         argv[line["name_at"]] = PLACEHOLDER
     end = argv.index("--") if "--" in argv else len(argv)
-    return [word for word in argv[:end] if word != "--json"] + argv[end:]
+    return without_route([word for word in argv[:end] if word != "--json"] + argv[end:])
 
 
 def select(run: LogRun, failed: bool = False, kills: bool = False, numbers: set[int] | None = None
@@ -307,6 +323,8 @@ def dump_shell(document: ReplayFile) -> str:
              f"{machine_text(document.machine)}), schu-colab {source}",
              f"# Usage: bash FILE NAME   (the session NAME must exist: {new_command('NAME', document.machine)})",
              f"# {SECRETS_NOTICE[0].upper()}{SECRETS_NOTICE[1:]}. No checks: `schu-colab replay` checks files and hardware.",
+             "# Each step reaches NAME as schu-colab does by default (SCHU_COLAB_ROUTE, else auto: SSH, and colab exec "
+             "when Colab refuses SSH with HTTP 403); serve, distill and benchmark need SSH.",
              "set -euo pipefail",
              'name=${1:?usage: bash FILE NAME}', ""]
     for number, step in enumerate(document.steps, 1):

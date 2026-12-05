@@ -450,10 +450,11 @@ def open_error(name: str, code: int, ssh_output: str, proxy_output: str) -> Schu
     if FORBIDDEN in proxy_output + ssh_output:
         return SchuColabError(
             f"cannot open an SSH connection to {name}: Colab refuses it with HTTP 403 ({reason}). "
-            f"`schu-colab ssh {name} --reset` does not help (it is for HTTP 429). `run`, `job`, `push`, `pull` and "
-            f"`sync` reach {name} without SSH, through `colab exec`, `colab upload` and `colab download` (the kernel "
-            "route): they take it by themselves after this refusal, or with --route kernel. setup, serve, forward, "
-            "replay and the ssh login need SSH",
+            f"`schu-colab ssh {name} --reset` does not help (it is for HTTP 429). `run`, `job`, `push`, `pull`, "
+            f"`sync`, `setup` and `replay` reach {name} without SSH, through `colab exec`, `colab upload` and "
+            "`colab download` (the kernel route): they take it by themselves after this refusal, or with --route "
+            "kernel. serve, forward, distill, benchmark and the ssh login need SSH (a replay stops at a serve, "
+            "distill or benchmark step)",
             f"schu-colab run {name} --route kernel -- COMMAND...", kind=REFUSED_403)
     if not reason:
         reason = f"ssh exited with code {code} and printed no reason"

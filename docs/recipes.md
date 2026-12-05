@@ -144,6 +144,13 @@ is `# text` is labelled by that text in the log.
   script began); the last line is `SETUP DONE in Ns` or `SETUP FAILED in Ns (N failed)`. `setup`
   prints these lines as they come (`job logs --from`) and ends with a table of each item's start
   offset, seconds and state. A failed setup exits 1 and shows the last 15 log lines.
+- The route: over SSH, or through `colab exec` when Colab refuses SSH with HTTP 403 or with
+  `--route kernel` (`SCHU_COLAB_ROUTE` sets the default). Both routes run the same script as the same
+  job with the same markers, so a setup cut over one route goes on over the other. Over the kernel
+  route one short cell starts the job and short cells read its log (a pause of 1 s growing to 10 s
+  while the log does not grow), so an item may run for hours; the job runs with the kernel's
+  environment rather than an SSH login's. stderr says `route: kernel`, the summary line names the
+  route, and `--json` has `route`.
 
 ### Markers and reruns
 

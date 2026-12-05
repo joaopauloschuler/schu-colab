@@ -350,8 +350,8 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      shows a `warning:` line while the last round was one (`--json`: `held`); the keepalive never breaks the lock
      or signals the holder. Any other round kind or another holder starts the count again. Tests: see Step 35
      item 4.
-- [~] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Items 2 (Part B) and 4 (Part C) done;
-  items 1 and 3 open. Gaps of schu-colab that the neural-api
+- [x] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Items 2 (Part B), 4 (Part C), 1 and 3
+  (Part D) done. Gaps of schu-colab that the neural-api
   conversation of 2026-12-03 and 2026-12-04 worked around on the Colab sessions `qg-l4b` and `qg-l4c`; none is
   built. Four items:
   1. **`setup` over the kernel route.** `setup` runs its recipe steps over SSH, so with the 403 of Step 34 it
@@ -360,6 +360,27 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      and `hf download` of `Qwen/Qwen3.5-0.8B` and `Qwen/Qwen3.5-4B` into `/content/models/` on the VM. On `qg-l4c`
      SSH was not tried, so whether the 403 still held on 2026-12-04 is unknown. `setup` takes the fallback of
      Step 34 item 1 for the `apt`, `pip`, `git`, `hf`, `url` and `run` steps, each as a detached job with its log.
+     Done 2026-12-04 22:19 (-03), Part D: `setup NAME ... --route auto|ssh|kernel` (and `SCHU_COLAB_ROUTE`), the
+     `auto` fallback as `run` has it (`routes.open_session`). Over SSH nothing changed: one bash script
+     (`setupscript.setup_script`, at most 100,000 bytes) runs as one detached job `setup-<recipe names>` in
+     `/content` (an ended job of that id removed first, a running one with the same script followed); `hf` and
+     then `url` downloads run in a background subshell beside `apt`, `pip` and `git`, then the `run` lines; each item
+     writes `### HH:MM:SS +Ns ...` lines and a marker in `/content/.schu-colab/setup/`; the summary table and, on a
+     failure, exit 1, the last 15 log lines and `next: schu-colab job logs NAME setup-...`. Over the kernel route the
+     same script runs as the same job with the same markers (`jobs.remove`/`jobs.start`/`jobs.status` through
+     `KernelSession`, so the start is one repeatable cell with the `once` mark), and `kernel.follow` reads its log
+     (short cells, pause 1 s growing to 10 s while the log is quiet) and prints the `###` lines as they come; no cell
+     lasts as long as an item. Not one job per item as this item proposed: one job keeps the SSH route's layout,
+     timing and markers, so a setup cut over one route goes on over the other (a test runs it). The summary line
+     says `over SSH` or `over the kernel route (colab exec)`; `--json` has `route`. The job runs with the kernel's
+     environment (the live check found `hf`, `pip` and `apt-get` there as over SSH). Tests:
+     `tests/test_setup.py::test_setup_over_the_kernel_route_runs_the_job_and_shares_its_markers_with_the_ssh_route`
+     (the fake `colab exec` runs the job with fake `apt-get`/`pip`/`hf`: a failed `apt` item over the kernel route,
+     then the same script by local bash goes on from its markers, then a kernel-route run skips everything; 3.1 s).
+     Live on `sc-dev` (`--route kernel`; SSH still refused with HTTP 403 at 22:16 -03): a recipe of `apt` jq, `pip`
+     tomli-w, `hf` hf-internal-testing/tiny-random-gpt2 `config.json`, `url` CPython v3.12.0 `LICENSE` (13,936
+     bytes, sha256 checked) and one `run` line: 6 items done, VM 12 s, 25.6 s here; the second `setup` skipped the
+     5 items (VM 0 s, 13.8 s here).
   2. **`push` and `sync` without rsync.** The helper keeps a manifest on the local computer (size, modification
      time and SHA-1 per file of `git ls-files -co --exclude-standard`), uploads one tar.gz of the new and changed
      files with `colab upload`, unpacks it on the VM and removes there the files that left the list. A new session
@@ -373,6 +394,37 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      Unpack review fixes 2026-12-04 21:23 (-03): see the note under Step 34 item 1.
   3. **`replay` over the kernel route.** After Colab ended `qg-l4b`, creating `qg-l4c`, the setup and the push
      were repeated by hand (about 20 minutes). `replay` runs a saved run over SSH today.
+     Done 2026-12-04 22:19 (-03), Part D: `replay FILE NAME --route auto|ssh|kernel` (and `SCHU_COLAB_ROUTE`).
+     The replay reaches NAME once, before its first step (`replay.Reach`; `auto` tries SSH once and takes the kernel
+     route after a 403), and uses that session for its checks and job waits. Every step that takes `--route`
+     (`setup`, `run`, `job start`, `push`, `sync`) gets `--route kernel` once the replay reaches NAME over the kernel
+     route, else the replay's `--route` (none for `auto`); a `--route` recorded in the file is replaced
+     (`replay.with_route`). `serve`, `distill` and `benchmark` have no kernel route (`serve` is built on the SSH
+     session and its forwards; `distill` and `benchmark` copy their shipped scripts with rsync): over the kernel
+     route each is a warning before the first step and stops the replay when reached, `ok: false`, with
+     `next: schu-colab replay FILE NAME --from N --route auto` and the text naming `--from N+1` to skip it. The
+     command log: the end line of a command with `--route` records `route` (`ssh` or `kernel`); `log NAME` shows
+     `(kernel route)` and `--json` has `route`; `log --save` reaches the session with `auto` (it was SSH only), so
+     the job states are read after a 403 too. Saved files leave `--route` out, as `--json`
+     (`replayfile.without_route`): a replay chooses the route itself; a saved `.sh` calls `schu-colab` per step, so
+     each step takes `SCHU_COLAB_ROUTE`, else `auto`, and goes through `colab exec` by itself when SSH is refused
+     (its header says so; a `serve`, `distill` or `benchmark` step fails there with the 403 error and `set -e`
+     stops the script); a `.py` runs inside the VM and needs neither route. The 403 text (`ssh.open_error`),
+     `AGENTS.md`, `README.md`, `docs/recipes.md`, `docs/replay.md` updated. Tests: `tests/test_replay.py` 3 new
+     (after a 403: one SSH try, `--route kernel` given to `run` and `job start`, the stop at `serve` with its
+     `next:`; `--route kernel` known before any step in a dry run, a recorded `--route` replaced or dropped;
+     `with_route`/`without_route`), `tests/test_steplog.py` 1 new (a kernel-route `run` logged with `route`, shown
+     as `(kernel route)`, saved as `.yaml`, `.sh`, `.py` without `--route`); fakes updated in
+     `tests/test_setup.py`, `tests/test_steplog.py`, `tests/test_reset.py`. Whole run 898 passed in 80.0 s, against
+     893 in 82.9 s for `8abe3cd` measured right after on the same computer (load 1.1). Live on `sc-dev`: `log sc-dev
+     --save` of log steps 47 and 49 (a `setup --route kernel` and a `run --route kernel`) to `.yaml`, `.sh` and
+     `.py` (the files hold no `--route`); `replay run.yaml sc-dev --route kernel` ran both steps with `--route
+     kernel` (setup skipped its 5 items; 38.6 s); `replay run.yaml sc-dev` (auto) said `Colab refuses SSH with HTTP
+     403` once and ran both the same way (49.7 s); `bash run.sh sc-dev` took the kernel route by itself in both
+     steps (24.9 s); a copy with a `serve` step, `replay ... --route kernel --from 2`, stopped at it before
+     running anything, exit 1, with the warning, the error and `next: ... --from 2 --route auto`. The check's files
+     are deleted on the VM (`/content/sc-live`, the `hf` download) and here; the markers of the check's items stay
+     in `/content/.schu-colab/setup/` on `sc-dev`.
   4. **A leftover `colab exec` process on the local computer.** One hung `colab exec` call stayed alive for about
      50 minutes and one later cell hung while it lived (see Step 34 item 3). Every `colab exec` schu-colab starts
      gets a timeout and is killed when it passes it; `doctor NAME` lists `colab exec` processes of that session

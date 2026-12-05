@@ -676,6 +676,7 @@ def test_parse_timings() -> None:
 
 class _FakeSession:
     name = "sc7"
+    route = "ssh"
 
     def __init__(self) -> None:
         self.notes: list[str] = []
@@ -701,6 +702,7 @@ def fake_jobs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(jobs, "start", lambda session, script, cwd, job_id: seen.update(script=script, id=job_id))
     monkeypatch.setattr(jobs, "follow", follow)
     monkeypatch.setattr(jobs, "status", lambda session, job_id: JobStatus(job_id, "done", seen["exit"]))
+    monkeypatch.setattr("schu_colab.ssh.Session.connect", lambda self: None)  # SSH opens
     return seen
 
 
@@ -725,7 +727,7 @@ def test_setup_command_text_and_failure(fake_jobs: dict[str, Any], tmp_path: Pat
     assert cli.main(["setup", "sc7", "--preset", "gpu-webgl", str(tmp_path / "t.yaml")]) == 0
     out = capsys.readouterr().out
     assert out.startswith("### 10:00:00 +0s start apt ffmpeg\n")
-    assert "setup-gpu-webgl-t on sc7: done; 1 done, 0 skipped" in out and "+0         4s  done     apt ffmpeg" in out
+    assert "setup-gpu-webgl-t on sc7 over SSH: done; 1 done, 0 skipped" in out and "+0         4s  done     apt ffmpeg" in out
     fake_jobs.update(exit=1, log="### 10:00:00 +0s start apt ffmpeg\nE: no package\n"
                                  "### 10:00:01 +1s FAILED apt ffmpeg in 1s (exit 100)\n")
     assert cli.main(["--json", "setup", "sc7", str(tmp_path / "t.yaml"), "--only", "apt"]) == 1
@@ -733,6 +735,47 @@ def test_setup_command_text_and_failure(fake_jobs: dict[str, Any], tmp_path: Pat
     assert document["ok"] is False and document["counts"]["failed"] == 1 and "E: no package" in document["tail"]
     assert cli.main(["setup", "sc7", str(tmp_path / "t.yaml")]) == 1
     assert "next: schu-colab job logs sc7 setup-t" in capsys.readouterr().out
+
+
+def test_setup_over_the_kernel_route_runs_the_job_and_shares_its_markers_with_the_ssh_route(
+        vm: dict[str, Path], local: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from schu_colab import kernel
+    root = vm["root"]
+    real = setupscript.setup_script
+    monkeypatch.setattr(setupscript, "setup_script", lambda recipes, only=(), force=False: real(
+        recipes, only, force, str(root / "markers"), str(root / "hf"), f"file://{vm['api']}"))
+    monkeypatch.setattr(kernel, "FOLLOW_PAUSE", 0.05)
+    monkeypatch.setattr(jobs, "KERNEL_BACKLOG_PAUSE", 0.0)
+    monkeypatch.setenv("PATH", f"{vm['bin']}:{os.environ['PATH']}")
+    apt = vm["bin"] / "apt-get"  # fails while the file apt-fails exists
+    apt.write_text(FAKE.format(log=vm["log"], body=f"[ ! -e {root / 'apt-fails'} ]"), encoding="utf-8")
+    (root / "apt-fails").touch()
+    recipe = root / "k.yaml"
+    recipe.write_text(json.dumps({"apt": ["ffmpeg"], "pip": ["numpy"], "run": ["echo ran >> ran.txt"],
+                                  "hf": [{"repo": "o/open", "file": "c.json", "dest": str(root / "models")}]}),
+                      encoding="utf-8")
+
+    assert cli.main(["setup", "sc7", "--route", "kernel", str(recipe)]) == 1  # apt fails: the run line is blocked
+    captured = capsys.readouterr()
+    assert "route: kernel (colab exec) to sc7" in captured.err
+    assert "setup-k on sc7 over the kernel route (colab exec): FAILED (exit 1); 3 done, 0 skipped, 1 failed, " \
+           "1 blocked" in captured.out
+    assert "### " in captured.out.splitlines()[0] and "next: schu-colab job logs sc7 setup-k" in captured.out
+    assert (root / "models" / "c.json").is_symlink() and not (root / "ran.txt").exists()
+    assert (Path(jobs.JOBS_DIR) / "setup-k" / "exit").read_text(encoding="utf-8").strip() == "1"
+
+    (root / "apt-fails").unlink()  # the SSH route runs the same script as the same job: it goes on from the markers
+    script = machine_setup.compile_script([load_recipe(recipe)])
+    over_ssh = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, cwd=root)
+    states = {item.what: item.state for item in setupscript.parse_timings(over_ssh.stdout)[0]}
+    assert states == {"hf tool": "done", "apt ffmpeg": "done", "pip numpy": "skipped",
+                      "hf o/open/c.json": "skipped", "run echo ran >> ran.txt": "done"}
+
+    assert cli.main(["--json", "setup", "sc7", str(recipe), "--route", "kernel"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["route"] == "kernel" and document["ok"] and document["counts"]["done"] == 1  # the hf tool check
+    assert document["counts"]["skipped"] == 4 and (root / "ran.txt").read_text(encoding="utf-8") == "ran\n"
+    assert local.overlaps == 0
 
 
 def test_a_clone_into_a_folder_that_already_holds_files(vm: dict[str, Path]) -> None:

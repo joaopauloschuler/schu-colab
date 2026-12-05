@@ -61,7 +61,7 @@ schu-colab cost gpu1
 | `serve NAME --port PORT -- COMMAND` | starts a server as a job and waits until its port answers |
 | `services NAME` | lists the servers started with `serve` |
 | `forward NAME PORT` | forwards a VM port to the local computer; `--cancel`; `forward NAME --list` |
-| `setup NAME [RECIPE.yaml ...] [--preset P]` | installs a machine from recipes and presets |
+| `setup NAME [RECIPE.yaml ...] [--preset P]` | installs a machine from recipes and presets (over SSH or `colab exec`) |
 | `presets [PRESET]` | describes the shipped presets |
 | `distill NAME SCRIPT -- ARGS` | prunes, trains and evaluates small language models |
 | `benchmark NAME -- ARGS` | scores language models on lm-evaluation-harness tasks |

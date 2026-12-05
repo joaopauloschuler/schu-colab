@@ -43,8 +43,8 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   the leftovers on the local computer, then reconnects. A `run`, `push`, `pull` or `sync` in flight starts its
   call again from the start; port forwards end; detached jobs and services keep running.
 - **SSH refused with "Forbidden (HTTP 403)"** (seen on new L4 and CPU sessions since 2026-12-03; cause
-  unknown): `ssh NAME --reset` does not help. `run`, `job`, `push`, `pull` and `sync` then go through
-  `colab exec`, `colab upload` and `colab download` by themselves (the kernel route; stderr says `route: kernel`,
+  unknown): `ssh NAME --reset` does not help. `run`, `job`, `push`, `pull`, `sync`, `setup` and `replay` then go
+  through `colab exec`, `colab upload` and `colab download` by themselves (the kernel route; stderr says `route: kernel`,
   `--json` has `route`); `--route kernel` (or
   `SCHU_COLAB_ROUTE=kernel`) picks it on purpose. A `run` there starts detached on the VM and its output
   (stdout and stderr together) arrives in pieces; after `--timeout` or Ctrl-C it goes on running there, and the
@@ -70,7 +70,12 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   under a temporary name and renamed, so a cut copy keeps the old file. `pull` refuses a VM folder without its
   owner's read and search bits (or a file without read); `next:` is the `chmod u+rX` to run there. Names are
   compared case-sensitively, so on a case-insensitive local file system (vfat, ntfs) the outside-symlink check
-  of `pull` can be fooled. `setup`, `serve`, `forward` and `replay` still need SSH.
+  of `pull` can be fooled. `setup` there runs the same job with the same markers (a setup cut over one route goes
+  on over the other); short cells read its log, so its `###` lines arrive late (the pause between reads grows to
+  10 s while the log is quiet). `replay` reaches NAME
+  once and gives its steps `--route kernel`; `serve`, `forward`, `distill` and `benchmark` still need SSH, and a
+  replay stops at such a step, naming `--from N`. `log NAME` marks steps that took the kernel route; saved files
+  leave `--route` out, and a saved `.sh` calls `schu-colab`, so its steps take the kernel route by themselves.
 
 ## Recipes
 
@@ -198,6 +203,8 @@ schu-colab replay exp.yaml gpu2                      # gpu2 must exist: replay n
 - A replay file is code: replay only files you trust; `--dry-run` lists the commands and the local files they read.
 - `replay` refuses a job `--id` the session already has unless `--new-ids`.
 - The first failing step stops the replay, which names `--from N` to go on.
+- `replay --route kernel` (or `auto`, the default, after an HTTP 403) gives every step that has a kernel route
+  `--route kernel`; it stops at a `serve`, `distill` or `benchmark` step.
 - `log gpu1 --save exp.py` writes a Python script that runs the steps inside any Colab VM without schu-colab
   (`python exp.py [--from N]` there, or a notebook cell); see docs/replay.md for what it cannot carry.
 - `--steps 3,7-9` saves only those steps, numbered as `log gpu1` lists them (such as one benchmark job and the
