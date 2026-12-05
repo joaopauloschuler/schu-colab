@@ -75,7 +75,7 @@ from schu_colab import files, kernel, packing
 from schu_colab.errors import GONE, SchuColabError, from_os_error
 from schu_colab.files import Checksum, Transfer
 from schu_colab.kernel import KernelSession
-from schu_colab.process import last_line
+from schu_colab.process import last_line, redact
 from schu_colab.ssh import Result
 
 #: Where a transfer's parts and plan wait on the VM (``ID.part-NNNN``, ``ID.plan.json.gz``).
@@ -440,7 +440,7 @@ def _download(session: KernelSession, transfer: str, work: Path, base: str, memb
         if result.exit == 124:
             running = True
             raise SchuColabError(f"packing {base} on {session.name} did not end in {PACK_SECONDS:g} s; its parts "
-                                 f"{XFER_DIR}/{transfer}.* stay there until it ends ({result.stderr.strip()})",
+                                 f"{XFER_DIR}/{transfer}.* stay there until it ends ({redact(result.stderr.strip())})",
                                  f"schu-colab run {session.name} --route kernel -- ls -la {XFER_DIR}")
         packed = _answer(session.name, f"packing {base}", result)
         paths = []

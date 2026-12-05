@@ -122,15 +122,24 @@ def _pump(stream: IO[bytes] | None, collected: list[str], echo: IO[str] | None) 
 
 #: The box-drawing characters the ``colab`` CLI (rich) draws around its messages.
 _BOX_CHARACTERS = "│╭╮╰╯─ \t"
-#: A ``token=VALUE`` pair (``colab-runtime-proxy-token=``, ``access_token=``, ...) as in a URL's query.
-_TOKEN = re.compile(r"(?i)([\w.-]*token=)[^\s&;'\"<>]+")
+#: A secret in program output, the part to keep in its one capturing group: an ``Authorization:`` header's scheme
+#: (``Bearer``, ``Basic``, ``token``); a key that ends in ``token`` (``colab-runtime-proxy-token``, ``access_token``,
+#: ``"token"``) with ``=``, ``:`` or URL-encoded ``%3D``; a quoted value up to its closing quote. ``max_new_tokens=`` and
+#: ``tokenizer=`` are no such key.
+_KEY = r"""[\w.-]*token["']?\s*(?::|=|%3d)\s*"""
+_SECRET = re.compile(rf"""(?ix)
+    ( \bauthorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+ ) [^\s"',;&]+
+  | ( {_KEY}" ) [^"\n]+
+  | ( {_KEY}' ) [^'\n]+
+  | ( {_KEY}(?:%22)? ) (?:(?!%2[26])[^\s&;'"<>,}}])+
+""")
 REDACTED = "REDACTED"
 
 
 def redact(text: str) -> str:
-    """``text`` with the value of every ``...token=VALUE`` pair replaced by :data:`REDACTED` (a failed ``colab
+    """``text`` with the value of every secret :data:`_SECRET` finds replaced by :data:`REDACTED` (a failed ``colab
     upload`` prints its whole URL, the runtime's proxy token included)."""
-    return _TOKEN.sub(rf"\1{REDACTED}", text)
+    return _SECRET.sub(lambda match: match.group(match.lastindex or 0) + REDACTED, text)
 
 
 def last_line(text: str) -> str:

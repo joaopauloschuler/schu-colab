@@ -29,7 +29,6 @@ SESSIONS_SECONDS = 90.0
 #: awaits is a leftover (:func:`schu_colab.localprocs.classify_session_calls`): every such call schu-colab starts is
 #: killed at its local time limit, at most :data:`schu_colab.localprocs.MAX_CALL_SECONDS`.
 LEFTOVER_SECONDS = localprocs.MAX_CALL_SECONDS + 100.0
-_SESSION_LINE = re.compile(r"\s*\[(?P<name>[^\]]+)\]\s")
 _VERSION = re.compile(r"Version:\s*(\S+)")
 
 
@@ -64,8 +63,13 @@ def check_signed_in() -> Check:
     result = run_command([path, "sessions"], SESSIONS_SECONDS)
     if not result.ok:
         return Check("signed in", False, f"`colab sessions` failed: {last_line(result.output)}", SIGN_IN_FIX)
-    count = sum(1 for line in result.output.splitlines()
-                if (match := _SESSION_LINE.match(line)) and match["name"] != "colab")
+    from schu_colab.sessions import EMPTY_LISTING, read_listing  # sessions imports this module
+
+    found = read_listing(result.output)
+    if found is None:
+        return Check("signed in", False, "`colab sessions` exited 0 but printed neither a session line nor "
+                     f"`{EMPTY_LISTING}`: {last_line(result.output) or 'no output'}", SIGN_IN_FIX)
+    count = len(found)
     return Check("signed in", True, f"`colab sessions` works ({count} session{'' if count == 1 else 's'} listed)")
 
 

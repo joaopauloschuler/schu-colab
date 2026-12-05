@@ -352,3 +352,24 @@ def test_the_wait_of_a_job_step_follows_the_route_of_its_step(vm: dict[str, Any]
     result = json.loads(capsys.readouterr().out)
     assert result["ok"] and routes_seen == ["start kernel", "ssh", "kernel"]
     assert steplog.merged(steplog.read_lines("s2"))[0]["route"] == "kernel"
+
+
+def test_a_session_that_ends_during_a_step_stops_the_replay_with_exit_69(vm: dict[str, Any], tmp_path: Path,
+                                                                         monkeypatch: pytest.MonkeyPatch,
+                                                                         capsys: pytest.CaptureFixture[str]) -> None:
+    from schu_colab import watch
+    from schu_colab.errors import GONE, GONE_EXIT
+
+    def ended(session: Any, job_id: str) -> JobStatus:
+        raise watch.ended_error("s2", watch.lost_files(f"/content/.schu-colab/jobs/{job_id}"))
+
+    monkeypatch.setattr(jobs, "wait", ended)
+    path = _write(tmp_path, [{"command": _run("echo", "a")}, {"command": ["job", "start", "{name}", "--", "sleep 9"]},
+                             {"command": _run("echo", "c")}])
+    assert cli.main(["replay", str(path), "s2", "--json"]) == GONE_EXIT
+    result = json.loads(capsys.readouterr().out)
+    assert result["ok"] is False and result["kind"] == GONE and result["next"] == "schu-colab cost s2"
+    assert result["error"].startswith("step 2 (job start) failed: the session s2 has ended")
+    assert [step["step"] for step in result["steps"]] == [1, 2]
+    assert cli.main(["replay", str(path), "s2"]) == GONE_EXIT
+    assert capsys.readouterr().out.rstrip().endswith("next: schu-colab cost s2")

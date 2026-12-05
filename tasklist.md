@@ -552,6 +552,19 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      list without a `stop` event; it does not prove the first-cell "appears to be lost" of a real end (`colab stop`
      also drops the colab CLI's record, so the wait saw "not found"; the unit tests cover "lost"), nor the SSH
      route live (SSH is refused with HTTP 403 on these sessions).
+     Review fixes 2026-12-04 23:37 (-03): exit 69 now means exactly "ended without `schu-colab stop`" (or not
+     reached: "lost" while still listed by name); a session `schu-colab stop` stopped or is stopping is kind
+     `stopped`, exit 2, `next: schu-colab new NAME --gpu HW`. A session whose machine (the ledger's endpoint) Colab
+     lists as `[?] ENDPOINT` has not ended: kind `listed-without-name`, exit 2, `next: schu-colab list`, no
+     `missing` line, its `seen` lines go on and `cost` counts it as running; the colab CLI 0.8.0 reaches a session
+     only by its local record (`colab stop`, `exec`, `url` look it up by name; `colab new` always assigns a new
+     machine; `unassign(endpoint)` exists only in its Python client), so the text sends the user to the Colab web
+     page (Runtime > Manage sessions). An exit-0 `colab sessions` with no session line and no `[colab] No active
+     sessions found on server.` cannot tell (kind `colab-sessions-failed`: the loops keep waiting; `new`, `stop`,
+     `list`, `status` stop with exit 2; `doctor` fails its "signed in" check). `replay` stops with exit 69 and
+     `next: schu-colab cost NAME` when a step ends that way. A poll that answered "no job" keeps that error. The
+     generic `' not found` mark is now the colab CLI's own `[colab] Session 'NAME' not found.`. Redaction covers
+     `Authorization:` schemes, keys ending in `token` with `=`, `:` or `%3D`, and quoted values.
   2. **A watch command.** One command (for example `watch NAME`) that blocks and exits when the session stops
      answering or leaves the list, for a caller that works through other tools. The agent ran
      `sleep 2700; schu-colab cost NAME` in the background three times in its place.
@@ -563,6 +576,9 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      endpoint it had at the start and ends with the error and exit 69 of item 1 (`--json`: that one document);
      exit 124 when `--timeout` passes while NAME still runs; `colab sessions` failing is said once and tolerated
      for 30 min. `AGENTS.md` (both copies) and `README.md` name it. Live: see item 1.
+     Review fixes 2026-12-04 23:37 (-03): a failing `colab sessions` at the start is tolerated as later (30 min);
+     `--every` and `--timeout` refuse a bare number (`--timeout 3600` was 60 hours); `job wait --timeout` keeps
+     seconds and its help says so.
   3. **Age and time left.** `status`, `list` and `cost` show the session's age and the hours left before the
      24-hour limit; `job start` and `new --reuse` warn when less than a stated margin is left. Confirm the limit
      per accelerator first (the owner named it for the L4).
@@ -585,6 +601,16 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      span. Live: `cost sc-gone` printed `2026-12-04 23:07 -> 2026-12-04 23:08 ended by Colab between 2026-12-04
      23:08 and 2026-12-04 23:08, counted to the first | 0.02 h`; `list` printed `sc-dev` and two `ended by Colab
      between ...` lines (`qg-l4b`, `sc-gone`); `sc-gone` is no longer listed.
+     Review fixes 2026-12-04 23:37 (-03): `missing` is written only when a second listing 5 s after the first
+     (`sessions.CONFIRM_PAUSE`) misses the session too, and a `seen` that follows a `missing` is always written (it
+     was skipped within 60 s of the last `seen`). `schu-colab stop` writes `stopping` before `colab stop`, then
+     `stop`, or `stop-failed` when the session is still listed or the stop is cut short; a run that is stopping gets
+     no `missing`, and another process names the stop. The checks made on every listing read
+     `ledger.current()`: an index beside the ledger (`ledger.jsonl.runs.json`, each name's latest run, the offset it
+     covers and hashes of the ledger's start and of the bytes before that offset), so a listing reads only the new
+     lines (synthetic 50 MB ledger: 2.6 to 16.8 s per listing before, 0.03 to 0.09 s after the first listing, which
+     builds the index). The label stays `ended by Colab`; `cost --help`, `list --help` and `AGENTS.md` say it
+     covers an end by `colab stop` or the Colab web page, and errors say "it ended without `schu-colab stop`".
   5. **Job logs kept on the local computer.** When a job ends, or at each `job wait` poll, copy the new part of
      its log to a folder on the local computer (off by default for large logs; a size limit), so a session that
      ends does not take the log with it.

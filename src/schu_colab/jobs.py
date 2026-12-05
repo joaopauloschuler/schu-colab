@@ -85,6 +85,8 @@ NOT_STARTED = 6
 #: The :class:`SchuColabError` kinds of a job that cannot end any more (see :func:`stuck`).
 LOST = "job-lost"
 NEVER_STARTED = "job-never-started"
+#: The kind of the error of a poll that answered that the session has no job of that id.
+NO_JOB = "no-job"
 #: The time limit of one snippet call (``kill`` waits up to 7 s on the VM).
 CALL_SECONDS = 60.0
 
@@ -447,7 +449,7 @@ def run_script(session: VmSession, script: str, what: str, cwd: str | None = Non
 
 
 def _gone(session: VmSession, job_id: str) -> SchuColabError:
-    return SchuColabError(f"no job {job_id} on {session.name}", f"schu-colab job list {session.name}")
+    return SchuColabError(f"no job {job_id} on {session.name}", f"schu-colab job list {session.name}", kind=NO_JOB)
 
 
 def start(session: VmSession, command: str | Sequence[str], cwd: str | None = None,
@@ -517,7 +519,7 @@ def follow(session: VmSession, job_id: str, offset: int = 0, out: Callable[[str]
         try:
             chunk = logs(session, job_id, offset)
         except SchuColabError as error:
-            presence.failed(error)
+            presence.failed(error, answered=error.kind == NO_JOB)
             continue
         presence.answered()
         if chunk.text and out is not None:
@@ -550,11 +552,11 @@ def wait(session: VmSession, job_id: str, timeout: float | None = None, sleep: C
     while True:
         try:
             job = status(session, job_id)
-            if job.state == "gone":  # no folder: on this machine, or on another one Colab now lists under the name
-                raise _gone(session, job_id)
         except SchuColabError as error:
             presence.failed(error, retry=deadline is None or clock() < deadline)
             continue
+        if job.state == "gone":  # no folder: on this machine, or on another one Colab now lists under the name
+            presence.failed(_gone(session, job_id), answered=True)
         presence.answered()
         if job.state == "lost":
             raise SchuColabError(f"job {job_id} on {session.name} ended without an exit code (its watcher was killed)",
@@ -731,10 +733,11 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     wait_parser = verb("wait", "wait for a job to end; exit with its exit code",
                        f"Poll job ID until it ends and exit with its exit code; exit {WAIT_TIMED_OUT} when "
                        "--timeout passes first (the job goes on; --json says timed_out); exit 69 when the session has "
-                       "ended (`colab sessions`, read once a minute and after a failed poll, no longer lists it; "
-                       "--json: kind gone). `logs --follow` ends the same way.")
+                       "ended without `schu-colab stop` (`colab sessions`, read once a minute and after a failed poll, "
+                       "no longer lists it; --json: kind gone). `logs --follow` ends the same way.")
     wait_parser.add_argument("id", metavar="ID")
-    wait_parser.add_argument("--timeout", type=float, metavar="SECONDS", help="stop waiting after this long")
+    wait_parser.add_argument("--timeout", type=float, metavar="SECONDS",
+                             help="stop waiting after this many seconds (a number of seconds: 3600 is one hour)")
     wait_parser.set_defaults(handler=_run_wait, render=_render_wait)
     kill_parser = verb("kill", "kill a job's whole process group",
                        "Send TERM to job ID's process group, KILL after 5 s; the exit code is recorded (143 or 137). "

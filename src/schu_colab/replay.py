@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from schu_colab import replayfile, routes, snapshots, steplog
-from schu_colab.errors import SchuColabError
+from schu_colab.errors import GONE, GONE_EXIT, SchuColabError
 from schu_colab.sessions import SessionInfo
 from schu_colab.ssh import DEFAULT_CWD, REFUSED_403
 
@@ -326,6 +326,13 @@ def replay(path: str, name: str, start: int = 1, dry_run: bool = False, json_out
                 job = reach.wait(outcome["id"])
                 outcome = {**outcome, **job.as_dict(), "ok": job.exit_code == 0, "exit": int(job.exit_code or 0)}
         except SchuColabError as error:
+            if error.kind == GONE:  # the session ended without `schu-colab stop`: no later step can run on it
+                entry.update(ok=False, seconds=round(time.monotonic() - began, 1),
+                             result={"ok": False, "error": error.message, "kind": GONE})
+                result.update(ok=False, steps=result["steps"][:result["steps"].index(entry) + 1],
+                              error=f"step {item.number} ({steplog.label(args)}) failed: {error.message}",
+                              next=error.next_command, kind=GONE, exit=GONE_EXIT, **error.details)
+                return result
             outcome = {"ok": False, "error": error.message}
         except (KeyboardInterrupt, cli.Terminated):
             job_id = steplog.LAST_JOB

@@ -65,9 +65,13 @@ LOCK_POLL = 0.2
 LOCK_NOTICE = 5.0
 #: The :class:`SchuColabError` kind raised when the lock is not free in time.
 BUSY = "kernel-busy"
-#: The marks of a ``colab`` call that found no session: ``colab exec`` got HTTP 404/401 from the VM ("appears to be
-#: lost", and the colab CLI drops its record of the session), or the colab CLI has no record of it ("not found").
-LOST_MARKS = ("appears to be lost", "' not found")
+def lost_marks(name: str) -> tuple[str, str]:
+    """What a ``colab`` call on session ``name`` prints when it found no session (colab 0.8.0): ``colab exec`` got
+    HTTP 404/401 from the VM ("appears to be lost", and the colab CLI drops its record of the session), or the colab
+    CLI has no record of it (``State.get_session``: "not found")."""
+    return f"[colab] Session '{name}' appears to be lost", f"[colab] Session '{name}' not found."
+
+
 #: How many calls one cell gets, and the pauses between them (seconds, here, without the lock).
 CELL_TRIES = 4
 RETRY_PAUSES = (4.0, 7.0, 10.0)
@@ -186,13 +190,16 @@ def run_session_call(args: list[str], seconds: float) -> CommandResult:
 
 def _raise_when_unlisted(name: str, sleep: Callable[[float], None]) -> None:
     """After a ``colab`` call on session ``name`` that failed: raise :func:`schu_colab.watch.ended_error` when
-    ``colab sessions`` no longer lists it (or lists another machine under its name); return when it does or cannot be
-    read (then the call is tried again as before)."""
+    ``colab sessions`` no longer lists it (or lists another machine under its name), :func:`schu_colab.watch.unnamed_error`
+    when it lists its machine without its name; return when it lists it or cannot be read (then the call is tried
+    again as before)."""
     state, found = watch.listing(name, sleep=sleep)
     if state == "missing":
         raise watch.ended_error(name)
     if state == "other":
         raise watch.ended_error(name, reason=f"Colab lists another machine under the name {name} ({found})")
+    if state == "unnamed":
+        raise watch.unnamed_error(name, *found.split(" ", 1))
 
 
 # -- one cell -----------------------------------------------------------------------------------------
@@ -244,7 +251,7 @@ def exec_cell(name: str, code: str, seconds: float, say: Say = _say_on_stderr,
             if answer is not None:
                 ledger.record_seen({name: ""})
                 return answer
-            if any(mark in result.output for mark in LOST_MARKS):
+            if any(mark in result.output for mark in lost_marks(name)):
                 raise watch.lost_or_unreachable(name, f"colab exec says: {last_line(result.output)}", sleep)
             reason = f"exit {result.returncode}: {last_line(result.output) or 'no output'}"
             _raise_when_unlisted(name, sleep)
@@ -276,7 +283,7 @@ def copy_file(name: str, verb: str, source: str, target: str, seconds: float = C
         if result.returncode == 0 and done in result.output:
             ledger.record_seen({name: ""})
             return
-        if f"Session '{name}' not found" in result.output:
+        if lost_marks(name)[1] in result.output:
             raise watch.lost_or_unreachable(name, f"colab {verb} says: {last_line(result.output)}", sleep)
         if "File or directory not found" in result.output:
             raise SchuColabError(f"colab {verb} of {source} to {target} on {name} found no such file or folder on "

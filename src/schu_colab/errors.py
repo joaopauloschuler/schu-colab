@@ -7,8 +7,9 @@ import os
 import shlex
 from typing import Any
 
-#: The kind of a :class:`SchuColabError` that says the Colab session has ended (Colab no longer lists it, or its
-#: kernel answers in the way that means it is lost); the CLI exits with :data:`GONE_EXIT` for it.
+#: The kind of a :class:`SchuColabError` that says the Colab session has ended without ``schu-colab stop`` (Colab no
+#: longer lists it, or its kernel answers in the way that means it is lost); the CLI exits with :data:`GONE_EXIT` for
+#: it. A session ``schu-colab stop`` stopped, and one Colab lists without its name, have kinds of their own (exit 2).
 GONE = "gone"
 #: The exit code of a command that ends because the Colab session has ended (``EX_UNAVAILABLE`` of sysexits.h);
 #: not 1 or 2 (a failed check, an error), not 124 (a timeout). A remote command can exit 69 too: ``--json`` has

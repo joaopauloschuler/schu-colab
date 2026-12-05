@@ -36,6 +36,12 @@ _NO_CAPACITY = re.compile(r"\b503\b|service unavailable|capacity", re.IGNORECASE
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SESSION_LINE = re.compile(r"\s*\[(?P<name>[^\]]+)\]\s+(?P<endpoint>[^\s|]+)\s*(?P<rest>.*)$")
 _FIELD = re.compile(r"\|\s*(?P<key>[^:|]+?)\s*:\s*(?P<value>[^|]*?)\s*(?=\||$)")
+#: The line ``colab sessions`` (colab 0.8.0, ``sessions_command``) prints when the account has no session.
+EMPTY_LISTING = "[colab] No active sessions found on server."
+#: The pause before ``colab sessions`` is read a second time to confirm that a session left the list.
+CONFIRM_PAUSE = 5.0
+#: The :class:`SchuColabError` kind of a ``colab sessions`` that failed or whose output cannot be read.
+LISTING_FAILED = "colab-sessions-failed"
 
 #: ``list`` shows a session Colab ended for this long after it was last seen.
 ENDED_LIST_HOURS = 24.0
@@ -104,6 +110,15 @@ def parse_sessions(text: str) -> list[SessionInfo]:
     return sessions
 
 
+def read_listing(text: str) -> list[SessionInfo] | None:
+    """The sessions in the output of a ``colab sessions`` that exited 0, or None when it cannot tell: no session line
+    and no :data:`EMPTY_LISTING` line."""
+    found = parse_sessions(text)
+    if found or EMPTY_LISTING in (line.strip() for line in text.splitlines()):
+        return found
+    return None
+
+
 def colab_program() -> str:
     """The full path of the colab CLI; raises :class:`SchuColabError` when it is not on PATH."""
     path = find_program("colab")
@@ -119,19 +134,54 @@ def check_name(name: str) -> None:
                              "schu-colab list")
 
 
-def list_sessions(note_missing: bool = True) -> list[SessionInfo]:
-    """Every session ``colab sessions`` lists (this only reads Colab). The ledger gets a ``seen`` line per listed
-    session and, with ``note_missing``, a ``missing`` line per session schu-colab created and never stopped that is not
-    listed (:func:`schu_colab.ledger.record_missing`)."""
+def _read_sessions() -> list[SessionInfo]:
+    """One ``colab sessions``: its sessions; the ledger gets a ``seen`` line per listed session, also for a session
+    schu-colab created whose machine is listed without its name. Raises :class:`SchuColabError` when it failed or
+    printed neither sessions nor :data:`EMPTY_LISTING`."""
     result = run_command([colab_program(), "sessions"], SESSIONS_SECONDS)
     if not result.ok:
-        raise SchuColabError(f"`colab sessions` failed: {last_line(result.output)}", "schu-colab doctor")
-    found = parse_sessions(result.output)
-    listed = {session.name: session.endpoint for session in found}
-    ledger.record_seen(listed)
-    if note_missing:
-        ledger.record_missing(listed)
+        raise SchuColabError(f"`colab sessions` failed: {last_line(result.output)}", "schu-colab doctor",
+                             kind=LISTING_FAILED)
+    found = read_listing(result.output)
+    if found is None:
+        raise SchuColabError("`colab sessions` exited 0 but printed neither a session line nor "
+                             f"`{EMPTY_LISTING}`, so which sessions Colab lists cannot be told: "
+                             f"{last_line(result.output) or 'no output'}", "schu-colab doctor", kind=LISTING_FAILED)
+    alive = {session.name: session.endpoint for session in found}
+    alive.update({name: endpoint for name, (endpoint, _) in
+                  ledger.listed_without_name((session.name, session.endpoint) for session in found).items()})
+    ledger.record_seen(alive)
     return found
+
+
+def _unlisted(found: list[SessionInfo]) -> list[ledger.Run]:
+    return ledger.unlisted({session.name: session.endpoint for session in found},
+                           (session.endpoint for session in found))
+
+
+def record_unlisted(first: list[SessionInfo], second: list[SessionInfo]) -> None:
+    """Write a ``missing`` line for each session schu-colab created and never stopped that neither of two listings
+    (``first``, then ``second`` :data:`CONFIRM_PAUSE` later) shows (:func:`schu_colab.ledger.unlisted`)."""
+    still = {run.name for run in _unlisted(second)}
+    ledger.record_missing(run for run in _unlisted(first) if run.name in still)
+
+
+def list_sessions(note_missing: bool = True, sleep: Callable[[float], None] | None = None) -> list[SessionInfo]:
+    """Every session ``colab sessions`` lists (this only reads Colab). The ledger gets a ``seen`` line per listed
+    session and, with ``note_missing``, when a session schu-colab created and never stopped is not listed,
+    ``colab sessions`` is read again :data:`CONFIRM_PAUSE` later and a ``missing`` line is written for each such session
+    that second listing does not show either (:func:`record_unlisted`; nothing when it fails). Returns the last
+    listing."""
+    found = _read_sessions()
+    if not note_missing or not _unlisted(found):
+        return found
+    (sleep or time.sleep)(CONFIRM_PAUSE)
+    try:
+        again = _read_sessions()
+    except SchuColabError:
+        return found
+    record_unlisted(found, again)
+    return again
 
 
 def _find(name: str, note_missing: bool = True) -> SessionInfo | None:
@@ -139,14 +189,20 @@ def _find(name: str, note_missing: bool = True) -> SessionInfo | None:
 
 
 def session_status(name: str) -> SessionInfo:
-    """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it: of kind
-    :data:`schu_colab.errors.GONE` (:func:`schu_colab.watch.ended_error`) when the ledger has it."""
-    from schu_colab.watch import ended_error  # watch imports this module
+    """The session called ``name``; raises :class:`SchuColabError` when Colab does not list it under that name: of
+    kind :data:`schu_colab.watch.UNNAMED` when Colab lists the machine the ledger has for it under another name (it may
+    still bill), else (:func:`schu_colab.watch.ended_error`) of kind :data:`schu_colab.errors.GONE` (ended without
+    ``schu-colab stop``) or :data:`schu_colab.watch.STOPPED` when the ledger has it."""
+    from schu_colab.watch import ended_error, unnamed_error  # watch imports this module
 
     check_name(name)
-    session = _find(name)
+    found = list_sessions()
+    session = next((session for session in found if session.name == name), None)
     if session is None:
-        if name in ledger.latest_runs(ledger.read()):
+        renamed = ledger.listed_without_name((session.name, session.endpoint) for session in found)
+        if name in renamed:
+            raise unnamed_error(name, *renamed[name])
+        if name in ledger.current():
             raise ended_error(name)
         raise SchuColabError(f"no session named {name!r}", "schu-colab list")
     return session
@@ -204,7 +260,12 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
         say(f"creating session {name} ({hardware}{', high-RAM' if high_mem else ''}), "
             f"try {attempt}/{NEW_ATTEMPTS} (8 s to 3 min)")
         result = run_command(args, NEW_SECONDS)
-        session = _find(name)
+        try:
+            session = _find(name)
+        except SchuColabError as error:
+            raise SchuColabError(f"`colab new` for {name!r} exited {result.returncode}, but whether it created the "
+                                 f"session cannot be told ({error.message}); if it did, the session bills from now and "
+                                 "the cost ledger has no record of its start", "schu-colab list") from error
         if session is not None:
             ledger.record_new(name, session.hardware, session.shape, session.endpoint)
             say(f"session {name} created ({session.hardware}, {session.shape}); billing has started")
@@ -234,7 +295,9 @@ def _new_result(session: SessionInfo, created: bool, wall: float, notes: list[st
 def stop_session(name: str) -> dict[str, Any]:
     """Stop exactly the session ``name`` (``colab stop -s NAME``) and confirm ``colab sessions`` no longer lists it.
 
-    Its keepalive and SSH master (if any) are ended first: they outlive the VM otherwise.
+    Its keepalive and SSH master (if any) are ended first: they outlive the VM otherwise. The ledger gets
+    ``stopping`` before ``colab stop`` (so a wait in another process that sees the session leave names this stop), then
+    ``stop``, or ``stop-failed`` when the session is still listed or the stop is cut short.
     """
     from schu_colab.keepalive import stop_keepalive  # keepalive and ssh import this module
     from schu_colab.ssh import end_master
@@ -247,8 +310,19 @@ def stop_session(name: str) -> dict[str, Any]:
         keepalive_stopped = False
     session = session_status(name)
     end_master(name)
-    result = run_command([colab_program(), "stop", "-s", name], STOP_SECONDS)
-    if _find(name, note_missing=False) is not None:
+    ledger.record_stopping(name)
+    try:
+        result = run_command([colab_program(), "stop", "-s", name], STOP_SECONDS)
+        still = _find(name, note_missing=False)
+    except SchuColabError as error:
+        ledger.record_stop_failed(name)
+        raise SchuColabError(f"`colab stop -s {name}` ran, but whether the session stopped cannot be told: "
+                             f"{error.message}", f"schu-colab stop {name}") from error
+    except BaseException:
+        ledger.record_stop_failed(name)
+        raise
+    if still is not None:
+        ledger.record_stop_failed(name)
         raise SchuColabError(f"session {name!r} is still listed after `colab stop`: {last_line(result.output)}",
                              f"schu-colab stop {name}")
     ledger.record_stop(name)
@@ -275,6 +349,9 @@ def format_session(session: dict[str, Any]) -> str:
         parts.append("unknown start")
     if session.get("keepalive"):
         parts.append("keepalive on")
+    if session.get("created_as"):
+        parts.append(f"created as {session['created_as']}; listed without its name, schu-colab cannot reach it "
+                     "(it may still bill)")
     return f"{'⚠ ' if session['gpu'] else '  '}{session['name']:<16} " + " | ".join(parts)
 
 
@@ -308,17 +385,20 @@ def _run_new(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def with_hours(listed: list[SessionInfo]) -> list[dict[str, Any]]:
-    """The sessions as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by schu-colab)
-    and ``keepalive`` (a keepalive process runs here for it)."""
+    """The sessions as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by schu-colab),
+    ``keepalive`` (a keepalive process runs here for it) and, for a session listed under another name than the one
+    schu-colab created it as (``?``), ``created_as``."""
     from schu_colab.costs import hours_so_far  # cost and keepalive import this module
     from schu_colab.keepalive import keepalive_running
 
     so_far = hours_so_far(listed)
     documents = []
     for session in listed:
-        hours, units = so_far.get(session.name, (None, None))
-        documents.append({**session.as_dict(), "hours": hours, "units": units,
-                          "keepalive": keepalive_running(session.name)})
+        created_as, hours, units = so_far.get(session.endpoint, (session.name, None, None))
+        document = {**session.as_dict(), "hours": hours, "units": units, "keepalive": keepalive_running(session.name)}
+        if created_as != session.name:
+            document["created_as"] = created_as
+        documents.append(document)
     return documents
 
 
@@ -352,12 +432,14 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                                     description="List every Colab session (only reads), then the sessions schu-colab "
                                                 "created and never stopped that Colab no longer lists and that were "
                                                 f"last seen within {ENDED_LIST_HOURS:g} h: 'ended by Colab between T1 "
-                                                "and T2' (T1 last seen answering, T2 first seen missing).")
+                                                "and T2' (T1 last seen answering, T2 first seen missing; it covers an end by "
+                                                "`colab stop` or the Colab web page too).")
     listing.set_defaults(handler=_run_list, render=_format_list)
     status = subparsers.add_parser("status", parents=[parent], help="show one session",
                                    description="Show the session NAME (only reads). When Colab no longer lists a "
                                                "session schu-colab created, it says when the session ended (as "
-                                               f"`list`) and exits {GONE_EXIT}.")
+                                               f"`list`) and exits {GONE_EXIT}; exit 2 when `schu-colab stop` "
+                                               "stopped it, or when Colab lists its machine without its name ([?]).")
     status.add_argument("name", metavar="NAME")
     status.set_defaults(handler=_run_status, render=lambda result: format_session(result["session"]))
     stop = subparsers.add_parser("stop", parents=[parent], help="stop the session NAME",

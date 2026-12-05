@@ -1,8 +1,8 @@
 """``schu-colab cost``: hours and compute units per session, from the ledger and ``colab sessions``.
 
 A session's hours run from its ``new`` event to its ``stop``, to now while ``colab sessions`` lists
-it, or (when Colab no longer lists it and schu-colab never stopped it: "ended by Colab between T1 and
-T2") to T1, the last time schu-colab saw it alive; T2 is the first time schu-colab saw it missing
+it (also as ``[?]`` on its machine), or (when Colab no longer lists it and schu-colab never stopped it: "ended by
+Colab between T1 and T2", which covers an end by ``colab stop`` or the Colab web page too) to T1, the last time schu-colab saw it alive; T2 is the first time schu-colab saw it missing
 (the ledger's ``missing`` event), so the true end, and its bill, lie between the two. Units are
 hours times :data:`schu_colab.sessions.COST_PER_HOUR`. A listed session with no ``new`` in the
 ledger has an unknown start; it gets no hours. The balance comes from ``colab usage``. This only
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
@@ -135,13 +136,22 @@ def _session_cost(run: ledger.Run, state: str, end: datetime, since: datetime | 
                        ledger.stamp(run.missing) if ended and run.missing else None)
 
 
-def match_listed(runs: list[ledger.Run], listed: list[sessions.SessionInfo]) -> dict[str, ledger.Run]:
-    """The open run (no ``stop``) of each listed session, by name; a listed session without one has an unknown start."""
+def match_listed(runs: Iterable[ledger.Run], listed: list[sessions.SessionInfo]) -> dict[str, ledger.Run]:
+    """The open run (no ``stop``) of each listed session, by its endpoint: matched by name on a machine that can be
+    the run's, or by the run's machine listed under another name (``[?]``: the colab CLI has dropped its record of
+    the session). A listed session without one has an unknown start."""
     latest: dict[str, ledger.Run] = {}
     for run in runs:
         latest[run.name] = run
-    return {info.name: latest[info.name] for info in listed
-            if info.name in latest and latest[info.name].stop is None and latest[info.name].same_vm(info.endpoint)}
+    by_endpoint = {run.endpoint: run for run in latest.values() if run.stop is None and run.endpoint}
+    found = {}
+    for info in listed:
+        run = latest.get(info.name)
+        if run is not None and run.stop is None and run.same_vm(info.endpoint):
+            found[info.endpoint] = run
+        elif info.endpoint in by_endpoint:
+            found[info.endpoint] = by_endpoint[info.endpoint]
+    return found
 
 
 def build_report(events: list[dict[str, Any]], listed: list[sessions.SessionInfo], now: datetime,
@@ -150,21 +160,24 @@ def build_report(events: list[dict[str, Any]], listed: list[sessions.SessionInfo
     """The :class:`CostReport` for ledger ``events`` and the sessions Colab lists now (pure; no calls)."""
     runs = ledger.runs(events)
     alive = match_listed(runs, listed)
+    running = {id(run) for run in alive.values()}
     costs: list[SessionCost] = []
     for run in runs:
         if name is not None and run.name != name:
             continue
         if run.stop is not None:
             state, end = STOPPED, run.stop
-        elif alive.get(run.name) is run:
+        elif id(run) in running:
             state, end = RUNNING, now
+        elif run.stopping is not None:  # a `schu-colab stop` that did not record its end, and Colab no longer lists it
+            state, end = STOPPED, run.stopping
         else:
             state, end = ENDED_BY_COLAB, run.last_alive
         if since is not None and end < since:
             continue
         costs.append(_session_cost(run, state, end, since))
     for info in listed:
-        if info.name not in alive and (name is None or info.name == name):
+        if info.endpoint not in alive and (name is None or info.name == name):
             per_hour, approximate = rate(info.hardware, info.shape)
             costs.append(SessionCost(info.name, info.hardware, info.shape, UNKNOWN_START, None, None, None,
                                      per_hour, None, approximate))
@@ -202,14 +215,16 @@ def recently_ended(listed: list[sessions.SessionInfo], now: datetime | None = No
             and (now - ledger.parse_time(item.last_seen)).total_seconds() <= hours * 3600]
 
 
-def hours_so_far(listed: list[sessions.SessionInfo], now: datetime | None = None) -> dict[str, tuple[float, float | None]]:
-    """Hours and units so far of each listed session schu-colab created (by name); others are left out."""
+def hours_so_far(listed: list[sessions.SessionInfo],
+                 now: datetime | None = None) -> dict[str, tuple[str, float, float | None]]:
+    """The name schu-colab created it under, hours and units so far of each listed session schu-colab created (by
+    endpoint); others are left out."""
     now = now or ledger.utc_now()
     found = {}
-    for session_name, run in match_listed(ledger.runs(ledger.read()), listed).items():
+    for endpoint, run in match_listed(ledger.current().values(), listed).items():
         hours = max(0.0, (now - run.start).total_seconds() / 3600)
         per_hour, _ = rate(run.hardware, run.shape)
-        found[session_name] = (round(hours, 3), _round(per_hour * hours if per_hour is not None else None, 3))
+        found[endpoint] = (run.name, round(hours, 3), _round(per_hour * hours if per_hour is not None else None, 3))
     return found
 
 
@@ -222,7 +237,8 @@ def _when(text: str | None) -> str:
 
 
 def ended_text(item: dict[str, Any]) -> str:
-    """``ended by Colab between T1 and T2`` for a session Colab ended (a :class:`SessionCost` as JSON)."""
+    """``ended by Colab between T1 and T2`` for a session that ended without ``schu-colab stop`` (a
+    :class:`SessionCost` as JSON); the label keeps its short form, the help of ``cost`` says what it covers."""
     if item["missing_since"] is None:
         return f"ended by Colab after {_when(item['last_seen'])} (first seen missing: not recorded)"
     return f"ended by Colab between {_when(item['last_seen'])} and {_when(item['missing_since'])}"
@@ -273,7 +289,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                                                 "without hours. One it created and never stopped, which Colab no longer "
                                                 "lists, shows as 'ended by Colab between T1 and T2' (T1: the last "
                                                 "time schu-colab saw it alive; T2: the first time it saw it missing) "
-                                                "and counts up to T1, so its true hours lie between the two.")
+                                                "and counts up to T1, so its true hours lie between the two. 'ended "
+                                                "by Colab' means ended without `schu-colab stop`: by Colab, or by "
+                                                "`colab stop` or the Colab web page. One whose machine Colab lists "
+                                                "without its name ([?]) still runs and is counted to now.")
     command.add_argument("name", metavar="NAME", nargs="?", help="only this session")
     command.add_argument("--since", metavar="DATE", help="count from this date or time (ISO; local time without a zone)")
     command.set_defaults(handler=_run_cost, render=format_report)

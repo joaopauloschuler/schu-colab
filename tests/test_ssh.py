@@ -193,7 +193,7 @@ def test_a_second_drop_is_returned_not_retried_again(vm: FakeVm) -> None:
 
 def test_a_drop_whose_reconnect_finds_the_session_unlisted_ends_with_the_gone_error(
         vm: FakeVm, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ssh.watch, "CONFIRM_PAUSE", 0.0)
+    monkeypatch.setattr(ssh.sessions, "CONFIRM_PAUSE", 0.0)
     vm.master = True
     vm.drops = 1
     vm.listed = ()

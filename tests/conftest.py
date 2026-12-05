@@ -116,6 +116,7 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr("schu_colab.ssh.SOCKET_DIR", tmp_path / "ssh-sockets")
     monkeypatch.setattr("schu_colab.kernel.LOCK_DIR", tmp_path / "kernel-locks")
     monkeypatch.setattr("schu_colab.ledger.LEDGER", tmp_path / "ledger" / "ledger.jsonl")
+    monkeypatch.setattr("schu_colab.sessions.CONFIRM_PAUSE", 0.0)  # the second listing that confirms a session left
     monkeypatch.setattr("schu_colab.steplog.LOG_DIR", tmp_path / "ledger" / "log")
     monkeypatch.setattr("schu_colab.keepalive.KEEPALIVE_DIR", tmp_path / "keepalive")
     monkeypatch.setattr("schu_colab.keepalive.HISTORY_DIR", tmp_path / "colab-history")
