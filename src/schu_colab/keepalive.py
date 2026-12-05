@@ -4,7 +4,8 @@
   kernel, and schu-video-generator saw Colab end two L4 sessions used only over SSH. ``colab exec``
   runs code in the kernel.
 - **Round** (every ``every`` seconds, on a fixed grid from the start): ``colab sessions`` (NAME not
-  listed: ``gone``, the loop ends); ``skip-recent`` when the colab CLI's history file for NAME changed within
+  listed: ``gone``, the loop ends; its machine listed without its name, ``[?]``: ``skip-unnamed``, no ping, the loop
+  goes on); ``skip-recent`` when the colab CLI's history file for NAME changed within
   ``every`` (another ``colab exec``/``repl`` finished in that time: the CLI writes its line when an execution ends,
   so an exec still running does not count; every cell of schu-colab's kernel route is such an exec, and a
   ``colab upload``/``download`` writes a line too); else one ``colab exec`` that prints ``A + 1`` for a random
@@ -37,7 +38,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from schu_colab import doctor, kernel, sessions
+from schu_colab import doctor, kernel, ledger, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line, start_detached
 from schu_colab.ssh import short_hash
@@ -63,9 +64,11 @@ MARK = "schu-colab-keepalive"
 SKIP_RECENT = "skip-recent"
 SKIP_BUSY = "skip-busy"
 SKIP_HELD = "skip-held"
+SKIP_UNNAMED = "skip-unnamed"
 SKIP_REASONS = {SKIP_RECENT: "another colab exec of the session ended within --every",
                 SKIP_BUSY: "another schu-colab command held the colab exec lock at ping time",
-                SKIP_HELD: "one process has held the colab exec lock for longer than any colab call lasts"}
+                SKIP_HELD: "one process has held the colab exec lock for longer than any colab call lasts",
+                SKIP_UNNAMED: "Colab lists the session's machine without its name ([?]); no colab exec reaches it"}
 #: Busy rounds in a row with the same holder for this long become :data:`SKIP_HELD`.
 HELD_SECONDS = doctor.LEFTOVER_SECONDS
 _DURATION = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?)([smh]?)")
@@ -343,13 +346,23 @@ class Keepalive:
         return f"no-answer: exit {result.returncode}, {last_line(result.output) or 'no output'}"
 
     def round(self) -> str:
-        """One round's result line (``gone`` ends the loop)."""
+        """One round's result line (``gone`` ends the loop). A session whose machine Colab lists without its name
+        (``[?]``) has not ended: the round is :data:`SKIP_UNNAMED`, without a ping, which could not reach it (the
+        colab CLI 0.8.0 finds a session for ``colab exec -s NAME`` only in its own record, which it has dropped)."""
         try:
-            listed = {session.name for session in sessions.list_sessions()}
+            found = sessions.list_sessions()
         except SchuColabError as error:
             return f"sessions-failed: {error.message}"
-        if self.name not in listed:
-            return "gone"
+        if self.name not in {session.name for session in found}:
+            unnamed = ledger.listed_without_name((session.name, session.endpoint) for session in found).get(self.name)
+            if unnamed is None:
+                return "gone"
+            self.busy_since = None
+            endpoint, listed_as = unnamed
+            return (f"{SKIP_UNNAMED} (Colab lists the machine {endpoint} of {self.name} as [{listed_as}]: the colab "
+                    f"CLI here has dropped its record of {self.name}, so `colab exec -s {self.name}` answers 'not "
+                    "found' and no ping reaches the kernel; the session may still bill: stop it on the Colab web "
+                    "page, Runtime > Manage sessions)")
         last = self.last_kernel_call()
         if last is not None and self.wall() - last < self.every:
             self.busy_since = None

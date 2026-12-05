@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from schu_colab import ledger
+from schu_colab import ledger, runlimit
 from schu_colab.doctor import COLAB_INSTALL_FIX
 from schu_colab.errors import GONE_EXIT, SchuColabError
 from schu_colab.process import CommandResult, find_program, last_line, run_command
@@ -43,15 +43,18 @@ CONFIRM_PAUSE = 5.0
 #: The :class:`SchuColabError` kind of a ``colab sessions`` that failed or whose output cannot be read.
 LISTING_FAILED = "colab-sessions-failed"
 
+#: The ``cost_source`` of a rate that ``colab usage`` reported for the one running session.
+REPORTED = "colab usage"
 #: ``list`` shows a session Colab ended for this long after it was last seen.
 ENDED_LIST_HOURS = 24.0
-#: Approximate Colab compute units per hour, keyed by (hardware, shape).
-#: Measured: L4 1.94 (schu-video-generator's L4 runs, docs/HOWTO-restyle-with-ltx-on-colab.md there);
-#: CPU Standard 0.08 and CPU High-RAM 0.26 (`colab usage` with that session the only one, owner's
-#: account). The others are "approximate": rates reported
-#: publicly for Colab Pro, not measured by this project.
+#: Colab compute units per hour, keyed by (hardware, shape): the estimate for a session whose rate Colab does not
+#: report (:func:`schu_colab.costs.reported_rate` gives Colab's own for the one running session).
+#: Measured: L4 2.73 (`colab usage` with an L4 session the only one, 2026-12-03 and 2026-12-04, and the balance
+#: falling 6.35 units over the 2.33 h of the L4 session qg-l4c on 2026-12-04, 2.73 units/h); CPU Standard 0.08 and
+#: CPU High-RAM 0.26 (`colab usage` with that session the only one, owner's account). The others are "approximate":
+#: rates reported publicly for Colab Pro, not measured by this project.
 COST_PER_HOUR: dict[tuple[str, str], tuple[float, str]] = {
-    ("L4", "Standard"): (1.94, "measured"),
+    ("L4", "Standard"): (2.73, "measured"),
     ("CPU", "Standard"): (0.08, "measured"),
     ("CPU", "High-RAM"): (0.26, "measured"),
     ("T4", "Standard"): (1.8, "approximate"),
@@ -226,12 +229,14 @@ def _say_on_stderr(line: str) -> None:
 
 def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = False,
                 say: Say = _say_on_stderr, sleep: Callable[[float], None] = time.sleep,
-                clock: Callable[[], float] = time.monotonic) -> dict[str, Any]:
+                clock: Callable[[], float] = time.monotonic, another_machine: bool = False) -> dict[str, Any]:
     """Create the session ``name`` (``colab new``), retried on no capacity / HTTP 503.
 
     Refuses a name Colab already lists, unless ``reuse`` (then the existing session is returned
-    when its hardware matches). Progress lines go to ``say``. Returns the session as JSON with
-    ``created``, ``wall_seconds`` and ``notes``.
+    when its hardware matches, with a warning when it is near Colab's limit on continuous run). Refuses (kind
+    :data:`schu_colab.watch.UNNAMED`) when Colab lists the machine of the session schu-colab created as ``name``
+    without its name (``[?]``): ``colab new`` would create a second billed machine, so only ``another_machine`` lets
+    it. Progress lines go to ``say``. Returns the session as JSON with ``created``, ``wall_seconds`` and ``notes``.
     """
     check_name(name)
     hardware = hardware.upper()
@@ -244,7 +249,8 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
     for note in notes:
         say(f"note: {note}")
     start = clock()
-    existing = _find(name)
+    listed = list_sessions()
+    existing = next((session for session in listed if session.name == name), None)
     if existing is not None:
         if not reuse:
             raise SchuColabError(f"a session named {name!r} already exists ({existing.hardware}, {existing.shape})",
@@ -252,7 +258,11 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
         if not _hardware_matches(hardware, existing):
             raise SchuColabError(f"session {name!r} exists with hardware {existing.hardware}, not {hardware}",
                                  f"schu-colab stop {name}   (or pick another name)")
+        runlimit.warn_near_limit(name, say)
         return _new_result(existing, created=False, wall=clock() - start, notes=notes)
+    unnamed = ledger.listed_without_name((session.name, session.endpoint) for session in listed).get(name)
+    if unnamed is not None and not another_machine:
+        _refuse_second_machine(name, hardware, *unnamed)
     colab = colab_program()
     args = new_args(colab, name, hardware, high_mem)
     reason = ""
@@ -281,6 +291,19 @@ def new_session(name: str, hardware: str, high_mem: bool = False, reuse: bool = 
                          f"{reason}", f"schu-colab new {name} --gpu {hardware}   (later, or with another --gpu)")
 
 
+def _refuse_second_machine(name: str, hardware: str, endpoint: str, listed_as: str) -> None:
+    """Raise the :func:`schu_colab.watch.unnamed_error` of ``name`` for ``new``: Colab still lists its machine."""
+    from schu_colab.watch import unnamed_error  # watch imports this module
+
+    error = unnamed_error(name, endpoint, listed_as)
+    raise SchuColabError(f"{error.message}. `new {name}` would create a second machine, billed beside that one, so it "
+                         f"refuses (also with --reuse, which cannot reach that machine); --another-machine creates "
+                         f"the second one anyway, and `cost` then counts the first only up to the last time it was "
+                         "seen", f"schu-colab new {name} --gpu {hardware} --another-machine   (a second billed "
+                         "machine; or stop the first on the Colab web page and run `schu-colab list`)",
+                         kind=error.kind, details=error.details)
+
+
 def _failure_reason(result: CommandResult, hardware: str) -> str:
     if _NO_CAPACITY.search(result.output):
         return f"no {hardware} capacity right now (HTTP 503)"
@@ -288,7 +311,9 @@ def _failure_reason(result: CommandResult, hardware: str) -> str:
 
 
 def _new_result(session: SessionInfo, created: bool, wall: float, notes: list[str]) -> dict[str, Any]:
-    return {"command": "new", "ok": True, "created": created, "session": session.as_dict(),
+    """The result of ``new``: the session as :func:`with_hours` gives it (Colab's own rate when ``colab usage`` counts
+    it as the one active session)."""
+    return {"command": "new", "ok": True, "created": created, "session": with_hours([session])[0],
             "wall_seconds": round(wall, 1), "notes": notes}
 
 
@@ -333,7 +358,8 @@ def _cost(session: dict[str, Any]) -> str:
     if session["units_per_hour"] is None:
         return "cost unknown"
     approx = "~" if session["cost_source"] == "approximate" else ""
-    return f"{approx}{session['units_per_hour']:g} units/h"
+    source = f" ({REPORTED})" if session["cost_source"] == REPORTED else ""
+    return f"{approx}{session['units_per_hour']:g} units/h{source}"
 
 
 def format_session(session: dict[str, Any]) -> str:
@@ -342,11 +368,15 @@ def format_session(session: dict[str, Any]) -> str:
     if "uptime" in session:
         parts.append(f"up {session['uptime']}")
     if session.get("hours") is not None:
-        units = session["units"]
         approx = "~" if session["cost_source"] == "approximate" else ""
-        parts.append(f"{session['hours']:.2f} h so far" + (f", {approx}{units:.2f} units" if units is not None else ""))
+        words = [f"age {session['hours']:.2f} h"]
+        if session["units"] is not None:
+            words.append(f"{approx}{session['units']:.2f} units so far")
+        if session.get("hours_left") is not None:
+            words.append(f"{session['hours_left']:.2f} h left of {session['limit_hours']:g} h")
+        parts.append(", ".join(words))
     elif "hours" in session:
-        parts.append("unknown start")
+        parts.append("unknown start, age unknown")
     if session.get("keepalive"):
         parts.append("keepalive on")
     if session.get("created_as"):
@@ -381,21 +411,30 @@ def _format_new(result: dict[str, Any]) -> str:
 
 
 def _run_new(args: argparse.Namespace) -> dict[str, Any]:
-    return new_session(args.name, args.gpu, high_mem=args.high_mem, reuse=args.reuse)
+    return new_session(args.name, args.gpu, high_mem=args.high_mem, reuse=args.reuse,
+                       another_machine=args.another_machine)
 
 
 def with_hours(listed: list[SessionInfo]) -> list[dict[str, Any]]:
-    """The sessions as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by schu-colab),
-    ``keepalive`` (a keepalive process runs here for it) and, for a session listed under another name than the one
-    schu-colab created it as (``?``), ``created_as``."""
-    from schu_colab.costs import hours_so_far  # cost and keepalive import this module
+    """The sessions ``listed`` as JSON with ``hours`` and ``units`` so far from the ledger (None: not created by
+    schu-colab), their age and the hours left before Colab's limit on continuous run
+    (:func:`schu_colab.runlimit.fields`), ``keepalive`` (a keepalive process runs here for it) and, for a session
+    listed under another name than the one schu-colab created it as (``?``), ``created_as``. One session alone in
+    ``listed`` gets the rate Colab reports (``cost_source`` :data:`REPORTED`) when ``colab usage`` counts one active
+    session on the account: that one (:func:`schu_colab.costs.reported_rate`)."""
+    from schu_colab.costs import hours_so_far, reported_rate  # cost and keepalive import this module
     from schu_colab.keepalive import keepalive_running
 
     so_far = hours_so_far(listed)
+    reported = reported_rate() if len(listed) == 1 else None
     documents = []
     for session in listed:
         created_as, hours, units = so_far.get(session.endpoint, (session.name, None, None))
         document = {**session.as_dict(), "hours": hours, "units": units, "keepalive": keepalive_running(session.name)}
+        if reported is not None:
+            document["units_per_hour"], document["cost_source"] = reported, REPORTED
+            document["units"] = None if hours is None else round(hours * reported, 3)
+        document.update(runlimit.fields(session.hardware, hours))
         if created_as != session.name:
             document["created_as"] = created_as
         documents.append(document)
@@ -418,28 +457,50 @@ def _run_stop(args: argparse.Namespace) -> dict[str, Any]:
     return stop_session(args.name)
 
 
+def _age_help() -> str:
+    return (f"Each session shows its age (from schu-colab's `new`; 'age unknown' for a session it did not create) "
+            f"and, where known, the hours left before {runlimit.LIMIT_SOURCE} ({runlimit.NOT_GUARANTEED}); for "
+            "other accelerators the limit is not known and only the age is shown. `job start`, `setup` and `new "
+            f"--reuse` warn on stderr, without refusing, when less than {runlimit.WARN_HOURS:g} h is left.")
+
+
+AGE_HELP = _age_help()
+RATE_HELP = ("The rate (units/h) is the one Colab reports (`colab usage`, shown as '(colab usage)') when it counts one "
+             "active session, that one; else schu-colab's table (~ = approximate).")
+
+
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab new``, ``list``, ``status`` and ``stop``."""
     new = subparsers.add_parser("new", parents=[parent], help="create a session (billed until stopped)",
-                                description="Create the Colab session NAME, retried on no capacity (HTTP 503).")
+                                description="Create the Colab session NAME, retried on no capacity (HTTP 503). "
+                                            "Refused (exit 2, kind listed-without-name) while Colab lists the machine "
+                                            "of the session schu-colab created as NAME without its name ([?]): it "
+                                            "may still bill, and a new NAME would be a second billed machine. "
+                                            f"{RATE_HELP}")
     new.add_argument("name", metavar="NAME")
     new.add_argument("--gpu", required=True, type=str.upper, choices=HARDWARE_CHOICES,
                      help="the accelerator; CPU means no GPU")
     new.add_argument("--high-mem", action="store_true", help="a High-RAM machine shape (ignored for L4)")
-    new.add_argument("--reuse", action="store_true", help="return NAME if it already exists with this hardware")
+    new.add_argument("--reuse", action="store_true",
+                     help="return NAME if it already exists with this hardware (with a warning on stderr when less "
+                          "than the margin of `list --help` is left before Colab's limit on continuous run)")
+    new.add_argument("--another-machine", action="store_true",
+                     help="create NAME even while Colab lists the machine of an earlier NAME without its name ([?]): "
+                          "two machines then bill")
     new.set_defaults(handler=_run_new, render=_format_new)
     listing = subparsers.add_parser("list", parents=[parent], help="list sessions with hardware, shape and cost",
                                     description="List every Colab session (only reads), then the sessions schu-colab "
                                                 "created and never stopped that Colab no longer lists and that were "
                                                 f"last seen within {ENDED_LIST_HOURS:g} h: 'ended by Colab between T1 "
                                                 "and T2' (T1 last seen answering, T2 first seen missing; it covers an end by "
-                                                "`colab stop` or the Colab web page too).")
+                                                f"`colab stop` or the Colab web page too). {AGE_HELP} {RATE_HELP}")
     listing.set_defaults(handler=_run_list, render=_format_list)
     status = subparsers.add_parser("status", parents=[parent], help="show one session",
                                    description="Show the session NAME (only reads). When Colab no longer lists a "
                                                "session schu-colab created, it says when the session ended (as "
                                                f"`list`) and exits {GONE_EXIT}; exit 2 when `schu-colab stop` "
-                                               "stopped it, or when Colab lists its machine without its name ([?]).")
+                                               "stopped it, or when Colab lists its machine without its name ([?]). "
+                                               f"{AGE_HELP} {RATE_HELP}")
     status.add_argument("name", metavar="NAME")
     status.set_defaults(handler=_run_status, render=lambda result: format_session(result["session"]))
     stop = subparsers.add_parser("stop", parents=[parent], help="stop the session NAME",

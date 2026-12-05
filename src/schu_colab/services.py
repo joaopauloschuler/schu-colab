@@ -154,7 +154,7 @@ def serve(session: Session, command: str | Sequence[str], port: int, name: str |
     jobs.start(session, command, cwd, name, files={"port": str(port)})
     polls = 0
     next_note = began + PROGRESS_SECONDS
-    presence = watch.Presence(session.name, watch.lost_files(jobs.job_dir(name)), sleep=sleep, clock=clock)
+    presence = watch.Presence(session.name, jobs.lost_text(session.name, name), sleep=sleep, clock=clock)
     while True:
         try:
             service = probe(session, name, port)

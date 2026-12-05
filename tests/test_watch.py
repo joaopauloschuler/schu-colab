@@ -110,7 +110,7 @@ def test_a_loop_reads_colab_sessions_once_a_minute_and_ends_when_the_session_lef
     for part in ("the session sx has ended: Colab no longer lists it; it ended without `schu-colab stop` (Colab ended "
                  "it, or `colab stop` or the Colab web page did) between",
                  "(last seen answering)", "(first seen missing)",
-                 "The log /content/.schu-colab/jobs/j1/log on the Colab machine is lost with it; schu-colab keeps no "
+                 "The log /content/.schu-colab/jobs/j1/log on the Colab machine is lost with it; schu-colab has no "
                  "copy of it on this computer", "`schu-colab cost sx`", "`schu-colab new sx --gpu L4`"):
         assert part in error.message
     assert len(_events("missing")) == 1 and _events("missing")[0]["endpoint"] == "ep-1"
@@ -215,6 +215,7 @@ def test_job_wait_ends_with_exit_69_when_the_session_is_gone(monkeypatch: pytest
         return JobStatus(job_id, "running")
 
     monkeypatch.setattr(jobs, "status", status)
+    monkeypatch.setattr(jobs, "poll", status)
     monkeypatch.setattr(routes, "open_session", lambda name, route, say=None: vm)
     assert cli.main(["job", "wait", "sx", "j1"]) == GONE_EXIT
     err = capsys.readouterr().err
@@ -361,7 +362,7 @@ def test_cost_list_and_status_say_ended_by_colab_between_t1_and_t2(colab: FakeCo
     assert between in text and "counted to the first" in text
     assert cli.main(["list"]) == 0
     out = capsys.readouterr().out
-    assert out.startswith("no sessions\n") and between in out and "(no longer listed) | 1.50 h, 2.91 units" in out
+    assert out.startswith("no sessions\n") and between in out and "(no longer listed) | 1.50 h, 4.09 units" in out
     assert cli.main(["status", "sx"]) == GONE_EXIT
     assert "it ended without `schu-colab stop` (Colab ended it, or `colab stop` or the Colab web page did) between" \
            in capsys.readouterr().err
@@ -521,6 +522,7 @@ def test_job_wait_keeps_a_no_job_answer_while_colab_sessions_fails(monkeypatch: 
         return JobStatus(job_id, "gone")
 
     monkeypatch.setattr(jobs, "status", status)
+    monkeypatch.setattr(jobs, "poll", status)
     colab.fail = True
     with pytest.raises(SchuColabError) as no_job:
         jobs.wait(FakeVm(colab, 0), "j1", sleep=colab.sleep, clock=colab.clock)

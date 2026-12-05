@@ -87,8 +87,9 @@ def _refuse_if_guarded(args: Any, tmp_path: Path | None = None) -> None:
 @pytest.fixture(autouse=True)
 def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Refuse the guarded programs at every way to start a process and socket binds to LAN addresses; point
-    the SSH key, sockets (and their forward records), the kernel route's lock files, cost ledger, command log, keepalive state, colab history folder and
-    the process file system read by :mod:`schu_colab.localprocs` at ``tmp_path``."""
+    the SSH key, sockets (and their forward records), the kernel route's lock files, cost ledger, command log, job log
+    copies, keepalive state, colab history folder and the process file system read by :mod:`schu_colab.localprocs` at
+    ``tmp_path``; ``colab usage`` is not found by :mod:`schu_colab.costs` unless a test fakes it."""
     real_popen = subprocess.Popen
 
     def guarded_popen(args: Any, *rest: Any, **kwargs: Any) -> subprocess.Popen:
@@ -118,6 +119,9 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr("schu_colab.ledger.LEDGER", tmp_path / "ledger" / "ledger.jsonl")
     monkeypatch.setattr("schu_colab.sessions.CONFIRM_PAUSE", 0.0)  # the second listing that confirms a session left
     monkeypatch.setattr("schu_colab.steplog.LOG_DIR", tmp_path / "ledger" / "log")
+    monkeypatch.setattr("schu_colab.joblogs.COPY_DIR", tmp_path / "ledger" / "job-logs")
+    monkeypatch.delenv("SCHU_COLAB_LOG_COPIES", raising=False)
+    monkeypatch.setattr("schu_colab.costs.find_program", lambda name: None)  # no `colab usage` unless a test fakes it
     monkeypatch.setattr("schu_colab.keepalive.KEEPALIVE_DIR", tmp_path / "keepalive")
     monkeypatch.setattr("schu_colab.keepalive.HISTORY_DIR", tmp_path / "colab-history")
     monkeypatch.setattr("schu_colab.localprocs.PROC", tmp_path / "proc")

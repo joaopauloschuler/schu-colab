@@ -147,7 +147,9 @@ is `# text` is labelled by that text in the log.
 - Each item logs `### HH:MM:SS +Ns start|done|FAILED|skip|blocked WHAT` (UTC clock, seconds since the
   script began); the last line is `SETUP DONE in Ns` or `SETUP FAILED in Ns (N failed)`. `setup`
   prints these lines as they come (`job logs --from`) and ends with a table of each item's start
-  offset, seconds and state. A failed setup exits 1 and shows the last 15 log lines.
+  offset, seconds and state. A failed setup exits 1 and shows the last 15 log lines. What it reads of the
+  log is also kept on the local computer (`~/.local/share/schu-colab/job-logs/`, see `schu-colab job logs
+  --help`), so `job logs NAME setup-...` still prints it after the session ended.
 - The route: over SSH, or through `colab exec` when Colab refuses SSH with HTTP 403 or with
   `--route kernel` (`SCHU_COLAB_ROUTE` sets the default). Both routes run the same script as the same
   job with the same markers, so a setup cut over one route goes on over the other. Over the kernel

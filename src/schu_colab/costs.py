@@ -4,7 +4,9 @@ A session's hours run from its ``new`` event to its ``stop``, to now while ``col
 it (also as ``[?]`` on its machine), or (when Colab no longer lists it and schu-colab never stopped it: "ended by
 Colab between T1 and T2", which covers an end by ``colab stop`` or the Colab web page too) to T1, the last time schu-colab saw it alive; T2 is the first time schu-colab saw it missing
 (the ledger's ``missing`` event), so the true end, and its bill, lie between the two. Units are
-hours times :data:`schu_colab.sessions.COST_PER_HOUR`. A listed session with no ``new`` in the
+hours times the rate: for the one running session when ``colab usage`` counts one active session, the rate Colab
+reports (:func:`reported_rate`); else :data:`schu_colab.sessions.COST_PER_HOUR`. The ledger records events, not
+charges, so every past session is counted again at today's table rate. A listed session with no ``new`` in the
 ledger has an unknown start; it gets no hours. The balance comes from ``colab usage``. This only
 reads and reports; it stops nothing.
 """
@@ -18,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
-from schu_colab import ledger, sessions
+from schu_colab import ledger, runlimit, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import find_program, last_line, run_command
 
@@ -43,9 +45,11 @@ class JobCost:
 @dataclass(frozen=True)
 class SessionCost:
     """One session: ``state`` is stopped, running, ended by Colab or unknown start. ``hours`` and ``units`` are None
-    when they cannot be known; ``approximate`` when the rate is. For a session ended by Colab, ``end`` is
-    ``last_seen`` (the last time seen alive, where its hours stop) and ``missing_since`` the first time seen missing
-    (None in a ledger written before ``missing`` events existed)."""
+    when they cannot be known; ``approximate`` when the rate is; ``rate_source`` is ``table``
+    (:data:`schu_colab.sessions.COST_PER_HOUR`) or :data:`schu_colab.sessions.REPORTED`. A running session has its
+    age and the hours left before Colab's limit on continuous run (:func:`schu_colab.runlimit.fields`). For a session
+    ended by Colab, ``end`` is ``last_seen`` (the last time seen alive, where its hours stop) and ``missing_since`` the
+    first time seen missing (None in a ledger written before ``missing`` events existed)."""
 
     name: str
     hardware: str
@@ -60,6 +64,10 @@ class SessionCost:
     jobs: list[JobCost] = field(default_factory=list)
     last_seen: str | None = None
     missing_since: str | None = None
+    rate_source: str = "table"
+    age_hours: float | None = None
+    limit_hours: float | None = None
+    hours_left: float | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +121,14 @@ def account_usage() -> tuple[Usage | None, str]:
     return usage, ""
 
 
+def reported_rate() -> float | None:
+    """The rate Colab reports for the one session running on the account: the ``Usage rate`` of ``colab usage`` when
+    it counts one active assignment (the account's rate is then that session's); None otherwise or when ``colab
+    usage`` fails. One call of ``colab usage`` (it only reads)."""
+    usage, _ = account_usage()
+    return usage.rate_per_hour if usage is not None and usage.active == 1 else None
+
+
 def rate(hardware: str, shape: str) -> tuple[float | None, bool]:
     """Units per hour for ``hardware``/``shape`` and whether that rate is approximate."""
     found = sessions.COST_PER_HOUR.get((hardware.upper(), shape))
@@ -123,17 +139,22 @@ def _round(value: float | None, digits: int) -> float | None:
     return None if value is None else round(value, digits)
 
 
-def _session_cost(run: ledger.Run, state: str, end: datetime, since: datetime | None) -> SessionCost:
+def _session_cost(run: ledger.Run, state: str, end: datetime, since: datetime | None,
+                  reported: float | None = None) -> SessionCost:
     start = max(run.start, since) if since else run.start
     hours = max(0.0, (end - start).total_seconds() / 3600)
     per_hour, approximate = rate(run.hardware, run.shape)
+    source = "table"
+    if reported is not None:
+        per_hour, approximate, source = reported, False, sessions.REPORTED
     jobs = [JobCost(str(job.get("id", "")), job.get("seconds")) for job in run.jobs
             if since is None or ledger.parse_time(job["time"]) >= since]
     ended = state == ENDED_BY_COLAB
+    age = runlimit.fields(run.hardware, runlimit.age_hours(run.start, end)) if state == RUNNING else {}
     return SessionCost(run.name, run.hardware, run.shape, state, ledger.stamp(run.start), ledger.stamp(end),
                        round(hours, 3), per_hour, _round(per_hour * hours if per_hour is not None else None, 3),
                        approximate, jobs, ledger.stamp(run.last_alive) if ended else None,
-                       ledger.stamp(run.missing) if ended and run.missing else None)
+                       ledger.stamp(run.missing) if ended and run.missing else None, source, **age)
 
 
 def match_listed(runs: Iterable[ledger.Run], listed: list[sessions.SessionInfo]) -> dict[str, ledger.Run]:
@@ -157,10 +178,12 @@ def match_listed(runs: Iterable[ledger.Run], listed: list[sessions.SessionInfo])
 def build_report(events: list[dict[str, Any]], listed: list[sessions.SessionInfo], now: datetime,
                  name: str | None = None, since: datetime | None = None, usage: Usage | None = None,
                  notes: list[str] | None = None) -> CostReport:
-    """The :class:`CostReport` for ledger ``events`` and the sessions Colab lists now (pure; no calls)."""
+    """The :class:`CostReport` for ledger ``events`` and the sessions Colab lists now (pure; no calls). When Colab
+    lists one session and ``usage`` counts one active session, that session's rate is the one ``usage`` reports."""
     runs = ledger.runs(events)
     alive = match_listed(runs, listed)
     running = {id(run) for run in alive.values()}
+    reported = (usage.rate_per_hour if usage is not None and usage.active == 1 and len(listed) == 1 else None)
     costs: list[SessionCost] = []
     for run in runs:
         if name is not None and run.name != name:
@@ -175,12 +198,15 @@ def build_report(events: list[dict[str, Any]], listed: list[sessions.SessionInfo
             state, end = ENDED_BY_COLAB, run.last_alive
         if since is not None and end < since:
             continue
-        costs.append(_session_cost(run, state, end, since))
+        costs.append(_session_cost(run, state, end, since, reported if state == RUNNING else None))
     for info in listed:
         if info.endpoint not in alive and (name is None or info.name == name):
             per_hour, approximate = rate(info.hardware, info.shape)
+            source = "table"
+            if reported is not None:
+                per_hour, approximate, source = reported, False, sessions.REPORTED
             costs.append(SessionCost(info.name, info.hardware, info.shape, UNKNOWN_START, None, None, None,
-                                     per_hour, None, approximate))
+                                     per_hour, None, approximate, rate_source=source))
     known = [cost for cost in costs if cost.hours is not None]
     priced = [cost for cost in known if cost.units is not None]
     return CostReport(costs, round(sum(cost.hours or 0.0 for cost in known), 3),
@@ -222,7 +248,7 @@ def hours_so_far(listed: list[sessions.SessionInfo],
     now = now or ledger.utc_now()
     found = {}
     for endpoint, run in match_listed(ledger.current().values(), listed).items():
-        hours = max(0.0, (now - run.start).total_seconds() / 3600)
+        hours = runlimit.age_hours(run.start, now)
         per_hour, _ = rate(run.hardware, run.shape)
         found[endpoint] = (run.name, round(hours, 3), _round(per_hour * hours if per_hour is not None else None, 3))
     return found
@@ -251,13 +277,17 @@ def format_report(document: dict[str, Any]) -> str:
         approx = "~" if item["approximate"] else ""
         where = f"{item['hardware'] or '?'} {item['shape'] or '?'}"
         if item["state"] == UNKNOWN_START:
-            span = "unknown start (not created by schu-colab); still listed"
+            span = "unknown start (not created by schu-colab), age unknown; still listed"
         elif item["state"] == ENDED_BY_COLAB:
             span = f"{_when(item['start'])} -> {_when(item['end'])} {ended_text(item)}, counted to the first"
+        elif item["state"] == RUNNING:
+            span = f"{_when(item['start'])} -> {_when(item['end'])} running, {runlimit.text(item)}"
         else:
             span = f"{_when(item['start'])} -> {_when(item['end'])} {item['state']}"
+        rated = (f" at {item['units_per_hour']:g} units/h ({item['rate_source']})"
+                 if item["rate_source"] == sessions.REPORTED else "")
         lines.append(f"{item['name']:<16} {where:<14} {span} | {_number(item['hours'])} h | "
-                     f"{approx}{_number(item['units'])} units")
+                     f"{approx}{_number(item['units'])} units{rated}")
         lines += [f"    job {job['id']}: {_number(job['seconds'], 0)} s" for job in item["jobs"]]
     if not lines:
         lines.append("no sessions in the ledger" + (" since " + _when(document["since"]) if document["since"] else ""))
@@ -292,7 +322,14 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                                                 "and counts up to T1, so its true hours lie between the two. 'ended "
                                                 "by Colab' means ended without `schu-colab stop`: by Colab, or by "
                                                 "`colab stop` or the Colab web page. One whose machine Colab lists "
-                                                "without its name ([?]) still runs and is counted to now.")
+                                                "without its name ([?]) still runs and is counted to now. Units are "
+                                                "hours times the rate: for the one running session when `colab usage` "
+                                                "counts one active session, the rate Colab reports there (shown as "
+                                                "'(colab usage)'); else schu-colab's table (~ = approximate). The "
+                                                "ledger records events, not charges, so past sessions are counted "
+                                                "again at today's table rate. A running session shows its age and, "
+                                                f"for an L4, the hours left before {runlimit.LIMIT_SOURCE} "
+                                                f"({runlimit.NOT_GUARANTEED}).")
     command.add_argument("name", metavar="NAME", nargs="?", help="only this session")
     command.add_argument("--since", metavar="DATE", help="count from this date or time (ISO; local time without a zone)")
     command.set_defaults(handler=_run_cost, render=format_report)

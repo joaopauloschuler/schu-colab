@@ -47,7 +47,7 @@ schu-colab cost gpu1
 | `doctor [NAME]` | checks the local computer; with NAME, SSH to it and leftover `colab` calls (`--end-leftovers`) |
 | `guide` | prints `AGENTS.md` |
 | `new NAME --gpu L4\|G4\|T4\|A100\|H100\|CPU [--high-mem]` | creates a session, retried while Colab has no capacity |
-| `list` | lists sessions with hardware, rate and units so far |
+| `list` | lists sessions with hardware, rate, age and units so far |
 | `status NAME` | shows one session |
 | `watch NAME` | blocks until Colab no longer lists NAME; exits 69 and says when it ended (runs no cell) |
 | `stop NAME` | stops exactly NAME, with its keepalive, SSH connection and forwards |
@@ -114,6 +114,7 @@ Presets: `comfyui`, `gpu-webgl`, `lazarus`, `unsloth` and `lm-eval`; `schu-colab
 | `~/.cache/schu-colab/ssh/` | the SSH sockets and schu-colab's own known_hosts files |
 | `~/.local/share/schu-colab/ledger.jsonl` | the ledger of sessions and jobs that `cost` reads |
 | `~/.local/share/schu-colab/log/` | the command log and `blobs/`, the copies of small files |
+| `~/.local/share/schu-colab/job-logs/` | copies of the job logs schu-colab read (`job logs --help`) |
 | `~/.cache/schu-colab/keepalive/` | each keepalive's log and state |
 
 `$XDG_DATA_HOME` replaces `~/.local/share` when set. ssh runs with `-F /dev/null`; `~/.ssh/config` and `~/.ssh/known_hosts` are never read or written.

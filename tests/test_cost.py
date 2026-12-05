@@ -95,9 +95,9 @@ def test_stopped_session_hours_units_and_jobs() -> None:
               _event("stop", "gpu1", 90)]
     report = costs.build_report(events, [], _at(200))
     [item] = report.sessions
-    assert (item.state, item.hours, item.units, item.approximate) == ("stopped", 1.5, 2.91, False)
+    assert (item.state, item.hours, item.units, item.approximate) == ("stopped", 1.5, 4.095, False)
     assert item.jobs == [costs.JobCost("j1", 600.0)]
-    assert (report.total_hours, report.total_units) == (1.5, 2.91)
+    assert (report.total_hours, report.total_units) == (1.5, 4.095)
 
 
 def test_running_session_counts_to_now_and_approximate_rate() -> None:
@@ -116,7 +116,7 @@ def test_ended_by_colab_counts_to_last_seen() -> None:
 def test_unknown_start_is_listed_without_hours() -> None:
     report = costs.build_report([], [L4], _at(10))
     [item] = report.sessions
-    assert (item.state, item.hours, item.units, item.units_per_hour) == (costs.UNKNOWN_START, None, None, 1.94)
+    assert (item.state, item.hours, item.units, item.units_per_hour) == (costs.UNKNOWN_START, None, None, 2.73)
     assert report.total_hours == 0.0
 
 
@@ -177,7 +177,7 @@ def test_new_list_stop_write_the_ledger(fake: FakeColab, capsys: pytest.CaptureF
     assert listed["gpu1"]["hours"] is None and listed["gpu1"]["gpu"] is True
     assert cli.main(["list"]) == 0
     text = capsys.readouterr().out
-    assert "h so far" in text and "unknown start" in text and "⚠" in text
+    assert "units so far" in text and "unknown start, age unknown" in text and "⚠" in text
     sessions.stop_session("cpu9")
     kinds = [(event["event"], event["name"]) for event in ledger.read()]
     assert ("new", "cpu9") in kinds and kinds[-1] == ("stop", "cpu9") and ("seen", "gpu1") in kinds
@@ -218,3 +218,24 @@ def test_job_status_records_ended_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
     jobs.jobs(_FakeSession())  # type: ignore[arg-type]
     jobs.jobs(_FakeSession())  # type: ignore[arg-type]
     assert [(event["id"], event["seconds"]) for event in ledger.read()] == [("j1", 20.0)]
+
+
+def test_the_one_running_session_is_charged_at_the_rate_colab_reports_and_shows_its_age() -> None:
+    events = [_new("gpu1", 0), _new("old", -300, endpoint="gpu-l4-s-old"), _event("stop", "old", -180)]
+    usage = costs.Usage(1220.0, 2.81, 1)
+    report = costs.build_report(events, [L4], _at(120), usage=usage)
+    running = next(item for item in report.sessions if item.name == "gpu1")
+    old = next(item for item in report.sessions if item.name == "old")
+    assert (running.units_per_hour, running.units, running.rate_source) == (2.81, 5.62, sessions.REPORTED)
+    assert (running.age_hours, running.limit_hours, running.hours_left) == (2.0, 24.0, 22.0)
+    assert (old.units_per_hour, old.units, old.rate_source, old.age_hours) == (2.73, 5.46, "table", None)
+    text = costs.format_report({"command": "cost", "ok": True, **report.as_dict()})
+    assert "running, age 2.00 h, 22.00 h left of 24 h" in text and "5.62 units at 2.81 units/h (colab usage)" in text
+    two = costs.build_report(events, [L4, SessionInfo("x", "m-s-x", {"Hardware": "CPU"})], _at(120),
+                             usage=costs.Usage(1220.0, 2.89, 2))
+    assert next(item for item in two.sessions if item.name == "gpu1").units_per_hour == 2.73
+
+
+def test_the_l4_rate_follows_the_balance_of_2026_12_04() -> None:
+    hours = 2.33  # qg-l4c, 09:53 to 12:13 local time, the only session then: 1227.51 before, 1221.16 after
+    assert round((1227.51 - 1221.16) / hours, 2) == costs.rate("L4", "Standard")[0] == 2.73

@@ -22,8 +22,13 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
 
 - **Name every session yourself** (`new NAME`); every command takes NAME. Nothing picks one for you.
 - **Nothing stops by itself. You stop what you start** (`schu-colab stop NAME`), also after an error.
-- **GPU sessions bill** (`schu-colab list` shows each session's rate). Use a CPU High-RAM session
-  for any work that needs no GPU.
+- **GPU sessions bill** (`schu-colab list` shows each session's rate: the one `colab usage` reports when the account
+  has one active session, marked `(colab usage)`; else schu-colab's table, where an L4 is 2.73 units/h). Use a CPU
+  High-RAM session for any work that needs no GPU.
+- **Age and time left**: `list`, `status` and `cost` show each running session's age (from `new`; unknown for a session
+  schu-colab did not create) and, for an L4, the hours left before Colab's limit on continuous run, 24 h for an L4 as
+  observed. It is no guarantee (Colab ended an L4 after 12.56 h on 2026-12-04); other accelerators show the age only.
+  `job start`, `setup` and `new --reuse` warn on stderr when less than 2 h is left; plan a long run to fit.
 - **An L4 is not always free.** On HTTP 503 `new` tries up to 4 times (pauses of 30, 60 and 120 s),
   then fails; try later, or do the non-GPU work on `--gpu CPU --high-mem` meanwhile.
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
@@ -39,7 +44,11 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - **Colab can end a session by itself** (an L4 after 12.56 h on 2026-12-04; every file on its VM, job logs included,
-  went with it). **Exit 69** means exactly: the session ended without a `schu-colab stop` (Colab ended it, or `colab
+  went with it). schu-colab keeps a copy of every job log it reads (`job logs`, `--follow`, `job wait`, `run` over the
+  kernel route, `setup`) under `~/.local/share/schu-colab/job-logs/` (mode 0600; 32 MiB per job, 256 MiB in all,
+  oldest removed first; `SCHU_COLAB_LOG_COPIES=off` turns it off); after the session ended, `schu-colab job logs NAME ID`
+  prints that copy and says on stderr how far it reaches.
+  **Exit 69** means exactly: the session ended without a `schu-colab stop` (Colab ended it, or `colab
   stop` or the Colab web page did), or it can no longer be reached from this computer. Ended: two listings of `colab
   sessions` 5 s apart show neither it nor its machine under another name, or Colab lists another machine under its
   name, or `colab exec` says it "appears to be lost" and `colab sessions` cannot be read. Not reached: `colab exec`
@@ -52,7 +61,9 @@ schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftove
   not 69, for a session `schu-colab stop` stopped or is stopping (`kind: stopped`, `next: schu-colab new NAME ...`),
   and for a session whose machine Colab still lists without its name, as `[?] ENDPOINT` (`kind: listed-without-name`):
   the colab CLI has dropped its record of it, so nothing on this computer reaches or stops it, it may still bill, and
-  `cost` counts it as running; stop it on the Colab web page (Runtime > Manage sessions). `schu-colab watch NAME`
+  `cost` counts it as running; stop it on the Colab web page (Runtime > Manage sessions). `new NAME` refuses then
+  (also with `--reuse`), since it would be a second billed machine; `--another-machine` creates it anyway. A keepalive
+  of NAME goes on, logs `skip-unnamed` and sends no ping (no `colab exec` reaches NAME). `schu-colab watch NAME`
   blocks until Colab no longer lists NAME, then exits 69 the same way; it runs no cell, so it neither keeps the
   session alive nor extends its billing (use it instead of `sleep N; schu-colab cost NAME` in the background; its
   `--every` and `--timeout` take a unit: `30m`, `3h`). `cost`, `list` and `status` say `ended by Colab between T1 and

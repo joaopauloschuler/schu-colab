@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from schu_colab import jobs, kernel, presets, setupscript
+from schu_colab import jobs, kernel, presets, runlimit, setupscript
 from schu_colab.errors import SchuColabError
 from schu_colab.recipes import SECTIONS, Recipe, load_recipe
 from schu_colab.setupscript import ItemTime
@@ -207,6 +207,7 @@ def _run_setup(args: argparse.Namespace) -> dict[str, Any]:
     from schu_colab.routes import open_session  # routes imports ssh, which imports this module
     recipes, script = compile_args(args)
     session = open_session(args.name, args.route)
+    runlimit.warn_near_limit(args.name, session.say)
     report = run_setup_script(session, recipes, script, session.say if args.json else _print_now)
     return {"command": "setup", "ok": report.ok, **report.as_dict()}
 
@@ -240,7 +241,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "lines, the script's fixed first 200 bytes, the job's log gzip-compressed and base64-encoded, "
                     "whose ### lines name each item, a run line by its first 60 characters), not the script. A script "
                     "whose start over SSH is one argument over 131,072 bytes (about 64 KB of script) is refused "
-                    "before anything runs, on both routes: split the recipe.")
+                    "before anything runs, on both routes: split the recipe. The job's log is also kept on this "
+                    "computer as it is read (see `schu-colab job logs --help`). Warns on stderr, without refusing, "
+                    f"when less than {runlimit.WARN_HOURS:g} h is left before {runlimit.LIMIT_SOURCE} "
+                    f"({runlimit.NOT_GUARANTEED}).")
     parser.add_argument("name", metavar="NAME")
     add_route_option(parser)
     parser.add_argument("recipes", nargs="*", metavar="RECIPE", help="recipe files (YAML)")

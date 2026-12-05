@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from schu_colab import cli, kernel, keepalive, sessions
+from schu_colab import cli, kernel, keepalive, ledger, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult
 
@@ -140,6 +140,19 @@ def test_a_gone_session_ends_the_loop_without_any_exec(fake: FakeColab) -> None:
     assert fake.verbs() == ["sessions"] and clock.slept == []
 
 
+def test_a_session_listed_without_its_name_does_not_end_the_loop_and_gets_no_ping(fake: FakeColab) -> None:
+    ledger.record_new("ltx", "L4", "Standard", "gpu-l4-s-ass1a1-2kplqnxw0eyqp")
+    fake.listed = [LTX.replace("[ltx]", "[?]")]
+    clock, lines = Clock(), []
+    loop = _loop(clock, lines, every=600.0, hours=0.5)
+    assert loop.run() == "stop after 0.5 h"
+    unnamed = [line for line in lines if " skip-unnamed (" in line]
+    assert len(unnamed) == 3 and "as [?]" in unnamed[0] and "answers 'not found'" in unnamed[0]
+    assert "exec" not in fake.verbs()
+    fake.listed = []
+    assert _loop(Clock(), []).round() == "gone"
+
+
 def test_sigterm_ends_the_loop_and_restores_the_handler(fake: FakeColab) -> None:
     clock, lines = Clock(), []
     loop = _loop(clock, lines)
@@ -185,7 +198,7 @@ def test_start_runs_a_detached_process_and_reports_the_rate(fake: FakeColab, mon
         assert started == [[sys.executable, "-m", "schu_colab", "keepalive", "ltx", "--foreground",
                             "--every", "300s", "--hours", "2"]]
         assert result["started"] is True and result["keepalive"]["running"] is True
-        assert result["units_per_hour"] == 1.94 and result["max_units"] == 3.88
+        assert result["units_per_hour"] == 2.73 and result["max_units"] == 5.46
         again = keepalive.start_keepalive("ltx", every=300, hours=2, sleep=lambda seconds: None)
         assert again["started"] is False and len(started) == 1
         with pytest.raises(SchuColabError, match="already runs") as error:

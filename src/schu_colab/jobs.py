@@ -34,11 +34,11 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Union
 
-from schu_colab import ledger
-from schu_colab.errors import SchuColabError
+from schu_colab import joblogs, ledger, runlimit
+from schu_colab.errors import GONE, SchuColabError
 from schu_colab.process import last_line
 from schu_colab.ssh import DEFAULT_CWD, NO_CWD
 
@@ -310,7 +310,8 @@ class JobStatus:
 class LogChunk:
     """Log text of one job from byte ``offset`` to ``next_offset``; ``size`` is the log's size then and
     ``done`` whether the job had ended (then ``next_offset == size`` means the whole log was read, and
-    ``exit_code`` is the job's); ``runner`` is ``running``, ``starting`` or ``lost`` (see :func:`logs_script`)."""
+    ``exit_code`` is the job's); ``runner`` is ``running``, ``starting`` or ``lost`` (see :func:`logs_script`);
+    ``raw`` the bytes of ``text`` as read (not in :meth:`as_dict`)."""
 
     id: str
     text: str
@@ -320,13 +321,16 @@ class LogChunk:
     done: bool
     exit_code: int | None = None
     runner: str = "running"
+    raw: bytes = field(default=b"", repr=False, compare=False)
 
     @property
     def complete(self) -> bool:
         return self.done and self.next_offset >= self.size
 
     def as_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "complete": self.complete}
+        document = asdict(self)
+        del document["raw"]
+        return {**document, "complete": self.complete}
 
 
 def _number(text: str) -> float | None:
@@ -402,7 +406,20 @@ def parse_logs(job_id: str, offset: int, output: str) -> LogChunk | None:
     done = exit_text != "-"
     keep = len(data) if done and offset + len(data) >= size else _complete_utf8(data)
     return LogChunk(job_id, data[:keep].decode("utf-8", "replace"), offset, offset + keep, size, done,
-                    _integer(exit_text) if done else None, runner)
+                    _integer(exit_text) if done else None, runner, data[:keep])
+
+
+def keep_copy(name: str, chunk: LogChunk) -> None:
+    """Add what ``chunk`` (a read of a job's log on session ``name``) holds to the job's copy on this computer
+    (:func:`schu_colab.joblogs.keep`)."""
+    joblogs.keep(name, chunk.id, chunk.offset, chunk.raw, chunk.size, chunk.done, chunk.exit_code)
+
+
+def lost_text(name: str, job_id: str) -> Callable[[], str]:
+    """What :class:`schu_colab.watch.Presence` says is lost with the session ``name`` for job ``job_id``, worked out
+    when the error is raised (a copy of the log may exist by then)."""
+    from schu_colab import watch  # watch imports sessions, which imports ssh, which imports this module
+    return lambda: watch.lost_files(job_dir(job_id, root_of(job_id)), name)
 
 
 def stuck(chunk: LogChunk, name: str, root: str, starting_since: float | None, now: float) -> SchuColabError | None:
@@ -479,6 +496,36 @@ def status(session: VmSession, job_id: str) -> JobStatus:
     return found[0] if found else JobStatus(job_id, "gone")
 
 
+#: The line between the status and the log part of :func:`poll`'s snippet.
+POLL_SEPARATOR = "schu-colab-log-part"
+
+
+def poll(session: VmSession, job_id: str) -> JobStatus:
+    """:func:`status` of job ``job_id``, for ``job wait``: when its log's copy on this computer wants more
+    (:func:`schu_colab.joblogs.wanted_from`), the same call (one SSH command, or one cell over the kernel route) also
+    reads the log's new bytes and adds them to the copy."""
+    check_id(job_id)
+    root = root_of(job_id)
+    offset = joblogs.wanted_from(session.name, job_id)
+    if offset is None:
+        return status(session, job_id)
+    kernel = session.route == "kernel"
+    limit = min(KERNEL_LOG_CHUNK if kernel else LOG_CHUNK, joblogs.JOB_CAP - offset)
+    script = (f"( {status_script([job_id], root)}\n)\necho {POLL_SEPARATOR}\n"
+              f"( {logs_script(job_id, offset, limit, root, packed=kernel)}\n)")
+    output = run_script(session, script, f"job status {job_id}")
+    head, _, tail = output.partition(f"{POLL_SEPARATOR}\n")
+    found = _recorded(session, parse_status(head))
+    if tail.strip():
+        try:
+            chunk = parse_logs(job_id, offset, tail)
+        except (SchuColabError, ValueError, OSError, EOFError):  # an unreadable log part leaves the copy as it was
+            chunk = None
+        if chunk is not None:
+            keep_copy(session.name, chunk)
+    return found[0] if found else JobStatus(job_id, "gone")
+
+
 def jobs(session: VmSession) -> list[JobStatus]:
     """Every job on the session, oldest first."""
     return _recorded(session, parse_status(run_script(session, status_script((), JOBS_DIR), "listing jobs")))
@@ -502,6 +549,7 @@ def logs(session: VmSession, job_id: str, offset: int = 0, limit: int | None = N
     chunk = parse_logs(job_id, offset, output)
     if chunk is None:
         raise _gone(session, job_id)
+    keep_copy(session.name, chunk)
     return chunk
 
 
@@ -513,8 +561,7 @@ def follow(session: VmSession, job_id: str, offset: int = 0, out: Callable[[str]
     ended raises :func:`schu_colab.watch.ended_error` (:class:`schu_colab.watch.Presence`)."""
     from schu_colab import watch  # watch imports sessions, which imports ssh, which imports this module
     starting_since: float | None = None
-    presence = watch.Presence(session.name, watch.lost_files(job_dir(job_id, root_of(job_id))), sleep=sleep,
-                              clock=clock)
+    presence = watch.Presence(session.name, lost_text(session.name, job_id), sleep=sleep, clock=clock)
     while True:
         try:
             chunk = logs(session, job_id, offset)
@@ -547,11 +594,10 @@ def wait(session: VmSession, job_id: str, timeout: float | None = None, sleep: C
     deadline = None if timeout is None else clock() + timeout
     polls = 0
     starting_since: float | None = None
-    presence = watch.Presence(session.name, watch.lost_files(job_dir(job_id, root_of(job_id))), sleep=sleep,
-                              clock=clock)
+    presence = watch.Presence(session.name, lost_text(session.name, job_id), sleep=sleep, clock=clock)
     while True:
         try:
-            job = status(session, job_id)
+            job = poll(session, job_id)
         except SchuColabError as error:
             presence.failed(error, retry=deadline is None or clock() < deadline)
             continue
@@ -621,6 +667,7 @@ def _run_start(args: argparse.Namespace) -> dict[str, Any]:
     words = args.passed
     command: str | list[str] = words[0] if len(words) == 1 else words
     session = _session(args)
+    runlimit.warn_near_limit(args.name, session.say)
     job = start(session, command, args.cwd, args.id)
     return {"command": "job start", "ok": True, "session": args.name, "route": session.route, **job.as_dict()}
 
@@ -644,8 +691,37 @@ def _write(text: str) -> None:
     sys.stdout.flush()
 
 
+def _from_copy(args: argparse.Namespace, error: SchuColabError) -> dict[str, Any]:
+    """``job logs`` of a session that has ended (or that no colab command reaches, ``error``): the job's log as its
+    copy on this computer has it, with a note on stderr that it is a copy and how far it reaches; ``error`` itself
+    when there is no copy."""
+    copy = joblogs.find(args.name, check_id(args.id))
+    if copy is None:
+        raise error
+    data = joblogs.read(copy, args.offset)
+    text = data.decode("utf-8", "replace")
+    ended = error.kind == GONE or error.details.get("stopped") is not None
+    state = "has ended" if ended and not error.details.get("still_listed") else "cannot be reached from here"
+    note = (f"(the session {args.name} {state}; this is the copy of the log of job {args.id} kept on this computer, "
+            f"{copy.path}: {joblogs.describe(copy)})")
+    if not args.json:
+        _write(text)
+        if text and not text.endswith("\n"):
+            _write("\n")
+        print(note, file=sys.stderr, flush=True)
+    return {"command": "job logs", "ok": True, "session": args.name, "id": args.id, "copy": copy.as_dict(),
+            "text": text, "offset": args.offset, "next_offset": args.offset + len(data), "size": copy.size,
+            "complete": copy.complete, "note": note, "session_error": {"kind": error.kind, "error": error.message}}
+
+
 def _run_logs(args: argparse.Namespace) -> dict[str, Any]:
-    session = _session(args)
+    from schu_colab import watch  # watch imports sessions, which imports ssh, which imports this module
+    try:
+        session = _session(args)
+    except SchuColabError as error:
+        if error.kind not in (GONE, watch.STOPPED, watch.UNNAMED):
+            raise
+        return _from_copy(args, error)
     if args.follow:
         chunk = follow(session, args.id, args.offset, None if args.json else _write)
         return {"command": "job logs", "ok": True, "session": args.name, "route": session.route, **chunk.as_dict(),
@@ -687,6 +763,14 @@ def _render_list(result: dict[str, Any]) -> str:
     return "\n".join(format_job(JobStatus(**job)) for job in result["jobs"]) or "no jobs"
 
 
+#: What the help of ``job`` says of the log copies (:mod:`schu_colab.joblogs`).
+COPY_HELP = (f"Every log read (job logs, --follow, job wait, run over the kernel route, setup) is also kept on this "
+             f"computer, in {joblogs.COPY_DIR}/NAME/START/ID.log (folders 0700, files 0600; START is the session's "
+             f"start in the ledger, so a session schu-colab did not create gets no copy): at most "
+             f"{joblogs.JOB_CAP // (1024 * 1024)} MiB per job (its start) and {joblogs.TOTAL_CAP // (1024 * 1024)} MiB "
+             f"in all, the copies changed longest ago removed first; {joblogs.OFF_ENV}=off turns copying off.")
+
+
 def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.ArgumentParser) -> None:
     """Register ``schu-colab job start|status|list|logs|wait|kill``."""
     from schu_colab.routes import add_route_option  # routes imports ssh, which imports this module
@@ -696,7 +780,7 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                     "cmd, pid, log (stdout and stderr), started/ended times and exit code. Every verb goes over SSH, "
                     "or through `colab exec` (the kernel route, said on stderr; --json: route) when Colab refuses "
                     "SSH with HTTP 403 or with --route kernel; both routes use the same folders, so a job started "
-                    "over one is read over the other.")
+                    f"over one is read over the other. {COPY_HELP}")
     verbs = job.add_subparsers(dest="job_command", metavar="VERB", required=True)
 
     def verb(name: str, help_text: str, description: str) -> argparse.ArgumentParser:
@@ -708,7 +792,9 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     start_parser = verb("start", "start a command detached; print its id",
                         "Start COMMAND detached on the session NAME in /content (or --cwd) and print the job id. "
                         "One word is a shell line; several words are quoted one by one. The same command under the id of a running "
-                        "job returns that job; another command under a taken id is refused.")
+                        "job returns that job; another command under a taken id is refused. Warns on stderr, without "
+                        f"refusing, when less than {runlimit.WARN_HOURS:g} h is left before {runlimit.LIMIT_SOURCE} "
+                        f"({runlimit.NOT_GUARANTEED}).")
     start_parser.usage = "schu-colab job start NAME [--cwd DIR] [--id ID] [--route auto|ssh|kernel] [--json] -- COMMAND..."
     start_parser.add_argument("--cwd", metavar="DIR", help=f"the folder on the VM (default {DEFAULT_CWD})")
     start_parser.add_argument("--id", metavar="ID", help="the job id (default: HHMMSS-xxxx)")
@@ -724,7 +810,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                        f"Print the log of job ID from byte --from (default 0), at most {LOG_CHUNK // (1024 * 1024)} MiB "
                        "per call; when more remains, the next offset is printed on stderr (--json: next_offset), and "
                        "--from NEXT_OFFSET reads on from there. --follow reads everything and streams until the job "
-                       "ends.")
+                       "ends. When the session has ended (or Colab lists it without its name), it prints the copy kept "
+                       "on this computer instead, from --from, and says on stderr that it is a copy, how far it "
+                       "reaches and that later output is lost (--json: copy, note); without a copy it fails as the "
+                       f"session check does. {COPY_HELP}")
     logs_parser.add_argument("id", metavar="ID")
     logs_parser.add_argument("--from", dest="offset", type=int, default=0, metavar="OFFSET",
                              help="the byte offset to start at")
@@ -734,7 +823,10 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
                        f"Poll job ID until it ends and exit with its exit code; exit {WAIT_TIMED_OUT} when "
                        "--timeout passes first (the job goes on; --json says timed_out); exit 69 when the session has "
                        "ended without `schu-colab stop` (`colab sessions`, read once a minute and after a failed poll, "
-                       "no longer lists it; --json: kind gone). `logs --follow` ends the same way.")
+                       "no longer lists it; --json: kind gone). `logs --follow` ends the same way. Each status poll "
+                       "also fetches the log's new bytes for its copy on this computer, in the same SSH call or "
+                       "colab exec cell (no extra cell; over the kernel route they also land in the colab CLI's "
+                       "history file, about 1.3 times their gzip-compressed size).")
     wait_parser.add_argument("id", metavar="ID")
     wait_parser.add_argument("--timeout", type=float, metavar="SECONDS",
                              help="stop waiting after this many seconds (a number of seconds: 3600 is one hour)")

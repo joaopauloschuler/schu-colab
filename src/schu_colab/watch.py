@@ -29,9 +29,10 @@ import sys
 import time
 from collections.abc import Callable
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any
 
-from schu_colab import ledger, sessions
+from schu_colab import joblogs, ledger, sessions
 from schu_colab.errors import GONE, GONE_EXIT, SchuColabError
 
 #: How often a waiting loop reads ``colab sessions`` while its polls answer (one HTTP call to Colab, 8 to 12 s).
@@ -58,12 +59,24 @@ def _say_on_stderr(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-def lost_files(job_folder: str = "") -> str:
-    """What is lost with the Colab machine, and where a copy on this computer is (none is kept): the log of the job
-    in ``job_folder`` on the Colab machine, or every file there when no job is named."""
+def lost_files(job_folder: str = "", session: str = "") -> str:
+    """What is lost with the Colab machine of ``session``, and the copy on this computer (:mod:`schu_colab.joblogs`)
+    when one exists: the log of the job in ``job_folder`` on the Colab machine, or every file there when no job is
+    named."""
     if job_folder:
-        return f"The log {job_folder}/log on the Colab machine is lost with it; schu-colab keeps no copy of it on this computer"
-    return "Every file on the Colab machine is lost with it, job logs included; schu-colab keeps no copy of them on this computer"
+        job_id = PurePosixPath(job_folder).name
+        copy = joblogs.find(session, job_id) if session else None
+        lost = f"The log {job_folder}/log on the Colab machine is lost with it"
+        if copy is None:
+            return f"{lost}; schu-colab has no copy of it on this computer"
+        return (f"{lost}; schu-colab keeps a copy of it on this computer, {copy.path}: {joblogs.describe(copy)} "
+                f"(`schu-colab job logs {session} {job_id}` prints it)")
+    lost = "Every file on the Colab machine is lost with it, job logs included"
+    copies, folder = joblogs.count(session) if session else (0, None)
+    if not copies:
+        return f"{lost}; schu-colab has no copy of a job log of it on this computer"
+    return (f"{lost}; schu-colab keeps copies of the {copies} job log{'s' if copies > 1 else ''} it read on this "
+            f"computer, in {folder} (`schu-colab job logs {session} ID` prints one)")
 
 
 def _when(moment: datetime | None) -> str:
@@ -80,8 +93,9 @@ def ended_error(name: str, files: str = "", reason: str = "",
     this process last saw it answer): kind :data:`schu_colab.errors.GONE` (exit 69) when it ended without ``schu-colab
     stop``, :data:`STOPPED` (exit 2, ``next: schu-colab new NAME ...``) when ``schu-colab stop`` stopped it or is
     stopping it. ``reason`` replaces "Colab no longer lists it"; ``listed``: Colab still lists it (its kernel is
-    lost); ``files``: :func:`lost_files` (default: every file). Reads the ledger only."""
-    files = files or lost_files()
+    lost); ``files``: :func:`lost_files` (default: every file). Reads the ledger (and the folder of log copies)
+    only."""
+    files = files or lost_files(session=name)
     reason = reason.rstrip(". ")
     run = ledger.current().get(name)
     now = ledger.utc_now()
@@ -182,9 +196,10 @@ def lost_or_unreachable(name: str, what: str, sleep: Callable[[float], None] = t
 
 class Presence:
     """Whether the session ``name`` a loop waits on still runs (see the module docstring); ``files``
-    (:func:`lost_files`) says in the error what is lost with the Colab machine."""
+    (:func:`lost_files`, or a function that gives it when the error is raised) says in the error what is lost with the
+    Colab machine."""
 
-    def __init__(self, name: str, files: str = "", say: Say = _say_on_stderr,
+    def __init__(self, name: str, files: str | Callable[[], str] = "", say: Say = _say_on_stderr,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
                  every: float = CHECK_EVERY) -> None:
         self.name = name
@@ -201,7 +216,8 @@ class Presence:
 
     def ended(self, reason: str = "", listed: bool = False) -> SchuColabError:
         """:func:`ended_error` for this session."""
-        return ended_error(self.name, self.files, reason, self.last_answered, listed)
+        files = self.files() if callable(self.files) else self.files
+        return ended_error(self.name, files, reason, self.last_answered, listed)
 
     def check(self, answering: bool = False) -> bool:
         """Read ``colab sessions`` now: raise :meth:`ended` when the session left it (or another machine has its

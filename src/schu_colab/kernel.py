@@ -365,7 +365,8 @@ def start_detached(name: str, line: str, job_id: str, cwd: str | None = None, ro
 
 def _read_log(name: str, job_id: str, offset: int, folder: str, say: Say, sleep: Callable[[float], None]
               ) -> jobs.LogChunk:
-    """One log read of :func:`follow` (one cell)."""
+    """One log read of :func:`follow` (one cell); what it read goes to the log's copy on this computer
+    (:func:`schu_colab.jobs.keep_copy`)."""
     answer = run_snippet(name, jobs.logs_script(job_id, offset, jobs.KERNEL_LOG_CHUNK, folder, packed=True),
                          SNIPPET_SECONDS, say, sleep)
     if answer.exit != 0:
@@ -374,6 +375,7 @@ def _read_log(name: str, job_id: str, offset: int, folder: str, say: Say, sleep:
     chunk = jobs.parse_logs(job_id, offset, answer.stdout)
     if chunk is None:
         raise SchuColabError(f"the folder {folder}/{job_id} is gone from {name}", f"schu-colab status {name}")
+    jobs.keep_copy(name, chunk)
     return chunk
 
 
@@ -390,7 +392,7 @@ def follow(name: str, job_id: str, root: str | None = None, out: Callable[[str],
     deadline = None if seconds is None else clock() + seconds
     offset, pause, text = 0, FOLLOW_PAUSE, []
     starting_since: float | None = None
-    presence = watch.Presence(name, watch.lost_files(jobs.job_dir(job_id, folder)), say, sleep, clock)
+    presence = watch.Presence(name, jobs.lost_text(name, job_id), say, sleep, clock)
     while True:
         try:
             chunk = _read_log(name, job_id, offset, folder, say, sleep)

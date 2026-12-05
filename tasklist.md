@@ -501,7 +501,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      use a fake tree). Tests: `tests/test_localprocs.py` 33, `tests/test_doctor.py` 17, `tests/test_keepalive.py`
      45, `tests/test_kernel.py` 23, `tests/test_reset.py` 58 (176 passed in 9.9 s); whole run 893 passed in 58.3 s
      (865 in 61.2 s at `ab0e68a`). No live check.
-- [~] **Step 36 — a session that Colab ends by itself.** Items 1, 2 and 4 done (Part E); 3 and 5 are Part F. Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
+- [x] **Step 36 — a session that Colab ends by itself.** Items 1, 2 and 4 done (Part E); 3 and 5 done (Part F). Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
   after 12.56 h (created 2026-12-03 17:17, last seen running 2026-12-04 05:50); the cause is unknown. A coding
   agent's wait on a job of that session did not return for about 4 hours, and all job logs on the VM were lost.
   The owner states that an L4 session is limited to 24 hours of continuous run. Five items:
@@ -582,6 +582,21 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   3. **Age and time left.** `status`, `list` and `cost` show the session's age and the hours left before the
      24-hour limit; `job start` and `new --reuse` warn when less than a stated margin is left. Confirm the limit
      per accelerator first (the owner named it for the L4).
+     Done 2026-12-04 23:58 (-03), Part F. The limit: neither the colab CLI 0.8.0 source (read under
+     `/home/bpsa/x/lib/python3.12/site-packages/colab_cli`) nor its help names a limit on run time; its assignment
+     records carry no start time either. The only source is the owner's statement of 2026-12-04 (an L4 session is
+     limited to 24 hours of continuous run), so `src/schu_colab/runlimit.py` `RUN_LIMIT_HOURS = {"L4": 24.0}` is the
+     one table, and every other accelerator's limit is unknown (age only). It is not a guarantee: Colab ended
+     `qg-l4b` after 12.56 h; the texts say so (`runlimit.LIMIT_SOURCE`, `NOT_GUARANTEED`). Age = now minus the
+     ledger's `new` (`runlimit.age_hours`); a session schu-colab did not create shows `unknown start, age unknown`.
+     `list` and `status` (`sessions.with_hours`, JSON `age_hours`, `limit_hours`, `hours_left`) print `age 4.49 h,
+     0.36 units so far` and for an L4 `..., 4.00 h left of 24 h`; `cost` prints `running, age 2.00 h, 22.00 h left
+     of 24 h` for a running session (`SessionCost` gets the same three fields). `job start`, `setup` and `new
+     --reuse` call `runlimit.warn_near_limit`: a line on stderr when less than `WARN_HOURS` (2 h) is left (or the
+     limit has passed), never a refusal. Tests: `tests/test_runlimit.py` (7), 3 in `tests/test_sessions.py`, 1 in
+     `tests/test_cost.py`. Live on `sc-dev` (CPU): `list` and `status sc-dev` printed `sc-dev CPU | Standard | 0.08
+     units/h (colab usage) | age 4.49 h` (no limit for CPU), `cost sc-dev` printed `running, age 4.49 h | 4.49 h |
+     0.36 units at 0.08 units/h (colab usage)`.
   4. **The end time.** `cost` printed `ended by Colab (time unknown)`. Record the last time the session answered
      (every schu-colab command that reaches it updates it) and print "ended by Colab between T1 and T2".
      Done 2026-12-04 23:10 (-03), Part E. `seen` was written by `sessions.list_sessions` (each listed session),
@@ -614,9 +629,85 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   5. **Job logs kept on the local computer.** When a job ends, or at each `job wait` poll, copy the new part of
      its log to a folder on the local computer (off by default for large logs; a size limit), so a session that
      ends does not take the log with it.
-- [ ] **Step 37 — the billing rate shown for an L4.** On 2026-12-03 and 2026-12-04 `new` and `list` printed
+     Done 2026-12-04 23:58 (-03), Part F: `src/schu_colab/joblogs.py`. Decided: on by default, with caps, because
+     the local disk is the only place a log outlives its session and the caps keep the folder small on a disk with
+     about 3 GB free: at most 32 MiB per job (`JOB_CAP`, the log's first 32 MiB; the copy then says where it stops)
+     and 256 MiB in all (`TOTAL_CAP`, the copies changed longest ago removed first); `SCHU_COLAB_LOG_COPIES=off`
+     turns it off. Where: `~/.local/share/schu-colab/job-logs/NAME/START/ID.log` and `ID.json` (START = the ledger's
+     `new` time of NAME, so a new session of the same name gets another folder; a session schu-colab did not create
+     gets no copy), folders 0700, files 0600, appended under `flock`, from byte 0 without gaps. Who copies: what
+     the readers read anyway, through two functions: `jobs.logs` (so `job logs`, `job logs --follow`, `setup` over
+     SSH, `distill`/`benchmark --wait`) and `kernel._read_log` (so `run` over the kernel route and `setup` there)
+     call `jobs.keep_copy`. `job wait` reads only the status otherwise: its poll (`jobs.poll`) now puts the log read
+     from the copy's end into the same snippet, so over SSH it is the same `ssh` call and over the kernel route the
+     same cell (no extra cell; the cost there: the cell prints the new bytes gzip-compressed and base64-encoded, up
+     to 256 KiB of log per poll, and the colab CLI's history file grows by about 1.3 times their compressed size, as
+     for a `job logs`; chosen because a wait is often the only reader of a long job). `job logs NAME ID` for a
+     session that has ended (kind `gone` or `stopped`) or that Colab lists without its name prints the copy from
+     `--from`, exit 0, and says on stderr `(the session NAME has ended; this is the copy of the log of job ID kept on
+     this computer, PATH: bytes 0 to N of the log; at the last read, TIME, ...)` with whether the job had ended
+     and what is lost (`--json`: `copy`, `note`, `session_error`); without a copy the session error stands.
+     `watch.lost_files(job_folder, session)` names the copy (`schu-colab keeps a copy of it on this computer, PATH:
+     ...`) or says `has no copy`; without a job, the folder and count of the session's copies; `Presence` works it
+     out when it raises (`jobs.lost_text`). `tests/conftest.py` points `joblogs.COPY_DIR` into `tmp_path`. Tests:
+     `tests/test_joblogs.py` (12, 1.8 s; the kernel ones run the VM scripts through the fake `colab exec`); whole run
+     (all of Part F) 963 passed in 62.8 to 71.2 s in four runs (936 in 61.9 s at `2df2c52`; the five suites
+     the change touches most, `test_kernel`, `test_kernel_files`, `test_setup`, `test_jobs`, `test_watch`: 36.1 s
+     before, 36.9 s after, so most of the rise is this computer's load). Live:
+     on `sc-dev` a 30-second job (`for i in $(seq 1 30); do echo "line $i $(date +%T)"; sleep 1; done`, id `copy30`,
+     `--route kernel`), `job wait sc-dev copy30 --route kernel` (33.7 s here): `copy30.log` mode 600, 501 bytes, 30
+     lines `line 1 02:55:47` to `line 30 02:56:16` (VM clock, UTC), folders 700, `copy30.json` `done: true,
+     exit_code: 0`; `job logs sc-dev copy30` printed the same lines from the VM. Second CPU session `sc-gone2`
+     (created for this check, ended by it): job `known` (`echo alpha; echo beta; echo gamma`), `job wait`, then
+     `colab stop -s sc-gone2` called directly; `job logs sc-gone2 known` printed `alpha`, `beta`, `gamma` and `(the
+     session sc-gone2 has ended; this is the copy of the log of job known kept on this computer, .../sc-gone2/
+     20261205T025644Z/known.log: bytes 0 to 17 of the log; at the last read, 2026-12-04 23:56:58 -0300, the job had
+     ended (exit 0) and this is its whole log)`, exit 0; `job wait sc-gone2 known` ended with exit 69 and `schu-colab
+     keeps copies of the 1 job log it read on this computer, in .../sc-gone2/20261205T025644Z`; `list` shows
+     `sc-gone2` only as `ended by Colab between 2026-12-04 23:56 and 2026-12-04 23:57`.
+  Also in Part F, the two defects the review of `2df2c52` named (a session whose machine Colab lists as `[?]`):
+     `keepalive.py` `Keepalive.round` matched by name and ended with `gone`; now such a round is `skip-unnamed` (its
+     log line names the machine and says the ping cannot reach it), sends no ping and the loop goes on until
+     `--hours` or until the machine leaves the list (`gone`). No ping: the colab CLI 0.8.0 `colab exec -s NAME` looks
+     NAME up only in its own record (`common.py` `State.get_session`: `store.get(name)`, then `Session 'NAME' not
+     found.`), which it has dropped. `sessions.new_session` refuses `new NAME` (also with `--reuse`) while the
+     ledger's machine of NAME is listed without its name (kind `listed-without-name`, exit 2, `next: schu-colab new
+     NAME --gpu HW --another-machine`); `--another-machine` creates the second machine anyway. Tests: 1 in
+     `tests/test_keepalive.py`, 1 in `tests/test_sessions.py`.
+- [x] **Step 37 — the billing rate shown for an L4.** On 2026-12-03 and 2026-12-04 `new` and `list` printed
   `L4 | Standard | 1.94 units/h` for `qg-l4b` and `qg-l4c`, while the `account (colab usage)` line of `cost`
   printed `rate now 2.73 units/h` with that one session active. `cost` itself charged 24.36 units for 12.56 h
   (1.94 units/h). Find which number the balance follows (the balance fell from about 1255 to 1221.16 units over
   14.93 session hours of the three sessions `qg-l4`, `qg-l4b`, `qg-l4c`, about 2.3 units/h, with other use of the
   account not excluded) and make `new`, `list` and `cost` print the same, true rate.
+  Done 2026-12-04 23:58 (-03), Part F. Where each number came from: `1.94 units/h` is
+  `sessions.COST_PER_HOUR[("L4", "Standard")]`, a number measured in schu-video-generator's L4 runs, printed by
+  `new` and `list` (`SessionInfo.as_dict`) and multiplied by the hours in `cost` (`costs.rate`), so 12.56 h x 1.94
+  = 24.36 units. `rate now 2.73 units/h` is the colab CLI's `colab usage` (`commands/usage.py`,
+  `consumption.py`: `GET /tun/m/ccu-info`, fields `currentBalance`, `consumptionRateHourly`, `assignmentsCount`,
+  printed as `Current balance: ... compute units`, `Usage rate: .../hr`, `Active assignments: N`): the account's
+  rate over all its assignments, no rate per session. Its real output at 23:42 with `sc-dev` the only session:
+  `Current balance: 1214.27 compute units`, `Usage rate: 0.08/hr`, `Active assignments: 1` (the table's CPU
+  Standard 0.08). Which one the balance follows: `qg-l4c`, 2026-12-04 09:53 to 12:13 (-03), 2.33 h, the only
+  session then:
+  | interval | balance | drop | session hours | units/h |
+  |---|---|---|---|---|
+  | 09:50 to 11:00 | 1227.51 to 1224.58 | 2.93 | 1.12 | 2.62 |
+  | 11:00 to 11:46 | 1224.58 to 1222.52 | 2.06 | 0.76 | 2.71 |
+  | 11:46 to after the stop | 1222.52 to 1221.16 | 1.36 | 0.45 | 3.02 |
+  | whole run | 1227.51 to 1221.16 | 6.35 | 2.33 | 2.73 |
+  The balance follows `colab usage`'s 2.73; at 1.94 the run would have cost 4.52 units, not 6.35. The table was out
+  of date: L4 Standard is now 2.73 (`measured`, the source in the comment). The CPU entries (0.08, 0.26) stay
+  `measured` (`colab usage` with that session alone; 0.08 seen again today); T4, A100, H100 stay `approximate`
+  (`~`, public Colab Pro rates, not checked: no GPU session was created). Colab's own rate wins for a running session
+  when `colab usage` counts one active assignment (then the account's rate is that session's):
+  `costs.reported_rate`, used by `list` (when it lists one session; with more no `colab usage` call), `status`, `new`
+  (`cost_source: colab usage`, text `0.08 units/h (colab usage)`) and `cost` (`build_report`: that session's units
+  at that rate, `rate_source`, text `... units at 2.73 units/h (colab usage)`); with two or more sessions the table
+  is the estimate. Past charges: the ledger stores events, not charges or rates, so `cost` counts every past
+  session again at today's table rate (`qg-l4b`: 12.56 h, 34.29 units instead of 24.36); the help of `cost` says so.
+  Not explained: the task's 1255 to 1221.16 units over 14.93 h (2.3 units/h); at 2.73 those hours cost 40.8 units;
+  the time of the 1255 reading is not recorded, so it may postdate part of `qg-l4b`. Tests: 2 in
+  `tests/test_cost.py` (the rate from `colab usage`, the 2026-12-04 arithmetic), 1 in `tests/test_sessions.py`;
+  numbers updated in `tests/test_cost.py`, `tests/test_keepalive.py`, `tests/test_sessions.py`. Live: `cost sc-dev`
+  printed `account (colab usage): balance 1214.25 units, rate now 0.08 units/h, 1 active`.
