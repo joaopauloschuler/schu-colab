@@ -12,8 +12,9 @@ left of the old ones and open a new one.
   nothing ends. Only after a 429 refusal (or with ``force``): the VM side, then the local side, then a new master,
   tried again while Colab still refuses it, for up to :data:`RELEASE_SECONDS`. Colab must list the session before
   every open: ``colab ssh --proxy-mode`` creates a missing one.
-- **VM side**: :data:`VM_SCRIPT`, sent with ``colab exec`` (the kernel channel, no SSH) inside one ``exec`` call
-  with a namespace of its own, so it binds no name in the notebook. It finds the sshd that owns the listening socket
+- **VM side**: :data:`VM_SCRIPT`, sent with ``colab exec`` (the kernel channel, no SSH) under the session's
+  ``colab exec`` lock (:func:`schu_colab.kernel.session_lock`, waited for at most :data:`LOCK_SECONDS`), inside one
+  ``exec`` call with a namespace of its own, so it binds no name in the notebook. It finds the sshd that owns the listening socket
   on ``127.0.0.1:SSHD_PORT`` (none found: it ends nothing), ends that sshd's per-connection processes and the
   processes under them that are still in their connection's SSH sessions (``setsid`` ones, detached jobs and
   services, keep running; so do processes already reparented away). A call that times out may leave the script
@@ -39,7 +40,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from schu_colab import forwards, sessions
+from schu_colab import forwards, kernel, localprocs, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line, run_command
 from schu_colab.ssh import LOCALHOST, REFUSED, Say, Session, end_master
@@ -202,51 +203,12 @@ def vm_payload(deadline: float) -> str:
 
 # -- local side ---------------------------------------------------------------------------------------
 
-def list_processes() -> list[tuple[int, list[str]]]:
-    """This user's processes as ``(pid, argument list)``, this process left out."""
-    found = []
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or int(entry.name) == os.getpid():
-            continue
-        try:
-            if entry.stat().st_uid != os.getuid():
-                continue
-            words = (entry / "cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        found.append((int(entry.name), [os.fsdecode(word) for word in words if word]))
-    return found
-
-
-def signal_process(pid: int, number: int) -> bool:
-    """Send signal ``number`` to ``pid``; False when it no longer exists or is not this user's."""
-    try:
-        os.kill(pid, number)
-    except (ProcessLookupError, PermissionError):
-        return False
-    return True
-
-
-def process_alive(pid: int) -> bool:
-    """Whether ``pid`` exists and is not a zombie."""
-    try:
-        return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[0] != b"Z"
-    except (OSError, IndexError):
-        return False
-
-
 def is_proxy(words: list[str], name: str) -> bool:
     """Whether ``words`` run ``colab ssh --proxy-mode`` for session ``name`` exactly (``-s NAME``, ``-sNAME``,
     ``--session NAME`` or ``--session=NAME``)."""
-    start = next((index for index, word in enumerate(words[:2]) if Path(word).name == "colab"), None)
-    if start is None or words[start + 1:start + 2] != ["ssh"]:
-        return False
-    rest = words[start + 2:]
-    if "--proxy-mode" not in rest:
-        return False
-    pairs = zip(rest, rest[1:])
-    return (f"--session={name}" in rest or f"-s{name}" in rest
-            or any(flag in ("-s", "--session") and value == name for flag, value in pairs))
+    call = localprocs.colab_call(words)
+    return (call is not None and call[0] == "ssh" and "--proxy-mode" in call[1]
+            and localprocs.names_session(call[1], name))
 
 
 def ssh_kind(words: list[str], control: Path) -> str | None:
@@ -260,18 +222,11 @@ def local_leftovers(name: str) -> list[dict[str, Any]]:
     """This user's processes of an SSH connection to ``name``: ``{"pid", "kind" (proxy, master or client), "args"}``."""
     control = Session(name).control_path
     found = []
-    for pid, words in list_processes():
-        kind = "proxy" if is_proxy(words, name) else ssh_kind(words, control)
+    for process in localprocs.list_processes():
+        kind = "proxy" if is_proxy(process.args, name) else ssh_kind(process.args, control)
         if kind:
-            found.append({"pid": pid, "kind": kind, "args": " ".join(words)[:200]})
+            found.append({"pid": process.pid, "kind": kind, "args": " ".join(process.args)[:200]})
     return found
-
-
-def _wait_gone(pids: list[int], sleep: Callable[[float], None], clock: Callable[[], float]) -> list[int]:
-    deadline = clock() + SIGNAL_WAIT
-    while clock() < deadline and any(process_alive(pid) for pid in pids):
-        sleep(0.2)
-    return [pid for pid in pids if process_alive(pid)]
 
 
 def end_local(name: str, sleep: Callable[[float], None] = time.sleep,
@@ -284,17 +239,17 @@ def end_local(name: str, sleep: Callable[[float], None] = time.sleep,
     pids = [item["pid"] for item in found]
     for item in found:
         if item["kind"] != "client":
-            signal_process(item["pid"], signal.SIGTERM)
-            signal_process(item["pid"], signal.SIGCONT)  # a stopped process acts on SIGTERM only once it runs
-    stuck = _wait_gone(pids, sleep, clock)
+            localprocs.signal_process(item["pid"], signal.SIGTERM)
+            localprocs.signal_process(item["pid"], signal.SIGCONT)  # a stopped process acts on SIGTERM only once it runs
+    stuck = localprocs.wait_gone(pids, sleep, clock, SIGNAL_WAIT)
     for pid in stuck:
-        signal_process(pid, signal.SIGTERM)
-        signal_process(pid, signal.SIGCONT)
-    stubborn = _wait_gone(stuck, sleep, clock)
+        localprocs.signal_process(pid, signal.SIGTERM)
+        localprocs.signal_process(pid, signal.SIGCONT)
+    stubborn = localprocs.wait_gone(stuck, sleep, clock, SIGNAL_WAIT)
     for pid in stubborn:
-        signal_process(pid, signal.SIGKILL)
+        localprocs.signal_process(pid, signal.SIGKILL)
     return {"master_ended": master_ended, "processes": found, "needed_sigterm": stuck, "needed_sigkill": stubborn,
-            "still_alive": [pid for pid in pids if process_alive(pid)]}
+            "still_alive": [pid for pid in pids if localprocs.process_alive(pid)]}
 
 
 # -- VM side ------------------------------------------------------------------------------------------
@@ -341,10 +296,16 @@ def end_on_vm(name: str, wall: Callable[[], float] = time.time) -> dict[str, Any
     with tempfile.TemporaryDirectory(prefix="schu-colab-reset-") as folder:
         script = Path(folder) / "reset.py"
         for attempt in range(1, VM_TRIES + 1):
-            sent = wall()
-            script.write_text(vm_payload(sent + VM_SECONDS - DEADLINE_SLACK), encoding="utf-8")
-            result = run_command([sessions.colab_program(), "exec", "-s", name, "--timeout", str(VM_IDLE_SECONDS),
-                                  "-f", str(script)], VM_SECONDS)
+            try:
+                with kernel.session_lock(name, LOCK_SECONDS):
+                    sent = wall()
+                    script.write_text(vm_payload(sent + VM_SECONDS - DEADLINE_SLACK), encoding="utf-8")
+                    result = run_command([sessions.colab_program(), "exec", "-s", name, "--timeout",
+                                          str(VM_IDLE_SECONDS), "-f", str(script)], VM_SECONDS)
+            except SchuColabError as error:
+                if error.kind != kernel.BUSY:
+                    raise
+                return {"ok": False, "tries": attempt, "error": "; ".join([*errors, error.message])}
             found = parse_vm_output(result.output)
             if found is not None and found["expired"]:
                 errors.append("the script ran after its deadline and ended nothing (the kernel was busy running a cell)")

@@ -4,10 +4,13 @@
   kernel, and schu-video-generator saw Colab end two L4 sessions used only over SSH. ``colab exec``
   runs code in the kernel.
 - **Round** (every ``every`` seconds, on a fixed grid from the start): ``colab sessions`` (NAME not
-  listed: ``gone``, the loop ends); skip when the colab CLI's history file for NAME changed within
-  ``every`` (another ``colab exec``/``repl`` finished in that time: the CLI writes its line when an
-  execution ends, so an exec still running does not count); else one ``colab exec``
-  that prints ``A + 1`` for a random ``A``. One line per round goes to the log.
+  listed: ``gone``, the loop ends); ``skip-recent`` when the colab CLI's history file for NAME changed within
+  ``every`` (another ``colab exec``/``repl`` finished in that time: the CLI writes its line when an execution ends,
+  so an exec still running does not count; every cell of schu-colab's kernel route is such an exec, and a
+  ``colab upload``/``download`` writes a line too); else one ``colab exec`` that prints ``A + 1`` for a random
+  ``A``, under the session's ``colab exec`` lock (:func:`schu_colab.kernel.session_lock`) taken without waiting:
+  when another schu-colab command holds it, the round is ``skip-busy``. One line per round goes to the log;
+  ``--status`` counts the rounds since the last start by kind.
 - **Lifetime**: ``start`` runs the loop as a detached process here. It ends after ``hours``, when the
   session is gone, on ``stop`` (also ``schu-colab stop NAME``) or SIGTERM. It never creates or
   stops a session. It keeps a billed session billing: that is its purpose.
@@ -31,7 +34,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from schu_colab import sessions
+from schu_colab import kernel, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import last_line, run_command, start_detached
 from schu_colab.ssh import short_hash
@@ -53,6 +56,11 @@ OWN_SLACK = 2.0
 START_CHECK_SECONDS = 1.0
 STOP_WAIT_SECONDS = 5.0
 MARK = "schu-colab-keepalive"
+#: The first word of a round's log line when it sends no ping, and what each means.
+SKIP_RECENT = "skip-recent"
+SKIP_BUSY = "skip-busy"
+SKIP_REASONS = {SKIP_RECENT: "another colab exec of the session ended within --every",
+                SKIP_BUSY: "another schu-colab command held the colab exec lock at ping time"}
 _DURATION = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?)([smh]?)")
 
 
@@ -82,7 +90,9 @@ def _check_settings(every: float, hours: float) -> None:
 
 @dataclass(frozen=True)
 class KeepaliveStatus:
-    """The keepalive of ``session``: ``running`` is true only while its process is alive; ``last`` is its last log line."""
+    """The keepalive of ``session``: ``running`` is true only while its process is alive; ``last`` is its last log
+    line; ``rounds`` counts the rounds since its last start by the first word of their line (``ok``,
+    ``skip-recent``, ``skip-busy``, ``no-answer:``, ...) and ``last_skip`` is the last skipped round's line."""
 
     session: str
     running: bool
@@ -92,6 +102,8 @@ class KeepaliveStatus:
     started: float | None = None
     log: str | None = None
     last: str = ""
+    rounds: dict[str, int] = field(default_factory=dict)
+    last_skip: str = ""
 
     @property
     def ends(self) -> float | None:
@@ -139,12 +151,27 @@ def _write_state(name: str, pid: int, every: float, hours: float, started: float
     temporary.replace(path)
 
 
-def _last_log_line(path: Path) -> str:
+def _read_log(path: Path) -> tuple[str, dict[str, int], str]:
+    """The last line of the keepalive log ``path``, the rounds since its last ``start:`` line counted by their first
+    word, and the last skipped round's line."""
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return ""
-    return lines[-1] if lines else ""
+        return "", {}, ""
+    rounds: dict[str, int] = {}
+    last_skip = ""
+    for line in lines:
+        words = line.split(" ", 3)
+        if len(words) < 4:
+            continue
+        kind = words[3].split(" ", 1)[0]
+        if kind == "start:":
+            rounds, last_skip = {}, ""
+        elif kind not in ("stop", "gone"):
+            rounds[kind] = rounds.get(kind, 0) + 1
+            if kind in SKIP_REASONS:
+                last_skip = line
+    return (lines[-1] if lines else ""), rounds, last_skip
 
 
 def keepalive_status(name: str) -> KeepaliveStatus:
@@ -154,8 +181,9 @@ def keepalive_status(name: str) -> KeepaliveStatus:
     if state is None:
         return KeepaliveStatus(name, False)
     pid = state["pid"]
+    last, rounds, last_skip = _read_log(log_file(name))
     return KeepaliveStatus(name, process_is_keepalive(pid, name), pid, state["every_seconds"], state["hours"],
-                           state["started"], str(log_file(name)), _last_log_line(log_file(name)))
+                           state["started"], str(log_file(name)), last, rounds, last_skip)
 
 
 def start_keepalive(name: str, every: float = EVERY_SECONDS, hours: float = HOURS,
@@ -264,17 +292,27 @@ class Keepalive:
         return moment if moment is not None and moment > self.own_until else None
 
     def ping(self) -> str:
-        """One ``colab exec`` printing ``A + 1``: ``ok rtt=Ns``, ``wrong-answer`` or ``no-answer: ...``."""
+        """One ``colab exec`` printing ``A + 1`` under the session's ``colab exec`` lock, taken without waiting:
+        ``ok rtt=Ns``, ``wrong-answer``, ``no-answer: ...``, or ``skip-busy (...)`` when another schu-colab command
+        holds the lock (it is talking to the kernel at that moment, which is kernel activity itself)."""
         number = self.rand()
         script = KEEPALIVE_DIR / f"{short_hash(self.name)}.py"
         script.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         script.write_text(f"print({MARK!r}, {number} + 1)\n", encoding="utf-8")
         start = self.wall()
         try:
-            result = run_command([sessions.colab_program(), "exec", "-s", self.name, "--timeout",
-                                  str(EXEC_IDLE_SECONDS), "-f", str(script)], EXEC_SECONDS)
-        finally:
-            self.own_until = self.wall() + OWN_SLACK
+            with kernel.session_lock(self.name, 0):
+                try:
+                    result = run_command([sessions.colab_program(), "exec", "-s", self.name, "--timeout",
+                                          str(EXEC_IDLE_SECONDS), "-f", str(script)], EXEC_SECONDS)
+                finally:
+                    self.own_until = self.wall() + OWN_SLACK
+        except SchuColabError as error:
+            if error.kind != kernel.BUSY:
+                raise
+            pid, command = kernel.lock_holder(kernel.lock_file(self.name))
+            holder = "holder not recorded" if pid is None else f"pid {pid}: {command or 'no command line'}"
+            return f"{SKIP_BUSY} (the colab exec lock is held, {holder})"
         if f"{MARK} {number + 1}" in result.output:
             return f"ok rtt={self.wall() - start:.1f}s"
         if MARK in result.output:
@@ -291,7 +329,7 @@ class Keepalive:
             return "gone"
         last = self.last_kernel_call()
         if last is not None and self.wall() - last < self.every:
-            return f"skip-recent ({max(self.wall() - last, 0):.0f}s ago)"
+            return f"{SKIP_RECENT} ({max(self.wall() - last, 0):.0f}s ago)"
         return self.ping()
 
     def run(self) -> str:
@@ -335,6 +373,21 @@ def _ends_text(status: dict[str, Any]) -> str:
     return "" if ends is None else f", ends {time.strftime('%H:%M', time.localtime(ends))}"
 
 
+def _rounds_text(status: dict[str, Any]) -> str:
+    """The status lines under the first: rounds since start by kind, each skip kind's reason, the last skip and the
+    last log line."""
+    rounds = status["rounds"]
+    lines = []
+    if rounds:
+        lines.append("rounds since start: " + ", ".join(f"{kind.rstrip(':')} {count}" for kind, count in rounds.items()))
+        lines += [f"  {kind}: {reason}" for kind, reason in SKIP_REASONS.items() if kind in rounds]
+    if status["last_skip"]:
+        lines.append(f"last skipped: {status['last_skip']}")
+    if status["last"]:
+        lines.append(f"last: {status['last']}")
+    return "".join(f"\n{line}" for line in lines)
+
+
 def _render(result: dict[str, Any]) -> str:
     action = result["action"]
     if action == "foreground":
@@ -347,8 +400,8 @@ def _render(result: dict[str, Any]) -> str:
         return f"no keepalive running for {status['session']}{last}"
     line = (f"keepalive for {status['session']} running (pid {status['pid']}): one colab exec every "
             f"{status['every_seconds']:g} s when idle{_ends_text(status)}; log {status['log']}")
-    if action == "status" and status["last"]:
-        line += f"\nlast: {status['last']}"
+    if action == "status":
+        line += _rounds_text(status)
     if action == "start":
         rate = result["units_per_hour"]
         cost = "" if rate is None else f" at {rate:g} units/h (up to {result['max_units']:g} units)"
@@ -390,6 +443,6 @@ def add_parser(subparsers: argparse._SubParsersAction, parent: argparse.Argument
     parser.add_argument("--hours", type=float, default=HOURS, help=f"end the keepalive after this long (default {HOURS:g})")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--foreground", action="store_true", help="run the loop here instead (Ctrl-C ends it)")
-    group.add_argument("--status", action="store_true", help="show the keepalive of NAME: pid, settings, end time and its last log line")
+    group.add_argument("--status", action="store_true", help="show the keepalive of NAME: pid, settings, end time, its rounds since start by kind (pings sent, pings skipped and why) and its last log line")
     group.add_argument("--stop", action="store_true", help="end the keepalive of NAME (the session keeps running)")
     parser.set_defaults(handler=_run_keepalive, render=_render)

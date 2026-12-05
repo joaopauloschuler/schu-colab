@@ -249,9 +249,10 @@ def test_ssh_prints_the_line_and_checks_the_session(vm: FakeVm, capsys: pytest.C
 def test_doctor_name_adds_the_ssh_check(vm: FakeVm, monkeypatch: pytest.MonkeyPatch,
                                         capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(doctor, "run_checks", lambda: [doctor.Check("colab CLI", True, "ok")])
+    monkeypatch.setattr(doctor.localprocs, "list_processes", lambda: [])
     assert cli.main(["doctor", "sc3", "--json"]) == 0
     checks = json.loads(capsys.readouterr().out)["checks"]
-    assert checks[-1]["name"] == "ssh to sc3" and checks[-1]["ok"] is True
+    assert checks[1]["name"] == "ssh to sc3" and checks[1]["ok"] is True
     vm.master = False
     assert cli.main(["doctor", "nope", "--json"]) == 1
     assert json.loads(capsys.readouterr().out)["next"] == "schu-colab list"

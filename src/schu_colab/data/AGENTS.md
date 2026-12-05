@@ -14,7 +14,8 @@ schu-colab guide                    # prints this page
 ## Check the local computer
 
 ```bash
-schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has a fix line
+schu-colab doctor       # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has a fix line
+schu-colab doctor NAME  # also SSH to NAME, the colab exec lock of NAME, leftover colab calls for NAME
 ```
 
 ## Rules
@@ -28,7 +29,8 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
 - **Never use Hugging Face tokens.** `setup` downloads only ungated files.
 - **Colab can end a session used only over SSH** (its kernel looks idle). Between experiments on a
   GPU, `schu-colab keepalive NAME` keeps the kernel active (one tiny `colab exec` every 7 min, for at
-  most `--hours`, default 8). **It keeps the session billing**:
+  most `--hours`, default 8; skipped when another `colab exec` of NAME ended within those 7 min, or when
+  another schu-colab command holds NAME's `colab exec` lock at that moment). **It keeps the session billing**:
   end it with `schu-colab keepalive NAME --stop`; `stop NAME` ends it too.
 - **Check the cost** with `schu-colab cost` before you finish; `schu-colab list` shows what runs.
 - Every error prints `next:` with the command to run next.
@@ -45,9 +47,12 @@ schu-colab doctor      # colab CLI, signed in, SSH key, ssh/rsync; each FAIL has
   (stdout and stderr together) arrives in pieces; after `--timeout` or Ctrl-C it goes on running there, and the
   note on stderr names its id: `schu-colab job kill NAME RUN_ID` stops it, `job logs NAME RUN_ID` reads it. A new
   `run` there deletes the run folders that ended 24 h ago. Jobs keep one layout on both routes; `job logs
-  --follow` and `job wait` end with exit 2 on a job whose runner died or that never started. One `colab exec` per
-  session runs at a time from this computer; a caller that waits more than 5 s says on stderr which pid holds
-  the lock. The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
+  --follow` and `job wait` end with exit 2 on a job whose runner died or that never started. One `colab exec`,
+  `colab upload` or `colab download` per session runs at a time from this computer (the keepalive and
+  `ssh NAME --reset` take the same lock); a caller that waits more than 5 s says on stderr which pid holds the
+  lock. Each such call has a time limit at which schu-colab kills it; one left over by a killed schu-colab
+  command or typed by hand can block later cells: `schu-colab doctor NAME` lists those older than 35 min (pid,
+  age, command line) and `schu-colab doctor NAME --end-leftovers` ends them (never a younger call). The colab CLI copies every cell's code and output into `~/.config/colab-cli/history/NAME.jsonl` on
   this computer, with no limit and no switch to turn it off: each cell adds 2 to 4 KB, and a log read adds about
   1.3 times its gzip-compressed size (a 1 MB training log about 0.3 MB). schu-colab never deletes that file.
   `push`, `pull` and `sync` there compare SHA-256 computed on both computers and copy only new and changed files,
@@ -122,7 +127,7 @@ A job survives a dropped connection; `job status`, `job list`, `job kill` work o
 
 ```bash
 schu-colab keepalive gpu1 --hours 4                  # background; prints the rate and the most units it can cost
-schu-colab keepalive gpu1 --status                   # running or not, and its last log line (ok rtt=..., gone, ...)
+schu-colab keepalive gpu1 --status                   # running or not, pings sent and skipped (and why), last log line
 schu-colab keepalive gpu1 --stop                     # the session keeps running until `stop gpu1`
 ```
 

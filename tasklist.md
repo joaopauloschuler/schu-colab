@@ -135,7 +135,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
 - [x] **Step 33 — `log NAME --save FILE --steps LIST`.** Save only some log steps (`3,7-9`, numbered as `log NAME`
   lists them) as .yaml, .sh or .py, such as one model's benchmark job and the setup it needs; the failed-step rule
   still applies; the saved file numbers them from 1; only the chosen steps' jobs are asked about on the session.
-- [~] **Step 34 — when Colab refuses SSH with HTTP 403.** Seen on 2026-12-03 from the neural-api project: two new L4
+- [x] **Step 34 — when Colab refuses SSH with HTTP 403.** Seen on 2026-12-03 from the neural-api project: two new L4
   sessions (`qg-l4`, `qg-l4b`; colab CLI 0.8.0) refused every `colab ssh --proxy-mode` at the WebSocket upgrade to
   `wss://8080-…prod.r.colab.dev/colab/ssh` with status 403 and body `{"message":"Forbidden"}`, on the first
   connection ever made to each session. `colab sessions` listed the session, `colab exec`, `colab upload` and
@@ -308,15 +308,41 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      that next command. `ssh NAME --reset` on a 403 ends nothing and passes the same text on. Test:
      `tests/test_reset.py::test_the_403_error_says_reset_does_not_help_and_names_the_kernel_route`. Seen live on
      `sc-dev`.
-  3. **The keepalive ping and another `colab exec` at the same moment.** Unconfirmed, seen twice and not tested in
-     isolation: with `keepalive qg-l4b` running, a `colab exec` of another process started within seconds of a
-     ping time (17:21:33 and about 17:42:36) hung and ended with `RuntimeError: Connection was lost` in
-     `colab_cli/runtime.py` (`next_message`), at the CLI's first cell (`os.chdir('/content')`). After
-     `keepalive --stop` one call still needed a second try, so the ping may not be the only cause. Weaker than first thought: the `colab exec` process of the first hung call stayed alive on the local computer for 50 minutes, connected to the kernel, and one more cell hung while it lived; a `colab exec` that hangs must be killed (a timeout on every call). The owner recalls (2026-12-03, from memory) that two concurrent `colab exec` calls can break each other, because both run as cells of the same Jupyter kernel. Reproduce it
-     first; if it holds, the keepalive skips its ping while another exec of the same session runs (a lock both
-     sides take), and "skip-recent" counts the activity of the fallback of item 1.
-- [~] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Item 2 done (Part B); items 1, 3, 4
-  open. Gaps of schu-colab that the neural-api
+  3. **The keepalive ping and another `colab exec` at the same moment.** Measured on 2026-12-04 between 21:27 and
+     21:42 (-03) on the CPU session `sc-dev` (colab CLI 0.8.0): the collision did not reproduce. Without any lock
+     (a script outside the repository, `/home/bpsa/x/bin/colab exec -s sc-dev -f CELL --timeout 60`, each cell
+     printing a line, sleeping 4 s and printing a line): 5 rounds of two calls started at the same moment and 5
+     rounds started 1 s apart, 20 calls, 0 failed; the kernel ran the two cells one after the other (the first
+     call took 6 to 7 s, the second 9 to 11 s, 16 s once). Also 3 rounds of a 30 s cell with a 1 s cell started 5 s
+     into it: 6 calls, 0 failed; the short call waited for the long one (28 to 38 s). Through schu-colab with the
+     lock, while `keepalive sc-dev --every 30s --foreground` ran: 8 rounds of two `run sc-dev --route kernel --
+     'echo begin; sleep 3; echo end'` (5 at the same moment, 3 1 s apart), 16 runs, 0 failed (14 to 31 s each;
+     12 of them waited for the lock, which stderr said once each); the keepalive's 11 pings in that time all
+     answered (rtt 2.4 to 12.2 s), 8 rounds were `skip-recent`, and a lock held on purpose for 40 s gave one
+     `skip-busy`. So the hangs of 2026-12-03 (`RuntimeError: Connection was lost` at the CLI's first cell on
+     `qg-l4b`) are not explained by two calls at once; their cause is unknown. The lock stays: it costs nothing
+     measurable and keeps the calls of this computer in order.
+     Done 2026-12-04 21:45 (-03), Part C: every `colab exec`, `upload` and `download` that schu-colab starts now
+     takes the per-session lock (`kernel.session_lock`) and has a local time limit at which `run_command` kills it.
+     `grep -rn` over `src/` for calls of the `colab` program found two that went around the lock, now inside it:
+     the keepalive's ping (`keepalive.Keepalive.ping`, `wait=0`, limit 60 s) and `reset.end_on_vm` (waits up to
+     `reset.LOCK_SECONDS`, 150 s, then reports the VM side as not reached; limit 60 s per call). The other
+     subcommands run no cell (colab CLI source, read only): `sessions` and `usage` call Colab's HTTP API, `new`
+     only asks for a machine, `stop` shuts the kernel down and gives the machine back (its session ends, so no
+     cell outlives it), `ssh --proxy-mode` opens a WebSocket to the VM's SSH bridge; `version` is local. The
+     keepalive: a busy lock skips the ping, logged `skip-busy (the colab exec lock is held, pid N: COMMAND)`;
+     `keepalive NAME --status` (and `--json`: `rounds`, `last_skip`) counts the rounds since the last start by kind
+     (`ok`, `skip-recent`, `skip-busy`, `no-answer`, ...), says what each skip kind means and shows the last skipped
+     round. Its skip-recent rule already counted kernel-route activity: the colab CLI appends every cell's
+     execution to `~/.config/colab-cli/history/NAME.jsonl` when the cell ends (`colab_cli/commands/execution.py`),
+     and every kernel-route cell is a `colab exec`; a `colab upload`/`download` appends a line too, so it also
+     counts as recent activity although it runs no cell (left as it is: a long run of uploads with no cell, as in
+     the upload phase of a large `push`, makes the keepalive skip pings meanwhile). Tests: `tests/test_keepalive.py`
+     4 new (busy lock skips and names the holder, the ping holds and releases the lock, a kernel-route cell counts
+     as recent activity, `--status` counts), `tests/test_reset.py` 1 new (the reset holds the lock, and gives up
+     without a `colab exec` while another command holds it).
+- [~] **Step 35 — the rest of the kernel route (after Step 34 item 1).** Items 2 (Part B) and 4 (Part C) done;
+  items 1 and 3 open. Gaps of schu-colab that the neural-api
   conversation of 2026-12-03 and 2026-12-04 worked around on the Colab sessions `qg-l4b` and `qg-l4c`; none is
   built. Four items:
   1. **`setup` over the kernel route.** `setup` runs its recipe steps over SSH, so with the 403 of Step 34 it
@@ -342,6 +368,29 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
      50 minutes and one later cell hung while it lived (see Step 34 item 3). Every `colab exec` schu-colab starts
      gets a timeout and is killed when it passes it; `doctor NAME` lists `colab exec` processes of that session
      older than a few minutes and names the command that ends them.
+     Done 2026-12-04 21:45 (-03), Part C: `doctor NAME` adds two checks. `colab exec lock`: who holds NAME's lock
+     now (from `/proc/locks`), else the holder the lock file still records (`kernel.lock_holder`) when that process
+     ended without releasing it, said as "no longer exists" (or "exists but does not hold the lock" for a reused
+     pid). `colab calls for NAME older than 35 min`: this user's `colab exec`/`upload`/`download` processes for NAME
+     on the local computer older than `doctor.LEFTOVER_SECONDS` (35 min, above the longest local limit schu-colab
+     puts on one call, 1900 s for a survey cell of `kernel_files`; a test checks every limit against it), with pid,
+     age and command line, a FAIL with `fix: schu-colab doctor NAME --end-leftovers`; younger calls are counted and
+     left alone. One way, decided: schu-colab ends them itself with `doctor NAME --end-leftovers` (SIGTERM and
+     SIGCONT, SIGKILL after 3 s to those that still match), rather than printing a `kill` line, because it reads
+     `/proc` again at that moment and matches exactly: the program is `colab` (or a Python interpreter running a
+     file named `colab`, as `/proc` shows a `#!` script), the subcommand is `exec`, `upload` or `download`, and
+     the session is given as `-s NAME`, `-sNAME`, `--session NAME` or `--session=NAME`; a shell line, `timeout`, an
+     editor or a name that only contains NAME never matches. `ssh NAME --reset` was not chosen: it is for SSH and
+     ends things on the VM too. `src/schu_colab/localprocs.py` is the one reader of `/proc` (standard library;
+     `list_processes`, `signal_process`, `process_alive`, faked by tests and refused in `tests/conftest.py`); the
+     process functions of `reset.py` moved there, and `reset.is_proxy` uses its exact matching. Tests:
+     `tests/test_localprocs.py` (17: matching, only old calls of NAME ended, a pid reused before SIGKILL left
+     alone, one real read of `/proc` for a child), `tests/test_doctor.py` 4 new; whole run 865 passed in 61.2 s
+     (839 in 57.1 s at `b76b60d`; the new tests take under 1 s). Live on `sc-dev`: `doctor sc-dev` during two
+     `run` calls showed `held by pid ... schu-colab run sc-dev --route kernel ...` and `none; 1 younger call(s) in
+     use, left alone`; with the age lowered to 5 s in a script, a real `colab exec -s sc-dev` of a 20 s cell (8 s
+     old) was listed and ended (exit -15) while a decoy `python3 -c ... /home/bpsa/x/bin/colab exec -s sc-dev`
+     kept running; the next `run sc-dev --route kernel -- echo after-kill` worked (15 s).
 - [ ] **Step 36 — a session that Colab ends by itself.** Seen on 2026-12-04: Colab ended the L4 session `qg-l4b`
   after 12.56 h (created 2026-12-03 17:17, last seen running 2026-12-04 05:50); the cause is unknown. A coding
   agent's wait on a job of that session did not return for about 4 hours, and all job logs on the VM were lost.

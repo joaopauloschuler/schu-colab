@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from schu_colab import cli, forwards, reset, ssh
+from schu_colab import cli, forwards, kernel, localprocs, reset, ssh
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult
 from tests.test_ssh import FakeVm
@@ -61,8 +61,8 @@ class Here:
         self.listed = True
         self.now = 0.0
 
-    def list_processes(self) -> list[tuple[int, list[str]]]:
-        return list(self.table.items())
+    def list_processes(self) -> list[localprocs.LocalProcess]:
+        return [localprocs.LocalProcess(pid, words, 60.0) for pid, words in self.table.items()]
 
     def signal_process(self, pid: int, number: int) -> bool:
         self.signals.append((pid, number))
@@ -114,9 +114,9 @@ def here(monkeypatch: pytest.MonkeyPatch) -> Here:
     monkeypatch.setattr(ssh, "stream_command", vm.stream_command)
     monkeypatch.setattr(ssh, "find_program", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(ssh.sessions, "session_status", fake.status)
-    monkeypatch.setattr(reset, "list_processes", fake.list_processes)
-    monkeypatch.setattr(reset, "signal_process", fake.signal_process)
-    monkeypatch.setattr(reset, "process_alive", fake.process_alive)
+    monkeypatch.setattr(localprocs, "list_processes", fake.list_processes)
+    monkeypatch.setattr(localprocs, "signal_process", fake.signal_process)
+    monkeypatch.setattr(localprocs, "process_alive", fake.process_alive)
     monkeypatch.setattr(reset, "run_command", fake.run_command)
     monkeypatch.setattr(reset.sessions, "colab_program", lambda: "/usr/bin/colab")
     monkeypatch.setattr(reset, "reset", functools.partial(reset.reset, sleep=fake.sleep, clock=fake.clock))
@@ -260,7 +260,7 @@ def test_proxy_matching_is_exact(words: list[str], found: bool) -> None:
 
 
 def test_signalling_a_process_of_another_user_is_reported_not_raised(monkeypatch: pytest.MonkeyPatch) -> None:
-    spec = importlib.util.find_spec("schu_colab.reset")
+    spec = importlib.util.find_spec("schu_colab.localprocs")
     assert spec is not None and spec.loader is not None
     fresh = importlib.util.module_from_spec(spec)  # the real signal_process (conftest replaces the module's one)
     spec.loader.exec_module(fresh)
@@ -287,6 +287,29 @@ def test_the_payload_goes_through_colab_exec_with_a_deadline(here: Here) -> None
     assert before + reset.VM_SECONDS - reset.DEADLINE_SLACK <= deadline <= time.time() + reset.VM_SECONDS
     assert result["ok"] and result["tries"] == 1 and len(result["foreground"]) == 2
     assert abs(result["clock_offset_seconds"]) < 5
+
+
+def test_the_payload_waits_for_the_colab_exec_lock_and_gives_up_when_it_stays_taken(
+        here: Here, monkeypatch: pytest.MonkeyPatch) -> None:
+    held: list[bool] = []
+    real = here.run_command
+
+    def colab(args: list[str], timeout_seconds: float) -> CommandResult:
+        with pytest.raises(SchuColabError):  # the reset holds the session's colab exec lock during its call
+            with kernel.session_lock("sc3", wait=0):
+                pass
+        held.append(True)
+        return real(args, timeout_seconds)
+
+    monkeypatch.setattr(reset, "run_command", colab)
+    assert reset.end_on_vm("sc3")["ok"] and held == [True]
+    monkeypatch.setattr(reset, "LOCK_SECONDS", 0.0)
+    path = kernel.lock_file("sc3")
+    with path.open("a", encoding="utf-8") as holder:  # flock locks per open file: like another process
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        result = reset.end_on_vm("sc3")
+    assert result["ok"] is False and "has held the colab exec lock of sc3" in result["error"]
+    assert held == [True]  # no colab exec while another command held the lock
 
 
 def test_an_expired_payload_signals_nothing_and_binds_no_name(monkeypatch: pytest.MonkeyPatch) -> None:

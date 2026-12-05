@@ -8,7 +8,7 @@ runs the far side on this computer; ``tests/test_files.py``). No test binds a so
 address other than loopback or ``0.0.0.0`` (a LAN address would open a port to the network;
 ``--bind`` tests fake :func:`schu_colab.forwards.port_free` or ``socket``). No test opens a URL
 (``urllib.request.urlopen`` is refused). No test lists or signals this computer's processes (the process seams of
-:mod:`schu_colab.reset` are refused).
+:mod:`schu_colab.localprocs` are refused).
 """
 
 from __future__ import annotations
@@ -119,14 +119,14 @@ def _no_real_colab_or_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     monkeypatch.setattr("schu_colab.keepalive.KEEPALIVE_DIR", tmp_path / "keepalive")
     monkeypatch.setattr("schu_colab.keepalive.HISTORY_DIR", tmp_path / "colab-history")
     for seam in ("list_processes", "signal_process", "process_alive"):
-        monkeypatch.setattr(f"schu_colab.reset.{seam}", _refuse_real_processes(seam))
+        monkeypatch.setattr(f"schu_colab.localprocs.{seam}", _refuse_real_processes(seam))
 
 
 def _refuse_real_processes(seam: str) -> Any:
-    """A stand-in for :mod:`schu_colab.reset`'s ``seam``: no test lists or signals this computer's real processes."""
+    """A stand-in for :mod:`schu_colab.localprocs`'s ``seam``: no test lists or signals this computer's real processes."""
 
     def refuse(*args: Any) -> Any:
-        raise AssertionError(f"a test reached the real schu_colab.reset.{seam}; fake it")
+        raise AssertionError(f"a test reached the real schu_colab.localprocs.{seam}; fake it")
 
     return refuse
 

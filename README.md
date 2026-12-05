@@ -44,7 +44,7 @@ schu-colab cost gpu1
 
 | command | what it does |
 |---|---|
-| `doctor [NAME]` | checks the local computer, and the SSH connection to NAME |
+| `doctor [NAME]` | checks the local computer; with NAME, SSH to it and leftover `colab` calls (`--end-leftovers`) |
 | `guide` | prints `AGENTS.md` |
 | `new NAME --gpu L4\|G4\|T4\|A100\|H100\|CPU [--high-mem]` | creates a session, retried while Colab has no capacity |
 | `list` | lists sessions with hardware, rate and units so far |

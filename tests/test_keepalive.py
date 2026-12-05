@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from schu_colab import cli, keepalive, sessions
+from schu_colab import cli, kernel, keepalive, sessions
 from schu_colab.errors import SchuColabError
 from schu_colab.process import CommandResult
 
@@ -433,7 +434,87 @@ def test_a_failed_sessions_call_is_logged_and_the_loop_goes_on(fake: FakeColab, 
 
 def test_status_text_shows_the_last_log_line_of_a_running_keepalive() -> None:
     status = {"session": "ltx", "running": True, "pid": 7, "every_seconds": 420.0, "ends": None, "log": "/k.log",
-              "last": "2026-11-30 08:05:07 ltx ok rtt=4.1s"}
+              "last": "2026-11-30 08:05:07 ltx ok rtt=4.1s", "rounds": {}, "last_skip": ""}
     text = keepalive._render({"action": "status", "keepalive": status})
     assert text.splitlines()[-1] == "last: 2026-11-30 08:05:07 ltx ok rtt=4.1s"
     assert "last:" not in keepalive._render({"action": "status", "keepalive": {**status, "last": ""}})
+
+
+def test_a_busy_lock_skips_the_ping_and_names_the_holder(fake: FakeColab) -> None:
+    clock, lines = Clock(), []
+    path = kernel.lock_file("ltx")
+    path.parent.mkdir(parents=True)
+    with path.open("a", encoding="utf-8") as holder:  # flock locks per open file: like another process
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        holder.write("4242 schu-colab run ltx --route kernel -- make\n")
+        holder.flush()
+        result = _loop(clock, lines).round()
+    assert result == "skip-busy (the colab exec lock is held, pid 4242: schu-colab run ltx --route kernel -- make)"
+    assert fake.verbs() == ["sessions"]
+    assert _loop(clock, lines).round() == "ok rtt=0.0s"  # released: the next round pings
+
+
+def test_the_ping_holds_the_lock_and_releases_it(fake: FakeColab, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock, lines = Clock(), []
+    held: list[bool] = []
+
+    def colab(args: list[str], timeout_seconds: float) -> CommandResult:
+        if args[1] == "exec":
+            with pytest.raises(SchuColabError) as busy:
+                with kernel.session_lock("ltx", wait=0):
+                    pass
+            held.append(busy.value.kind == kernel.BUSY)
+        return fake(args, timeout_seconds)
+
+    monkeypatch.setattr(keepalive, "run_command", colab)
+    assert _loop(clock, lines).round() == "ok rtt=0.0s"
+    assert held == [True]
+    with kernel.session_lock("ltx", wait=0):
+        pass
+
+
+def test_a_kernel_route_cell_counts_as_recent_activity(fake: FakeColab, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every kernel-route cell is a `colab exec`, and the colab CLI appends its execution to NAME's history file when
+    it ends; the keepalive's skip-recent rule reads that file's modification time."""
+    clock, lines = Clock(), []
+    history = keepalive.HISTORY_DIR / "ltx.jsonl"
+    history.parent.mkdir(parents=True)
+    loop = _loop(clock, lines)
+    assert loop.round() == "ok rtt=0.0s"  # its own ping: no history write in this fake, nothing recent
+
+    def colab_exec(args: list[str], timeout_seconds: float) -> CommandResult:
+        token = re.search(r"\[schu-colab (\w+) begin\]", Path(args[args.index("-f") + 1]).read_text(encoding="utf-8"))
+        assert token and args[1] == "exec"
+        with history.open("a", encoding="utf-8") as handle:  # what colab_cli/commands/execution.py does at the end
+            handle.write(json.dumps({"event_type": "execution"}) + "\n")
+        os.utime(history, (clock.now + 30, clock.now + 30))
+        answer = json.dumps({"exit": 0, "stdout": "ok\n", "stderr": ""})
+        return CommandResult(0, f"[schu-colab {token[1]} begin]\n{kernel.ANSWER} {answer}\n[schu-colab {token[1]} end]\n")
+
+    monkeypatch.setattr(kernel, "run_command", colab_exec)
+    monkeypatch.setattr(kernel.ledger, "record_seen", lambda names: None)
+    assert kernel.run_snippet("ltx", "echo ok").stdout == "ok\n"
+    clock.now += 420
+    assert loop.round() == "skip-recent (390s ago)"
+    assert fake.verbs().count("exec") == 1
+
+
+def test_status_counts_the_rounds_since_the_last_start_and_the_skips(fake: FakeColab,
+                                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    keepalive._write_state("ltx", os.getpid(), 420.0, 8.0, time.time())
+    log = keepalive.log_file("ltx")
+    log.write_text("\n".join([
+        "2026-12-04 10:00:00 ltx start: every 420 s for 8 h (pid 1)", "2026-12-04 10:00:01 ltx ok rtt=3.0s",
+        "2026-12-04 10:01:00 ltx stop (SIGTERM)",
+        "2026-12-04 11:00:00 ltx start: every 420 s for 8 h (pid 2)", "2026-12-04 11:00:01 ltx ok rtt=3.0s",
+        "2026-12-04 11:07:01 ltx skip-recent (40s ago)",
+        "2026-12-04 11:14:01 ltx skip-busy (the colab exec lock is held, pid 9: schu-colab run ltx)",
+        "2026-12-04 11:21:01 ltx ok rtt=4.0s", "2026-12-04 11:28:01 ltx no-answer: exit 124, (timed out after 60 s)",
+    ]) + "\n", encoding="utf-8")
+    status = keepalive.keepalive_status("ltx")
+    assert status.rounds == {"ok": 2, "skip-recent": 1, "skip-busy": 1, "no-answer:": 1}
+    assert status.last_skip.endswith("skip-busy (the colab exec lock is held, pid 9: schu-colab run ltx)")
+    text = keepalive._render({"action": "status", "keepalive": {**status.as_dict(), "running": True}})
+    assert "rounds since start: ok 2, skip-recent 1, skip-busy 1, no-answer 1" in text
+    assert f"  skip-busy: {keepalive.SKIP_REASONS['skip-busy']}" in text
+    assert "last skipped: 2026-12-04 11:14:01 ltx skip-busy" in text

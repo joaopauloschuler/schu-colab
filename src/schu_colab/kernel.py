@@ -6,9 +6,10 @@ purpose (:mod:`schu_colab.routes`). The API, from the bottom up:
 - :func:`session_lock` -- one ``colab exec`` per session at a time from this computer: ``flock`` on
   :func:`lock_file` (``LOCK_DIR/<hash of NAME>.lock``), held for one call and never across a pause; the holder
   writes its pid and command line into the file (:func:`lock_holder`), and a caller that waits longer than
-  :data:`LOCK_NOTICE` says so once, naming the holder. Every schu-colab ``colab exec`` of a session is meant to take
-  it (the keepalive too: ``wait=0`` tries once and raises :data:`BUSY`); it does not cover callers that bypass it
-  (another computer, a ``colab exec`` typed by hand).
+  :data:`LOCK_NOTICE` says so once, naming the holder. Every ``colab exec``, ``upload`` and ``download`` that
+  schu-colab starts takes it: :func:`exec_cell`, :func:`copy_file`, :func:`schu_colab.reset.end_on_vm` and the
+  keepalive's ping (``wait=0``: it tries once, and :data:`BUSY` skips the ping). It does not cover callers that
+  bypass it (another computer, a ``colab exec`` typed by hand); ``doctor NAME`` lists leftover calls.
 - :func:`exec_cell` -- one Python cell, sent with ``colab exec -s NAME -f FILE --timeout IDLE`` under a local time
   limit. The cell prints a begin and an end mark around its answer; when a mark is missing (the connection dropped,
   the call hung and was killed at its limit) the cell is sent again after a pause here, up to :data:`CELL_TRIES`
