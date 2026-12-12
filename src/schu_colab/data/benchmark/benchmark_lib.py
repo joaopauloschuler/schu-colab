@@ -45,6 +45,8 @@ def _percent(text: str) -> float:
     value = float(text)
     if not 0 < value <= 100:
         raise argparse.ArgumentTypeError(f"{text} is not above 0 and at most 100")
+    if lm_eval_limit(None, value) == 0:
+        raise argparse.ArgumentTypeError(f"{text} is too small: lm-eval would score no document")
     return value
 
 
@@ -122,7 +124,7 @@ def benchmark_parser() -> argparse.ArgumentParser:
     limits.add_argument("--pct-limit", type=_percent, metavar="P",
                         help="a quick check only: score the first P percent of each task's documents (of each "
                              "subtask of a group such as mmlu), rounded up to a whole document; P above 0 and at "
-                             "most 100, decimals allowed (12.5); 100 scores every document, as without it; not "
+                             "most 100, decimals allowed (12.5), and not so small that no document is left; 100 scores every document, as without it; not "
                              "with --limit")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32",
                         help="the dtype every model's weights are loaded in (default fp32; bf16 falls back to fp32 "
@@ -143,21 +145,29 @@ def benchmark_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def evaluate_limit(limit: int | None, pct_limit: float | None) -> int | float | None:
-    """The ``limit`` of lm-eval's ``simple_evaluate`` for ``--limit`` or ``--pct-limit``: the count, the fraction
-    ``pct_limit / 100`` (lm-eval reads a value below 1.0 as a fraction of each task's documents, rounded up, and
-    1.0 or more as a count), or None (every document) for neither or ``--pct-limit 100``."""
+#: How much :func:`lm_eval_limit` shrinks the fraction P/100, so that lm-eval's ``ceil(documents * fraction)`` is
+#: not pushed one document up by the float error of P/100 (0.07 * 100 is 7.000000000000001). The shrink takes at
+#: most ``documents * 1e-12`` off the product: below 1e-4, the smallest fractional part a P with two decimals can
+#: leave, for any task under 1e8 documents, so the true ceiling is never lowered either.
+SHRINK = 1e-12
+
+
+def lm_eval_limit(limit: int | None, pct_limit: float | None) -> int | float | None:
+    """The ``limit`` of lm-eval's ``simple_evaluate`` for ``--limit`` or ``--pct-limit``: the count; the fraction
+    ``pct_limit / 100`` less :data:`SHRINK` of itself (lm-eval reads a value below 1.0 as a fraction of each task's
+    documents, rounded up, and 1.0 or more as a count); or None (every document) for neither or
+    ``--pct-limit 100``."""
     if pct_limit is not None:
-        return pct_limit / 100 if pct_limit < 100 else None
+        return pct_limit / 100 * (1 - SHRINK) if pct_limit < 100 else None
     return limit
 
 
 def limit_notice(limit: int | None, pct_limit: float | None) -> str:
     """The log's notice that a run scores only part of each task (``--limit N`` or ``--pct-limit P`` below 100):
     a quick check, not the full test sets; empty for a run of every document."""
-    if evaluate_limit(limit, pct_limit) is None:
+    if lm_eval_limit(limit, pct_limit) is None:
         return ""
-    given = f"--limit {limit}" if pct_limit is None else f"--pct-limit {pct_limit:g}"
+    given = f"--limit {limit}" if pct_limit is None else f"--pct-limit {str(pct_limit).removesuffix('.0')}"
     return f"{given}: a quick check, not the full test sets"
 
 

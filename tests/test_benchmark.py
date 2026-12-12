@@ -48,22 +48,38 @@ def test_benchmark_arguments_and_defaults() -> None:
 def test_pct_limit_takes_a_percent_above_0_up_to_100_and_not_with_limit(capsys: pytest.CaptureFixture[str]) -> None:
     for given, value in (("12.5", 12.5), ("100", 100.0), ("0.01", 0.01), ("50", 50.0)):
         assert lib.benchmark_parser().parse_args([*ARGS, "--pct-limit", given]).pct_limit == value
-    for bad in ("0", "-5", "100.5", "abc", "nan", "inf"):
+    for bad in ("0", "-5", "100.5", "abc", "nan", "inf", "1e-323"):
         with pytest.raises(SystemExit):
             lib.benchmark_parser().parse_args([*ARGS, "--pct-limit", bad])
     capsys.readouterr()
+    with pytest.raises(SystemExit):
+        lib.benchmark_parser().parse_args([*ARGS, "--pct-limit", "1e-323"])
+    assert "argument --pct-limit: 1e-323 is too small: lm-eval would score no document" in capsys.readouterr().err
+    assert lib.lm_eval_limit(None, lib.benchmark_parser().parse_args([*ARGS, "--pct-limit", "1e-300"]).pct_limit) > 0
     with pytest.raises(SystemExit):
         lib.benchmark_parser().parse_args([*ARGS, "--limit", "5", "--pct-limit", "10"])
     assert "argument --pct-limit: not allowed with argument --limit" in capsys.readouterr().err
 
 
 def test_pct_limit_is_a_fraction_for_lm_eval_and_100_is_every_document() -> None:
-    assert lib.evaluate_limit(None, 12.5) == 0.125 and lib.evaluate_limit(None, 99.9) == pytest.approx(0.999)
-    assert lib.evaluate_limit(None, 100.0) is None and lib.evaluate_limit(None, None) is None
-    assert lib.evaluate_limit(50, None) == 50
+    assert lib.lm_eval_limit(None, 12.5) == pytest.approx(0.125) and lib.lm_eval_limit(None, 99.9) < 1
+    assert lib.lm_eval_limit(None, 100.0) is None and lib.lm_eval_limit(None, None) is None
+    assert lib.lm_eval_limit(50, None) == 50
+    assert lib.limit_notice(None, 12.3456789) == "--pct-limit 12.3456789: a quick check, not the full test sets"
+    assert lib.limit_notice(None, 7.0).startswith("--pct-limit 7: ")
     assert lib.limit_notice(None, 12.5) == "--pct-limit 12.5: a quick check, not the full test sets"
     assert lib.limit_notice(50, None) == "--limit 50: a quick check, not the full test sets"
     assert lib.limit_notice(None, 100.0) == "" and lib.limit_notice(None, None) == ""
+
+
+def test_pct_limit_gives_lm_eval_the_true_round_up_of_the_documents() -> None:
+    # lm-eval's own arithmetic (evaluator_utils.get_sample_size): ceil(documents * limit) for a limit below 1.0
+    assert math.ceil(100 * lib.lm_eval_limit(None, 7.0)) == 7 and 100 * (7 / 100) > 7
+    assert math.ceil(100 * lib.lm_eval_limit(None, 7.5)) == 8 and math.ceil(3 * lib.lm_eval_limit(None, 0.01)) == 1
+    for tenths in range(1, 1000, 7):
+        fraction = lib.lm_eval_limit(None, tenths / 10)
+        for documents in (*range(1, 600), 1000, 5000, 20000):
+            assert math.ceil(documents * fraction) == -(-documents * tenths // 1000), (tenths, documents)
 
 
 def test_the_help_lists_the_groups_and_calls_limit_a_quick_check() -> None:
@@ -798,7 +814,8 @@ def test_a_folder_and_a_repo_id_are_compared_and_out_of_memory_halves_the_batch(
 @pytest.mark.parametrize(("more", "limit", "settings", "notice"), [
     ((), None, (None, None), None),
     (("--limit", "50"), 50, (50, None), "--limit 50: a quick check, not the full test sets"),
-    (("--pct-limit", "12.5"), 0.125, (None, 12.5), "--pct-limit 12.5: a quick check, not the full test sets"),
+    (("--pct-limit", "12.5"), lib.lm_eval_limit(None, 12.5), (None, 12.5),
+     "--pct-limit 12.5: a quick check, not the full test sets"),
     (("--pct-limit", "100"), None, (None, 100.0), None)])
 def test_limit_and_pct_limit_reach_simple_evaluate_the_settings_and_the_log(
         benchmark: Any, vm: dict[str, Any], capsys: pytest.CaptureFixture[str], more: tuple[str, ...],

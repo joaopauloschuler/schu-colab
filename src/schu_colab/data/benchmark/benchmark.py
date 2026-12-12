@@ -232,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    limit = lib.evaluate_limit(args.limit, args.pct_limit)
+    limit = lib.lm_eval_limit(args.limit, args.pct_limit)
 
     def evaluate(lm: Any, shots: int | None, names: list[str]) -> dict[str, Any]:
         return evaluator.simple_evaluate(model=lm, tasks=names, num_fewshot=shots, limit=limit, log_samples=True,
