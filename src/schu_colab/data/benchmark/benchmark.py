@@ -212,14 +212,15 @@ def main(argv: list[str] | None = None) -> int:
         precision = "fp32"
         lib.say("no bfloat16 on this device: every model is loaded in float32")
     dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}[precision]
+    notice = lib.limit_notice(args.limit, args.pct_limit)
     lib.say(f"tasks: {', '.join(row.name for row in plan.rows)}; on {where} in {dtype}, batch size {args.batch_size}"
-            + (f"; --limit {args.limit}: a quick check, not the full test sets" if args.limit else ""))
+            + (f"; {notice}" if notice else ""))
     summaries: list[dict[str, Any]] = []
     models: list[dict[str, Any]] = []
     report: dict[str, Any] = {
         "tasks": summaries, "models": models, "notes": [],
         "settings": {"tasks": args.tasks, "num_fewshot": args.num_fewshot, "limit": args.limit,
-                     "precision_asked": args.precision, "precision": precision,
+                     "pct_limit": args.pct_limit, "precision_asked": args.precision, "precision": precision,
                      "dtype": str(dtype).removeprefix("torch."), "batch_size": args.batch_size,
                      "max_batch_size": args.max_batch_size if args.batch_size == "auto" else None,
                      "runs": {str(shots): names for shots, names in plan.runs.items()},
@@ -231,8 +232,10 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    limit = lib.evaluate_limit(args.limit, args.pct_limit)
+
     def evaluate(lm: Any, shots: int | None, names: list[str]) -> dict[str, Any]:
-        return evaluator.simple_evaluate(model=lm, tasks=names, num_fewshot=shots, limit=args.limit, log_samples=True,
+        return evaluator.simple_evaluate(model=lm, tasks=names, num_fewshot=shots, limit=limit, log_samples=True,
                                          apply_chat_template=False, task_manager=manager, verbosity="ERROR")
 
     base: dict[str, Any] = {}

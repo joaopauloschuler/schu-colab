@@ -41,6 +41,13 @@ def _positive(text: str) -> int:
     return value
 
 
+def _percent(text: str) -> float:
+    value = float(text)
+    if not 0 < value <= 100:
+        raise argparse.ArgumentTypeError(f"{text} is not above 0 and at most 100")
+    return value
+
+
 def _not_negative(text: str) -> int:
     value = int(text)
     if value < 0:
@@ -108,9 +115,15 @@ def benchmark_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-fewshot", type=_not_negative, metavar="N",
                         help="few-shot examples for every task (default: the group's count; a task named by itself "
                              "takes lm-eval's default for it)")
-    parser.add_argument("--limit", type=_positive, metavar="N",
+    limits = parser.add_mutually_exclusive_group()
+    limits.add_argument("--limit", type=_positive, metavar="N",
                         help="a quick check only: score the first N documents of each task (of each subtask of a "
                              "group such as mmlu); default: every document")
+    limits.add_argument("--pct-limit", type=_percent, metavar="P",
+                        help="a quick check only: score the first P percent of each task's documents (of each "
+                             "subtask of a group such as mmlu), rounded up to a whole document; P above 0 and at "
+                             "most 100, decimals allowed (12.5); 100 scores every document, as without it; not "
+                             "with --limit")
     parser.add_argument("--precision", choices=PRECISIONS, default="fp32",
                         help="the dtype every model's weights are loaded in (default fp32; bf16 falls back to fp32 "
                              "when the GPU has no bfloat16). In bf16 or fp16 a score depends on which documents share "
@@ -128,6 +141,24 @@ def benchmark_parser() -> argparse.ArgumentParser:
                              "auto_map entry that takes code from another repository is refused. Default: off, and "
                              "such a model is refused")
     return parser
+
+
+def evaluate_limit(limit: int | None, pct_limit: float | None) -> int | float | None:
+    """The ``limit`` of lm-eval's ``simple_evaluate`` for ``--limit`` or ``--pct-limit``: the count, the fraction
+    ``pct_limit / 100`` (lm-eval reads a value below 1.0 as a fraction of each task's documents, rounded up, and
+    1.0 or more as a count), or None (every document) for neither or ``--pct-limit 100``."""
+    if pct_limit is not None:
+        return pct_limit / 100 if pct_limit < 100 else None
+    return limit
+
+
+def limit_notice(limit: int | None, pct_limit: float | None) -> str:
+    """The log's notice that a run scores only part of each task (``--limit N`` or ``--pct-limit P`` below 100):
+    a quick check, not the full test sets; empty for a run of every document."""
+    if evaluate_limit(limit, pct_limit) is None:
+        return ""
+    given = f"--limit {limit}" if pct_limit is None else f"--pct-limit {pct_limit:g}"
+    return f"{given}: a quick check, not the full test sets"
 
 
 #: The parser of each script, by the name ``schu-colab benchmark`` knows it under.
@@ -276,8 +307,8 @@ def remote_code_line(given: str, references: Sequence[str]) -> str:
 def out_of_memory_message(given: str, names: Sequence[str], size: int | str) -> str:
     """The message when ``given`` runs out of GPU memory at batch size 1 (or with ``--batch-size auto``)."""
     where = "with --batch-size auto" if size == "auto" else "even at batch size 1"
-    return (f"--model {given}: out of GPU memory {where} on {', '.join(names)}; try --precision bf16, --limit N, "
-            "or a session with a larger GPU")
+    return (f"--model {given}: out of GPU memory {where} on {', '.join(names)}; try --precision bf16, --limit N or "
+            "--pct-limit P, or a session with a larger GPU")
 
 
 def halved(batch_size: int) -> int | None:

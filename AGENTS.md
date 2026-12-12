@@ -232,7 +232,7 @@ schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-In
 - `--model` is a folder on the VM or a public ungated Hugging Face repo id; repeat it to compare every later model with the first.
 - Gated, private or unknown repos and task datasets, adapters and `@REV` suffixes are refused before any model loads.
 - A model that ships its own code needs `--trust-remote-code`; that code then runs on the VM.
-- `--limit N` is a quick check only; leave it out for real scores.
+- `--limit N` and `--pct-limit P` (the first P percent of each task) are quick checks only; leave them out for real scores.
 
 docs/benchmarks.md in the schu-colab checkout is the full guide.
 

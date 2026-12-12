@@ -30,6 +30,7 @@ def test_benchmark_arguments_and_defaults() -> None:
     assert parsed.model == ["/content/models/T", "/content/students/S"] and parsed.tasks == ["quick"]
     assert (parsed.num_fewshot, parsed.limit, parsed.precision, parsed.batch_size, parsed.max_batch_size,
             parsed.trust_remote_code) == (None, None, "fp32", 32, 64, False)
+    assert lib.benchmark_parser().parse_args(ARGS).pct_limit is None
     assert lib.benchmark_parser().parse_args([*ARGS, "--trust-remote-code"]).trust_remote_code
     assert lib.benchmark_parser().parse_args([*ARGS, "--batch-size", "auto"]).batch_size == "auto"
     assert lib.benchmark_parser().parse_args([*ARGS, "--batch-size", "8"]).batch_size == 8
@@ -44,11 +45,33 @@ def test_benchmark_arguments_and_defaults() -> None:
         lib.benchmark_parser().parse_args(["--model", "m", "--out", "b.json"])
 
 
+def test_pct_limit_takes_a_percent_above_0_up_to_100_and_not_with_limit(capsys: pytest.CaptureFixture[str]) -> None:
+    for given, value in (("12.5", 12.5), ("100", 100.0), ("0.01", 0.01), ("50", 50.0)):
+        assert lib.benchmark_parser().parse_args([*ARGS, "--pct-limit", given]).pct_limit == value
+    for bad in ("0", "-5", "100.5", "abc", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            lib.benchmark_parser().parse_args([*ARGS, "--pct-limit", bad])
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        lib.benchmark_parser().parse_args([*ARGS, "--limit", "5", "--pct-limit", "10"])
+    assert "argument --pct-limit: not allowed with argument --limit" in capsys.readouterr().err
+
+
+def test_pct_limit_is_a_fraction_for_lm_eval_and_100_is_every_document() -> None:
+    assert lib.evaluate_limit(None, 12.5) == 0.125 and lib.evaluate_limit(None, 99.9) == pytest.approx(0.999)
+    assert lib.evaluate_limit(None, 100.0) is None and lib.evaluate_limit(None, None) is None
+    assert lib.evaluate_limit(50, None) == 50
+    assert lib.limit_notice(None, 12.5) == "--pct-limit 12.5: a quick check, not the full test sets"
+    assert lib.limit_notice(50, None) == "--limit 50: a quick check, not the full test sets"
+    assert lib.limit_notice(None, 100.0) == "" and lib.limit_notice(None, None) == ""
+
+
 def test_the_help_lists_the_groups_and_calls_limit_a_quick_check() -> None:
     text = " ".join(lib.benchmark_parser().format_help().split())
     assert "quick: boolq, piqa, truthfulqa_mc2, arc_easy, winogrande, hellaswag, openbookqa, arc_challenge, " \
            "lambada_openai (0-shot)" in text and "long: mmlu, gsm8k (5-shot)" in text
     assert "a quick check only" in text and "--preset lm-eval" in text and "gated" in text
+    assert "first P percent of each task's documents" in text and "100 scores every document" in text
     assert "default fp32" in text and "depends on which documents share a batch" in text
     assert "depend on the batch composition" in text
     assert "the reference" not in text and "a Hugging Face model repo id such as HuggingFaceTB/SmolLM2-135M" in text
@@ -580,7 +603,8 @@ def test_a_remote_code_refusal_names_the_flag_and_a_failure_in_that_code_names_i
         "transformers version or a fix there")
     assert lib.remote_code_failure("x/y", KeyError("type"), frames[:1], "5.1.0") is None
     assert lib.out_of_memory_message("x/y", ["boolq"], 1) == (
-        "--model x/y: out of GPU memory even at batch size 1 on boolq; try --precision bf16, --limit N, or a session "
+        "--model x/y: out of GPU memory even at batch size 1 on boolq; try --precision bf16, --limit N or --pct-limit "
+        "P, or a session "
         "with a larger GPU")
 
 
@@ -648,7 +672,7 @@ def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
     size in GiB."""
     import types
     state: dict[str, Any] = {"loads": [], "batches": [], "oom_above": {}, "remote": {}, "eager": set(),
-                             "files": {}, "cuda": False, "peak": 0.0}
+                             "files": {}, "cuda": False, "peak": 0.0, "limits": []}
 
     class Loader:
         def __init__(self, kind: str) -> None:
@@ -672,6 +696,7 @@ def vm(benchmark: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[
 
     def simple_evaluate(model: HFLM, tasks: list[str], **options: Any) -> dict[str, Any]:
         state["batches"].append((model.name, model.batch_size))
+        state["limits"].append(options["limit"])
         state["peak"] = max(state["peak"], float(model.batch_size))
         limit = next((size for key, size in state["oom_above"].items() if key in model.name), None)
         if limit is not None and model.batch_size > limit:
@@ -770,6 +795,22 @@ def test_a_folder_and_a_repo_id_are_compared_and_out_of_memory_halves_the_batch(
     assert f"{SMOL}: Hub model repo at commit {SHA}" in out and f"note: {SMOL}: out of GPU memory" in out
 
 
+@pytest.mark.parametrize(("more", "limit", "settings", "notice"), [
+    ((), None, (None, None), None),
+    (("--limit", "50"), 50, (50, None), "--limit 50: a quick check, not the full test sets"),
+    (("--pct-limit", "12.5"), 0.125, (None, 12.5), "--pct-limit 12.5: a quick check, not the full test sets"),
+    (("--pct-limit", "100"), None, (None, 100.0), None)])
+def test_limit_and_pct_limit_reach_simple_evaluate_the_settings_and_the_log(
+        benchmark: Any, vm: dict[str, Any], capsys: pytest.CaptureFixture[str], more: tuple[str, ...],
+        limit: float | None, settings: tuple[Any, Any], notice: str | None) -> None:
+    assert benchmark.main(bench_args(vm, str(vm["folder"] / "T"), more=more)) == 0
+    assert vm["limits"] == [limit]
+    found = report_of(vm)["settings"]
+    assert (found["limit"], found["pct_limit"]) == settings
+    out = capsys.readouterr().out
+    assert (notice in out) if notice else ("a quick check" not in out)
+
+
 def test_out_of_memory_at_batch_size_one_stops_naming_what_to_try(benchmark: Any, vm: dict[str, Any]) -> None:
     vm["oom_above"] = {"T": 0}
     with pytest.raises(SystemExit, match="out of GPU memory even at batch size 1 on boolq; try --precision bf16"):
@@ -857,6 +898,10 @@ def test_benchmark_wait_help_and_bad_arguments(fake_vm: dict[str, Any], capsys: 
     document = json.loads(capsys.readouterr().out)
     assert "the following arguments are required: --tasks" in document["error"]
     assert document["next"] == "schu-colab benchmark vm1 -- --help" and set(fake_vm) == {"parses"}
+    assert cli.main(["benchmark", "vm1", "--json", "--", *ARGS, "--limit", "5", "--pct-limit", "10"]) == 2
+    document = json.loads(capsys.readouterr().out)
+    assert document["error"] == "benchmark.py: error: argument --pct-limit: not allowed with argument --limit"
+    assert "start" not in fake_vm
 
 
 def test_the_session_api_starts_the_benchmark(fake_vm: dict[str, Any]) -> None:

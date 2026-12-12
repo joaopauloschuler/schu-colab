@@ -32,6 +32,7 @@ schu-colab benchmark gpu1 --id bench2 -- --model /content/models/SmolLM2-135M-In
 - So is a task with no Hub dataset repo to check, such as a Python-class task.
 - The refusal names each task and the `--tasks` that run all the others.
 - `--limit N` scores the first N documents of each task: a quick check, not comparable with full runs.
+- `--pct-limit P` scores the first P percent of each task's documents instead (not with `--limit`); `100` scores every document.
 
 ## The report
 

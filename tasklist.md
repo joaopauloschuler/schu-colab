@@ -745,3 +745,7 @@ Each step is done by one agent, in order. `[x]` done, `[~]` partial (with a note
   rate goes to a session only when the whole `colab sessions` listing has one session and `colab usage` counts one
   active (`with_hours(listed, listed_total)`, `sessions.listed_status`); that `colab usage` call has a 15 s limit
   (`costs.RATE_SECONDS`; the other calls keep 60 s). Tests: 1 new and 1 extended in `tests/test_sessions.py`.
+- [x] **Step 38 — `benchmark --pct-limit P`.** Score only the first P percent of each task's documents (P above 0,
+  at most 100, decimals allowed), passed to lm-eval's `simple_evaluate` as the fraction P/100; `--pct-limit 100`
+  scores every document (no limit), since lm-eval 0.4.13 reads a `limit` of 1.0 as one document. Not with
+  `--limit N`. The report's `settings` records `pct_limit`; the log names it as a quick check.
